@@ -1,0 +1,188 @@
+# One release per namespace. Override hosts, image prefix and Secret names per site.
+slack:
+  enabled: false
+jabber:
+  enabled: false
+mattermost:
+  enabled: false
+imagePullSecrets: []
+imagePullPolicy: IfNotPresent
+publicUrl: ""
+ingestUrl: ""
+podSecurityContext:
+  runAsNonRoot: true
+  fsGroup: 10001
+  seccompProfile: {type: RuntimeDefault}
+containerSecurityContext:
+  allowPrivilegeEscalation: false
+  readOnlyRootFilesystem: true
+  capabilities: {drop: ["ALL"]}
+nodeSelector: {}
+tolerations: []
+affinity: {}
+initialDelaySeconds: 30
+extraVolumes: []
+extraVolumeMounts: []
+tmp: {mount: /tmp, sizeLimit: 256Mi}
+storage:
+  className: ""
+  accessModes: [ReadWriteOnce]
+  mount: /data
+service:
+  type: ClusterIP
+  annotations: {}
+ingress:
+  enabled: true
+  paths:
+    - {component: be, path: /api, pathType: Prefix}
+    - {component: fe, path: /, pathType: Prefix}
+  host: jarvis.example.org
+  className: ""
+  tlsSecret: jarvis-tls
+  annotations: {}
+network:
+  enabled: true
+  # Replace with peers for the actual ingress controller or gateway.
+  ingressFrom:
+    - podSelector: {}  # Same namespace only until site peers are supplied.
+  ports:
+    dns: 53
+    https: 443
+    mongo: 27017
+    xmpp: 5222
+    redis: 6379
+    elastic: 9200
+  # A component entry replaces all generated egress rules for that component.
+  egressByComponent: {}
+  additionalEgress: []
+resources:
+  requests: {cpu: 100m, memory: 128Mi}
+  limits: {memory: 512Mi}
+workloads:
+  be:
+    command: ["python", "-m", "jarvis", "api"]
+    replicas: 2
+    port: 8000
+    health: /api/health
+    secret: jarvis-api
+  indexer:
+    command: ["python", "-m", "jarvis", "indexer"]
+    replicas: 1
+    secret: jarvis-indexer
+  scraper:
+    command: ["python", "-m", "jarvis", "scraper"]
+    replicas: 1
+    secret: jarvis-scraper
+  fe:
+    replicas: 2
+    port: 8080
+    health: /healthz
+  slack:
+    files: jarvis-slack
+    mount: /run/secrets/slack
+    storage: 2Gi
+  jabber:
+    patchedImageReady: false
+    indexReady: false
+    files: jarvis-jabber
+    mount: /etc/jabber
+  mattermost:
+    secret: jarvis-mattermost
+    storage: 2Gi
+    env:
+      MATTERMOST_URL: ""
+elastic:
+  enabled: true
+  fullnameOverride: jarvis-search
+  version: "9.2.0"
+  image: ""  # Override with the full mirrored Elasticsearch image including tag.
+  nodeSets:
+    - name: default
+      count: 3
+      podTemplate:
+        spec:
+          imagePullSecrets: []
+      config:
+        node.store.allow_mmap: false
+      volumeClaimTemplates:
+        - metadata: {name: elasticsearch-data}
+          spec:
+            accessModes: [ReadWriteOnce]
+            resources:
+              requests: {storage: 20Gi}
+externalElasticUrl: ""
+elasticCA:
+  secret: ""  # Defaults to the ECK public CA Secret for bundled search.
+  key: ca.crt
+  mount: /etc/elastic
+global:
+  imagePrefix: registry.example.org/jarvis/
+  librechat:
+    existingSecretName: jarvis-librechat
+librechat:
+  replicaCount: 2
+  imagePullSecrets: []
+  image:
+    pullPolicy: IfNotPresent
+    registry: registry.librechat.ai
+    repository: librechat-ai/librechat
+    tag: v0.8.9
+  serviceAccount:
+    automount: false
+  podLabels:
+    jarvis.io/component: librechat
+  resources:
+    requests: {cpu: 500m, memory: 1Gi}
+    limits: {memory: 3Gi}
+  autoscaling:
+    enabled: true
+    minReplicas: 2
+    maxReplicas: 5
+    targetCPUUtilizationPercentage: 75
+  mongodb: {enabled: false}
+  redis: {enabled: false}
+  meilisearch: {enabled: false}
+  librechat-rag-api: {enabled: false}
+  channelGateway: {enabled: false}
+  ingress:
+    enabled: true
+    className: ""
+    annotations: {}
+    hosts:
+      - host: chat.example.org
+        paths: [{path: /, pathType: Prefix}]
+    tls:
+      - secretName: jarvis-chat-tls
+        hosts: [chat.example.org]
+  librechat:
+    injectBundledCredentials: {mongodb: false, redis: false}
+    imageVolume:
+      enabled: true
+      accessModes: ReadWriteMany
+      size: 10Gi
+    configEnv:
+      DOMAIN_CLIENT: https://chat.example.org
+      DOMAIN_SERVER: https://chat.example.org
+      USE_REDIS: "true"
+      USE_REDIS_STREAMS: "true"
+      ALLOW_EMAIL_LOGIN: "false"
+      ALLOW_REGISTRATION: "false"
+      ALLOW_SOCIAL_LOGIN: "true"
+      ALLOW_SOCIAL_REGISTRATION: "true"
+      SEARCH: "false"
+    configYamlContent: |
+      version: 1.3.19
+      interface:
+        schedules: false
+      cache: true
+      endpoints:
+        agents:
+          remoteApi:
+            background:
+              enabled: true
+  volumes:
+    - name: uploads
+      persistentVolumeClaim: {claimName: jarvis-chat-uploads}
+  volumeMounts:
+    - name: uploads
+      mountPath: /app/uploads

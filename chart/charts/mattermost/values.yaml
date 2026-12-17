@@ -1,0 +1,3 @@
+image:
+  repository: jarvis-mattermost
+  tag: "0.1.0"

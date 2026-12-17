@@ -1,0 +1,174 @@
+{{- $public := default (printf "https://%s" .Values.ingress.host) .Values.publicUrl }}
+{{- $chat := .Values.librechat.librechat.configEnv.DOMAIN_SERVER }}
+{{- if or (not (hasPrefix "https://" $public)) (not (hasPrefix "https://" $chat)) }}
+{{- fail "Jarvis and LibreChat require public HTTPS origins" }}
+{{- end }}
+{{- if .Values.jabber.enabled }}
+{{- if or (not .Values.workloads.jabber.indexReady) (not .Values.workloads.jabber.patchedImageReady) }}
+{{- fail "Jabber requires workloads.jabber.patchedImageReady and indexReady" }}
+{{- end }}
+{{- end }}
+{{- $elastic := .Values.externalElasticUrl }}
+{{- if .Values.elastic.enabled }}
+{{- $elastic = printf "https://%s-es-http.%s.svc:%v" .Values.elastic.fullnameOverride .Release.Namespace .Values.network.ports.elastic }}
+{{- else if not (hasPrefix "https://" $elastic) }}
+{{- fail "externalElasticUrl must be an HTTPS endpoint when elastic.enabled=false" }}
+{{- end }}
+{{- range $component, $w := .Values.workloads }}
+{{- if or (not (has $component (list "slack" "jabber" "mattermost"))) (get (default dict (index $.Values $component)) "enabled") }}
+{{- $name := printf "%s-%s" $.Release.Name $component }}
+{{- $labels := dict "app.kubernetes.io/instance" $.Release.Name "jarvis.io/component" $component }}
+{{- $backend := has $component (list "be" "indexer" "scraper") }}
+{{- $image := (index $.Values (ternary "be" $component $backend)).image }}
+{{- $prefix := $.Values.global.imagePrefix }}
+{{- if hasKey $image "prefix" }}
+{{- $prefix = $image.prefix }}
+{{- end }}
+{{- if and $prefix (not (hasSuffix "/" $prefix)) }}
+{{- fail "Image prefixes must be empty or end with /" }}
+{{- end }}
+{{- $connector := has $component (list "slack" "mattermost" "jabber") }}
+{{- $ca := and $backend (or $.Values.elastic.enabled $.Values.elasticCA.secret) }}
+{{- $env := deepCopy (default dict $w.env) }}
+{{- if $backend }}
+{{- $_ := set $env "PUBLIC_URL" $public }}
+{{- $_ := set $env "ELASTIC_URL" $elastic }}
+{{- $_ := set $env "INGEST_URL" (default $public $.Values.ingestUrl) }}
+{{- if $ca }}
+{{- $_ := set $env "ELASTIC_CA_CERTS" (printf "%s/ca.crt" $.Values.elasticCA.mount) }}
+{{- end }}
+{{- end }}
+{{- if has $component (list "be" "slack" "mattermost") }}
+{{- $_ := set $env "LIBRECHAT_URL" $chat }}
+{{- end }}
+{{- if and (eq $component "mattermost") (not (hasPrefix "https://" $env.MATTERMOST_URL)) }}
+{{- fail "workloads.mattermost.env.MATTERMOST_URL must be HTTPS" }}
+{{- end }}
+{{- if not $w.serviceAccountName }}
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  namespace: {{ $.Release.Namespace | quote }}
+  name: {{ $name }}
+automountServiceAccountToken: false
+{{- end }}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  namespace: {{ $.Release.Namespace | quote }}
+  name: {{ $name }}
+spec:
+  replicas: {{ if $connector }}1{{ else }}{{ $w.replicas }}{{ end }}
+  strategy:
+    type: {{ if $connector }}Recreate{{ else }}RollingUpdate{{ end }}
+  selector:
+    matchLabels: {{ toJson $labels }}
+  template:
+    metadata:
+      labels: {{ toJson $labels }}
+    spec:
+      serviceAccountName: {{ default $name $w.serviceAccountName }}
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      imagePullSecrets: {{ toJson (default $.Values.imagePullSecrets $w.imagePullSecrets) }}
+      securityContext: {{ toJson (default $.Values.podSecurityContext $w.podSecurityContext) }}
+      nodeSelector: {{ toJson (default $.Values.nodeSelector $w.nodeSelector) }}
+      tolerations: {{ toJson (default $.Values.tolerations $w.tolerations) }}
+      affinity: {{ toJson (default $.Values.affinity $w.affinity) }}
+      containers:
+        - name: {{ $component }}
+          image: {{ printf "%s%s:%s" $prefix $image.repository $image.tag | quote }}
+          imagePullPolicy: {{ default $.Values.imagePullPolicy $image.pullPolicy }}
+          {{- with $w.command }}
+          command: {{ toJson . }}
+          {{- end }}
+          securityContext: {{ toJson (default $.Values.containerSecurityContext $w.containerSecurityContext) }}
+          resources: {{ toJson (default $.Values.resources $w.resources) }}
+          {{- with $w.secret }}
+          envFrom:
+            - secretRef: {name: {{ . | quote }}}
+          {{- end }}
+          {{- if $env }}
+          env:
+            {{- range $key, $value := $env }}
+            - name: {{ $key }}
+              value: {{ $value | quote }}
+            {{- end }}
+          {{- end }}
+          {{- if $w.port }}
+          ports:
+            - {name: http, containerPort: {{ $w.port }}}
+          readinessProbe:
+            httpGet: {path: {{ $w.health }}, port: http}
+          livenessProbe:
+            tcpSocket: {port: http}
+            initialDelaySeconds: {{ default $.Values.initialDelaySeconds $w.initialDelaySeconds }}
+          {{- end }}
+          volumeMounts:
+            {{- with concat $.Values.extraVolumeMounts (default list $w.extraVolumeMounts) }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+            - {name: tmp, mountPath: {{ $.Values.tmp.mount | quote }}}
+            {{- if $ca }}
+            - {name: ca, mountPath: {{ $.Values.elasticCA.mount | quote }}, readOnly: true}
+            {{- end }}
+            {{- if $w.storage }}
+            - {name: data, mountPath: {{ default $.Values.storage.mount $w.dataMount | quote }}}
+            {{- end }}
+            {{- if $w.files }}
+            - {name: credentials, mountPath: {{ $w.mount }}, readOnly: true}
+            {{- end }}
+      volumes:
+        {{- with concat $.Values.extraVolumes (default list $w.extraVolumes) }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+        - name: tmp
+          emptyDir: {sizeLimit: {{ $.Values.tmp.sizeLimit }}}
+        {{- if $ca }}
+        - name: ca
+          secret:
+            secretName: {{ default (printf "%s-es-http-certs-public" $.Values.elastic.fullnameOverride) $.Values.elasticCA.secret | quote }}
+            items: [{key: {{ $.Values.elasticCA.key | quote }}, path: ca.crt}]
+        {{- end }}
+        {{- if $w.files }}
+        - name: credentials
+          secret: {secretName: {{ $w.files }}, defaultMode: 0440}
+        {{- end }}
+        {{- if $w.storage }}
+        - name: data
+          persistentVolumeClaim: {claimName: {{ default $name $w.existingClaim | quote }}}
+        {{- if not $w.existingClaim }}
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  namespace: {{ $.Release.Namespace | quote }}
+  name: {{ $name }}
+  annotations: {helm.sh/resource-policy: keep}
+spec:
+  {{- with (default $.Values.storage.className $w.storageClassName) }}
+  storageClassName: {{ . | quote }}
+  {{- end }}
+  accessModes: {{ toJson (default $.Values.storage.accessModes $w.accessModes) }}
+  resources:
+    requests: {storage: {{ $w.storage }}}
+        {{- end }}
+        {{- end }}
+{{- if $w.port }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  namespace: {{ $.Release.Namespace | quote }}
+  name: {{ $name }}
+  annotations: {{ toJson (default $.Values.service.annotations $w.serviceAnnotations) }}
+spec:
+  type: {{ default $.Values.service.type $w.serviceType }}
+  selector: {{ toJson $labels }}
+  ports:
+    - {name: http, port: {{ default $w.port $w.servicePort }}, targetPort: http}
+{{- end }}
+{{- end }}
+{{- end }}

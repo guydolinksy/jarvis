@@ -1,0 +1,64 @@
+{{- if .Values.network.enabled }}
+{{- $ports := .Values.network.ports }}
+{{- range $component, $w := merge (dict "librechat" (dict "port" $.Values.librechat.service.containerPort)) (deepCopy .Values.workloads) }}
+{{- if or (not (has $component (list "slack" "jabber" "mattermost"))) (get (default dict (index $.Values $component)) "enabled") }}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  namespace: {{ $.Release.Namespace | quote }}
+  name: {{ $.Release.Name }}-{{ $component }}
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/instance: {{ $.Release.Name }}
+      jarvis.io/component: {{ $component }}
+  policyTypes: [Ingress, Egress]
+  {{- if $w.port }}
+  ingress:
+    - from: {{ toJson (default $.Values.network.ingressFrom $w.ingressFrom) }}
+      ports:
+        - {protocol: TCP, port: {{ $w.port }}}
+  {{- else }}
+  ingress: []
+  {{- end }}
+  {{- if hasKey $.Values.network.egressByComponent $component }}
+  egress: {{ toJson (index $.Values.network.egressByComponent $component) }}
+  {{- else if eq $component "fe" }}
+  egress: []
+  {{- else }}
+  egress:
+    - ports:
+        - {protocol: UDP, port: {{ $ports.dns }}}
+        - {protocol: TCP, port: {{ $ports.dns }}}
+    - ports:
+        - {protocol: TCP, port: {{ $ports.https }}}
+        {{- if has $component (list "be" "scraper" "indexer" "jabber" "librechat") }}
+        - {protocol: TCP, port: {{ $ports.mongo }}}
+        {{- end }}
+        {{- if eq $component "jabber" }}
+        - {protocol: TCP, port: {{ $ports.xmpp }}}
+        {{- end }}
+        {{- if eq $component "librechat" }}
+        - {protocol: TCP, port: {{ $ports.redis }}}
+        {{- end }}
+        {{- if and (not $.Values.elastic.enabled) (has $component (list "be" "scraper" "indexer")) }}
+        - {protocol: TCP, port: {{ $ports.elastic }}}
+        {{- end }}
+    {{- if and $.Values.elastic.enabled (has $component (list "be" "scraper" "indexer")) }}
+    - to:
+        - podSelector:
+            matchLabels:
+              elasticsearch.k8s.elastic.co/cluster-name: {{ $.Values.elastic.fullnameOverride }}
+      ports: [{protocol: TCP, port: {{ $ports.elastic }}}]
+    {{- end }}
+    {{- with $.Values.network.additionalEgress }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
+    {{- with $w.additionalEgress }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
+  {{- end }}
+{{- end }}
+{{- end }}
+{{- end }}

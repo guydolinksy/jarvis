@@ -1,0 +1,56 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Jarvis | Management</title>
+<link rel="stylesheet" href="/style.css">
+<script type="module" src="/app.js"></script>
+</head>
+<body>
+<aside>
+<strong class="brand"><svg width="34" height="34" viewBox="0 0 36 36" aria-hidden="true"><path fill="#67e8c3" d="M4 4h12v12H4zm16 0h12v19L19 35H5V23h15z"/></svg>Jarvis</strong>
+<nav aria-label="Management" hidden>
+<a href="#overview" data-admin>Overview</a>
+<a href="#search">Search</a>
+<a href="#sso" data-admin>Single sign-on</a>
+<a href="#settings">Personal settings</a>
+</nav>
+<footer hidden><strong id="name"></strong><small id="email"></small><button id="logout">Sign out</button></footer>
+</aside>
+<main>
+<div class="context">Management console <span id="org"></span></div>
+<h1 tabindex="-1">Connecting…</h1>
+<p id="status" role="status"></p>
+<div id="view"></div>
+</main>
+<template id="login">
+<section><h2>Welcome to Jarvis</h2><p>Use your organization account to continue.</p><a class="button" href="/api/v1/auth/login">Sign in with SSO →</a></section>
+</template>
+<template id="overview">
+<div class="line"><span id="updated"></span><button id="refresh">Refresh</button></div>
+<div class="metrics"></div>
+<section><h2>Indexing queue</h2><p id="queue"></p><a href="#search">Search authorized records →</a></section>
+</template>
+<template id="sso">
+<form>
+<h2>OpenID Connect</h2>
+<p>Register this callback URL with your identity provider.</p><code></code>
+<label>Issuer URL<input name="issuer" type="url" pattern="https://.+" required placeholder="https://identity.example.org"></label>
+<label>Client ID<input name="client_id" required></label>
+<label>Client secret<input name="client_secret" autocomplete="new-password" type="password"><small></small></label>
+<label>Administrator emails<textarea name="admin_emails" rows="4" required></textarea><small>One email address per line. Keep your own address to retain access.</small></label>
+<button>Save sign-in settings</button>
+</form>
+</template>
+<template id="settings">
+<form><h2>LiteLLM API key</h2><p id="keyState"></p>
+<label>New API key<input type="password" required autocomplete="new-password" name="api_key"></label>
+<button>Save key</button></form>
+</template>
+<template id="search">
+<form role="search"><label for="query">Search records you have permission to read</label>
+<div class="line"><input id="query" name="query" type="search" required autocomplete="off"><button>Search</button></div></form>
+<div id="results"></div>
+</template>
+</body></html>

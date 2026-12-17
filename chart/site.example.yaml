@@ -1,0 +1,36 @@
+# Example overlay for a site-managed HTTPS gateway and an existing search service.
+# Replace all hosts, peer selectors and Secret names with site values.
+global:
+  imagePrefix: mirror.site.invalid/apps/
+imagePullSecrets: [{name: mirror-auth}]
+publicUrl: https://jarvis.site.invalid
+ingress:
+  enabled: false
+network:
+  ingressFrom:
+    - namespaceSelector:
+        matchLabels:
+          kubernetes.io/metadata.name: site-gateway
+      podSelector:
+        matchLabels:
+          app: gateway
+storage:
+  className: site-block
+elastic:
+  enabled: false
+externalElasticUrl: https://search.site.invalid:9200
+elasticCA:
+  secret: search-ca
+  key: ca.crt
+librechat:
+  image:
+    registry: mirror.site.invalid
+    repository: upstream/librechat
+    tag: v0.8.9
+  imagePullSecrets: [{name: mirror-auth}]
+  ingress:
+    enabled: false
+  librechat:
+    configEnv:
+      DOMAIN_CLIENT: https://chat.site.invalid
+      DOMAIN_SERVER: https://chat.site.invalid
