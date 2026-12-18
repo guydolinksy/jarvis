@@ -47,3 +47,69 @@ pre {white-space:pre-wrap;font:inherit;overflow-wrap:anywhere}
  footer small {display:none}
  footer button {margin:0;flex-shrink:0}
 }
+select {padding:11px;width:100%;font:inherit;border:1px solid #b6c6ce;border-radius:7px;background:white;color:inherit}
+.actions {display:flex;gap:12px;flex-wrap:wrap;align-items:center}
+.secondary {background:#e5efed;color:#11574f}
+.secondary:hover {background:#d0e7e2}
+input[type=checkbox] {display:inline-block;width:auto;margin-right:8px;accent-color:#096c60}
+fieldset.actions {border:0;padding:0;margin:0;min-width:0}
+#view > div:has(.service) {margin-top:32px}
+.service {max-width:680px;margin-top:12px}
+.service summary {cursor:pointer;font-weight:600;padding:16px;background:#e5efed;color:#11574f;border-radius:8px}
+#chatSettings fieldset {border:0;margin:0;padding:0;min-width:0}
+#chatSettings h2,#chosenCount {margin-right:auto}
+#chatSettings ul {list-style:none;padding:0;margin:12px 0}
+#chatSettings li {display:flex;align-items:center;justify-content:space-between;gap:12px;border-top:1px solid #dce4e9;padding:14px 0}
+#chatSettings li label,#chatSettings .line label {margin:0;display:flex;align-items:center;min-width:0;cursor:pointer}
+#chatSettings input[type=checkbox] {flex:none;width:18px;height:18px;margin:0 12px 0 0}
+#chatSettings button[role=switch] {min-width:98px;border-radius:24px;padding:9px 13px}
+#chatSettings button[aria-checked=false] {background:#e6ebef;color:#354555}
+.chatBar {position:sticky;bottom:14px;z-index:1;padding:14px;color:white;background:#102633;border-radius:12px;box-shadow:0 6px 22px #10263333}
+.chatBar button:disabled {cursor:default;opacity:.55}
+#chatSettings [role=status]:empty {display:none}
+@media(max-width:520px){.chatBar {gap:8px}.chatBar button {padding:10px;font-size:14px}#chosenCount {width:100%}}
+.libraryPanel {border:0;padding:0;margin:0;min-width:0}
+.libraryTabs {margin:24px 0 18px}
+.libraryTabs [aria-pressed=false] {background:white;color:#155c53;border:1px solid #b6c6ce}
+#reloadResources {margin-left:auto}
+.libraryFilters {display:grid;grid-template-columns:2fr 1fr;gap:16px}
+.libraryFilters label {margin:0}
+.libraryFilters select {margin-top:6px}
+.libraryPanel article h2 {margin:4px 0 12px}
+.libraryPanel article > small:first-child {color:#096c60;font-weight:600}
+.resourceDetail pre {max-height:48vh;overflow:auto;padding:16px;background:#f4f6f8;border-radius:8px;white-space:pre-wrap}
+@media(max-width:620px){.libraryFilters {grid-template-columns:1fr}#reloadResources {margin-left:0}}
+#directory {padding:clamp(14px,2.5vw,28px)}
+#directory .line input {max-width:22rem;flex:1}
+#directory fieldset {border:0;padding:0;margin:22px 0 12px;display:grid;grid-template-columns:repeat(auto-fit,minmax(min(126px,100%),1fr));gap:8px;min-width:0}
+#directory label {border:1px solid #dce4e9;border-radius:10px;margin:0;padding:12px;color:#516573;font-size:14px;cursor:pointer}
+#directory label:has(:checked) {background:#145652;color:white;border-color:#145652}
+#directory input[type=radio] {display:inline-block;width:auto;margin:0 7px 0 0;accent-color:#36b79e}
+#directory label strong {display:block;font-size:28px;letter-spacing:-1px}
+#directory table {border-collapse:collapse;width:100%;text-align:left;table-layout:fixed;font-size:14px}
+#directory th {color:#516573}
+#directory th:first-child {width:38px}
+#directory th:last-child {width:48px}
+#directory td,#directory th {padding:8px 4px;border-bottom:1px solid #dce4e9}
+#directory td:nth-child(2) {font-weight:600}
+#directory tbody tr:is(:hover,:focus-within,:has(:checked)) {background:#f0f7f6}
+#directory input[type=checkbox] {width:19px;height:19px;margin:0;vertical-align:middle;cursor:pointer}
+#directory td button {display:grid;place-items:center;padding:0;width:42px;height:42px}
+@media(hover:hover) and (pointer:fine) {
+ #directory tbody tr:not(:hover):not(:focus-within) button {opacity:0}
+}
+@media(any-pointer:coarse) {
+ #directory tbody tr:not(:hover):not(:focus-within) button {opacity:1}
+}
+#userCount {font-size:14px}
+#paging {justify-content:flex-end;margin:16px 0}
+#paging button:disabled {cursor:default}
+#directory .chatBar strong {margin-right:auto}
+#outcomes:not(:empty) {margin-top:18px;padding:16px;background:#edf6f4;border-radius:10px}
+#outcomes ul {padding-left:20px;margin-bottom:0}
+@media(max-width:450px) {
+ #directory fieldset {grid-template-columns:repeat(2,1fr)}
+ #directory label {padding:9px}
+ #directory table {font-size:13px}
+ #directory th:first-child {width:30px}
+}

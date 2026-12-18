@@ -13,8 +13,11 @@
 <nav aria-label="Management" hidden>
 <a href="#overview" data-admin>Overview</a>
 <a href="#search">Search</a>
-<a href="#sso" data-admin>Single sign-on</a>
-<a href="#settings">Personal settings</a>
+<a href="#library">Resource library</a>
+<a href="#connections">My connections</a>
+<a href="#catalog" data-admin>Manage resources</a>
+<a href="#groups" data-admin>Group onboarding</a>
+<a href="#settings">Settings</a>
 </nav>
 <footer hidden><strong id="name"></strong><small id="email"></small><button id="logout">Sign out</button></footer>
 </aside>
@@ -29,22 +32,89 @@
 </template>
 <template id="overview">
 <div class="line"><span id="updated"></span><button id="refresh">Refresh</button></div>
+<section id="directory">
+<div class="line"><h2>Users</h2><input type="search" aria-label="Search users" placeholder="Search users"></div>
+<fieldset aria-label="Filter users"></fieldset>
+<small>Active users had activity in the last 7 days. Invited users have never been active. Walk-ins contacted Jarvis without a configured group and may also appear in other counts.</small>
+<p role="status" id="userCount"></p>
+<table><thead><tr><th><input type="checkbox" aria-label="Select everyone on this page"></th><th>Name</th><th>Last activity</th><th aria-label="Actions"></th></tr></thead><tbody></tbody></table>
+<div class="actions" id="paging"><button class="secondary">Previous</button><button class="secondary">Next</button></div>
+<div class="actions chatBar" hidden><strong></strong><button class="secondary">Clear</button><button>Onboard again</button></div>
+<div id="outcomes" role="status" tabindex="-1"></div>
+</section>
 <div class="metrics"></div>
 <section><h2>Indexing queue</h2><p id="queue"></p><a href="#search">Search authorized records →</a></section>
 </template>
-<template id="sso">
-<form>
-<h2>OpenID Connect</h2>
-<p>Register this callback URL with your identity provider.</p><code></code>
-<label>Issuer URL<input name="issuer" type="url" pattern="https://.+" required placeholder="https://identity.example.org"></label>
-<label>Client ID<input name="client_id" required></label>
-<label>Client secret<input name="client_secret" autocomplete="new-password" type="password"><small></small></label>
-<label>Administrator emails<textarea name="admin_emails" rows="4" required></textarea><small>One email address per line. Keep your own address to retain access.</small></label>
-<button>Save sign-in settings</button>
-</form>
+<template id="groups">
+<p>Choose a discovered group and set its defaults. The first enabled match wins, ordered by ascending priority then group ID. Defaults are copied once. No group assignment is saved. Never include passwords or access tokens in a system prompt.</p>
+<div id="presets"></div>
+</template>
+<template id="library">
+<p>Browse skills, agents and prompt templates available to your current groups. Save a personal copy to keep the version you choose. Later edits to the original won’t change your copy.</p>
+<fieldset class="libraryPanel">
+<div class="actions libraryTabs">
+<button id="browseResources" aria-pressed="true">Available</button>
+<button id="myResources" aria-pressed="false">My copies</button>
+<button id="reloadResources" class="secondary">Refresh</button>
+</div>
+<div class="libraryFilters">
+<label>Search resources<input id="resourceQuery" type="search" autocomplete="off" placeholder="Search by name or description"></label>
+<label>Resource type<select id="resourceKind"><option value="">All types</option></select></label>
+</div>
+<p id="resourceState" role="status"></p>
+<div id="resourceRows"></div>
+</fieldset>
+</template>
+<template id="catalog">
+<p>Publish resources to specific directory groups. Changes affect future copies only.</p>
+<fieldset class="libraryPanel">
+<div class="actions"><button id="addResource">New resource</button><button id="refreshCatalog" class="secondary">Refresh</button></div>
+<div id="resourceEditor"></div>
+<p id="catalogState" role="status"></p>
+<div id="catalogRows"></div>
+</fieldset>
+</template>
+<template id="connections">
+<p>Manage your messaging connections. Never paste passwords or tokens into a chat.</p>
+<div id="platforms"></div>
 </template>
 <template id="settings">
-<form><h2>LiteLLM API key</h2><p id="keyState"></p>
+<section id="chatSettings">
+<fieldset>
+<div class="actions"><h2>Group chats</h2><button id="refreshChats" class="secondary">Refresh</button></div>
+<p>Enable a group chat to have its messages trigger your agent in your own LibreChat conversation. Answers stay in LibreChat. Your choices affect only you, and personal imports are separate.</p>
+<p role="status"></p>
+<div id="chatChoices" hidden>
+<label>When Jarvis discovers a group chat
+<select><option value="opt_out">Opt out · Enable new chats by default</option>
+<option value="opt_in">Opt in · Keep new chats disabled</option></select>
+<small>Changing this default leaves every discovered chat unchanged.</small></label>
+<label>Search chats<input type="search" placeholder="Name, platform, instance or channel ID" autocomplete="off"></label>
+<div class="line"><label><input type="checkbox" id="allChats">Select all shown</label><span id="chatCount" aria-live="polite"></span></div>
+<ul></ul>
+<div class="actions chatBar" hidden>
+<strong id="chosenCount" aria-live="polite"></strong>
+<button id="enableChats">Enable all</button><button id="disableChats">Disable all</button>
+<button class="secondary" id="clearChats">Clear selection</button>
+</div>
+</div>
+</fieldset>
+</section>
+<article>
+<label>Your Jarvis user ID<input id="ownUserId" readonly autocomplete="off" spellcheck="false"></label>
+<button type="button" id="copyUserId" class="secondary">Copy user ID</button>
+<small id="copyResult" role="status"></small>
+</article>
+<form id="promptForm">
+<h2>Personal system prompt</h2>
+<p>New channel chats start with these instructions and a fresh history. Existing chats and your welcome chat stay unchanged. Jarvis safety instructions still apply.</p>
+<label>Instructions for new chats<textarea name="system_prompt" rows="6" maxlength="16000" autocomplete="off" spellcheck="false" aria-describedby="promptHelp"></textarea></label>
+<p id="promptHelp">Up to 16,000 characters. Leave this blank and save to use the original prompt copied at onboarding. Keep passwords and API keys out of your instructions.</p>
+<button>Save prompt</button>
+</form>
+<form id="keyForm"><h2>Personal LiteLLM API key</h2>
+<p>New channel chats belong to your LibreChat account. Each chat uses your personal LiteLLM credential after it syncs with LibreChat. The key stays out of the conversation.</p>
+<p id="keyState"></p>
 <label>New API key<input type="password" required autocomplete="new-password" name="api_key"></label>
 <button>Save key</button></form>
 </template>

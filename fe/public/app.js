@@ -1,7 +1,13 @@
+import {userOverview} from './overview.js';
+import {library, catalog} from './library.js';
+import {chatSettings} from './chats.js';
+import {groups, connections, requested, serviceSettings} from './onboarding.js';
+
 const $ = selector => document.querySelector(selector);
 const titles = {
-  overview: 'Organization overview', search: 'Search', settings: 'Personal settings',
-  sso: 'Single sign-on', login: 'Sign in'
+  catalog: 'Manage resources', library: 'Resource library', overview: 'Organization overview', search: 'Search', settings: 'Settings',
+  groups: 'Group onboarding', connections: 'My connections',
+  login: 'Sign in'
 };
 let user;
 let page;
@@ -30,7 +36,7 @@ async function api(path, method = 'GET', data) {
 }
 
 function showSession(profile) {
-  user = profile;
+  user = profile && {...profile, admin: profile.admin === true};
   $('nav').hidden = $('footer').hidden = !user;
   $('#name').textContent = user?.name || user?.id || '';
   $('#email').textContent = user?.email || '';
@@ -74,8 +80,7 @@ function mount(name) {
   $('#view').replaceChildren($('#' + name).content.cloneNode(true));
 }
 
-function submit(handler) {
-  const form = $('form');
+function submit(handler, form = $('form')) {
   form.onsubmit = event => {
     event.preventDefault();
     const button = form.querySelector('button');
@@ -87,10 +92,21 @@ function submit(handler) {
 }
 
 async function overview() {
-  const counts = await api('analytics');
   mount('overview');
+  const panel = $('#directory');
+  userOverview(panel, {api, run, element, signal: page.signal});
+  $('#refresh').onclick = render;
+  const counts = await api('analytics').catch(error => {
+    if (error.status === 401) throw error;
+    return null;
+  });
+  if (!panel.isConnected) return;
+  if (!counts) {
+    $('#queue').textContent = 'Indexing metrics unavailable.';
+    return;
+  }
   const labels = {
-    indexed: 'Indexed', pending: 'Pending', users: 'Users',
+    indexed: 'Indexed', pending: 'Pending',
     accepted: 'Accepted submissions', duplicates: 'Duplicates', searches: 'Searches'
   };
   for (const [key, label] of Object.entries(labels)) {
@@ -101,39 +117,47 @@ async function overview() {
   $('#queue').textContent = counts.pending === 0 ? 'No records are waiting for indexing.'
     : counts.pending.toLocaleString() + ' pending. Accepted records may take time to appear in search.';
   $('#updated').textContent = 'Updated ' + new Date().toLocaleTimeString();
-  $('#refresh').onclick = event => run(overview, event.currentTarget);
-}
-
-function sso(config) {
-  mount('sso');
-  $('code').textContent = location.origin + '/api/v1/auth/callback';
-  const fields = $('form').elements;
-  fields.issuer.value = config.issuer || '';
-  fields.client_id.value = config.client_id || '';
-  fields.admin_emails.value = config.admin_emails.join('\n');
-  fields.client_secret.required = !config.client_secret_configured;
-  fields.client_secret.nextElementSibling.textContent = config.client_secret_configured
-    ? 'Leave blank to keep the existing secret.' : 'Required for this provider.';
-  submit(async data => {
-    data.admin_emails = [...new Set(data.admin_emails.split(/\r?\n/).map(x => x.trim()).filter(Boolean))];
-    if (!data.client_secret) delete data.client_secret;
-    if (!data.admin_emails.length) return 'Enter at least one administrator email.';
-    if (!data.admin_emails.some(email => email.toLowerCase() === user.email.toLowerCase()) &&
-        !confirm('You may lose administrator access. Save anyway?')) return 'Changes canceled.';
-    sso(await api('sso', 'PUT', data));
-    return 'Sign-in settings saved.';
-  });
 }
 
 function settings(config) {
   mount('settings');
-  $('#keyState').textContent = config.litellm_key_configured
-    ? 'A key is configured. Saving a new key replaces it.' : 'No personal key is configured.';
+  const ownId = $('#ownUserId');
+  const result = $('#copyResult');
+  ownId.value = user.id;
+  ownId.onclick = () => ownId.select();
+  $('#copyUserId').onclick = async () => {
+    try {
+      await navigator.clipboard.writeText(ownId.value);
+      result.textContent = 'User ID copied.';
+    } catch {
+      ownId.focus();
+      ownId.select();
+      result.textContent = 'Your ID is selected. Use your device’s Copy command.';
+    }
+  };
+  const promptForm = $('#promptForm');
+  promptForm.elements.system_prompt.value = config.system_prompt ?? '';
+  submit(async ({system_prompt}) => {
+    const value = system_prompt.trim() ? system_prompt : '';
+    await api('settings/prompt', 'PUT', {system_prompt: value});
+    return value ? 'Personal prompt saved for new channel chats.' : 'Group default restored for new channel chats.';
+  }, promptForm);
+  const keyState = $('#keyState');
+  const keyStatus = {
+    pending: 'Waiting for LibreChat to confirm the key.',
+    ready: 'LibreChat reports a saved credential.',
+    key_required: 'A personal key is required.',
+    revoked: 'The key has been revoked.',
+    unavailable: 'LibreChat key status is unavailable.',
+    blocked: 'Key synchronization is blocked.'
+  };
+  keyState.textContent = [config.litellm_key_configured ? 'Jarvis has a saved key.' : 'No key saved in Jarvis.',
+    keyStatus[config.litellm_status]].filter(Boolean).join(' ');
   submit(async data => {
     await api('settings/litellm', 'PUT', data);
-    settings({litellm_key_configured: true});
-    return 'Key saved.';
-  });
+    keyState.textContent = 'Key saved in Jarvis. Reopen Settings to check LibreChat synchronization.';
+    return 'Key saved in Jarvis.';
+  }, $('#keyForm'));
 }
 
 function search() {
@@ -157,10 +181,10 @@ function search() {
 function render() {
   page?.abort();
   page = new AbortController();
-  const requested = location.hash.slice(1);
+  const route = location.hash.slice(1);
   const allowed = [...document.querySelectorAll('nav a')].filter(a => !a.hidden);
   const name = !user ? 'login' : allowed.some(a => a.hash === location.hash)
-    ? requested : user.admin ? 'overview' : 'search';
+    ? route : user.admin ? 'overview' : 'search';
   for (const link of document.querySelectorAll('nav a')) {
     if (link.hash === '#' + name) link.setAttribute('aria-current', 'page');
     else link.removeAttribute('aria-current');
@@ -170,11 +194,31 @@ function render() {
   $('h1').focus();
   document.title = titles[name] + ' | Jarvis';
   status();
-  if (!user) mount('login');
+  if (!user) {
+    mount('login');
+    if (requested && location.hash === '#connections') {
+      $('#view a').href += '?platform=' + requested;
+    }
+  }
+  else if (name === 'catalog' && user.admin) catalog({api, mount, run});
+  else if (name === 'library') library({api, mount, run});
+  else if (name === 'groups') run(() => groups({api, mount, run}));
+  else if (name === 'connections') run(() => connections({api, mount, run}));
   else if (name === 'overview') run(overview);
   else if (name === 'search') search();
-  else if (name === 'settings') run(async () => settings(await api('settings')));
-  else run(async () => sso(await api('sso')));
+  else if (name === 'settings') run(async () => {
+    settings(await api('settings'));
+    const chats = $('#chatSettings');
+    await chatSettings(chats, {api, run});
+    if (user?.admin && chats.isConnected) {
+      const panel = element('div', '');
+      $('#view').append(panel);
+      const retry = element('button', 'Reload messaging services');
+      retry.onclick = () => run(() => serviceSettings(panel, {api, run}), retry);
+      panel.append(retry);
+      await run(() => serviceSettings(panel, {api, run}), retry);
+    }
+  });
 }
 
 function start() {
