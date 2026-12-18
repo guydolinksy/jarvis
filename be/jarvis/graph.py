@@ -7,7 +7,7 @@ from uuid import uuid4
 import httpx
 from pymongo import ReturnDocument
 
-from .core import cfg, db, decrypt, digest, encrypt, events, now, secure, tracer
+from .core import cfg, db, decrypt, digest, encrypt, events, now, http_url, tracer
 
 FIRST = ('https://graph.microsoft.com/v1.0/me/mailFolders/inbox/messages/delta'
          '?$select=id,subject,bodyPreview,webLink,lastModifiedDateTime')
@@ -32,10 +32,11 @@ def refresh(client, source, state, owner):
 
 def page(client, source, state, owner):
     link = decrypt(state['checkpoint']) if state.get('checkpoint') else FIRST
-    if urlsplit(link).netloc != 'graph.microsoft.com':
+    target = urlsplit(link)
+    if target.scheme != 'https' or target.netloc != 'graph.microsoft.com':
         raise ValueError('Unexpected Graph host')
     token = refresh(client, source, state, owner)
-    response = client.get(secure(link), headers={
+    response = client.get(http_url(link), headers={
         'Authorization': 'Bearer ' + token,
         'Prefer': 'odata.maxpagesize=20, IdType="ImmutableId"'})
     data = response.raise_for_status().json()
@@ -57,7 +58,7 @@ def page(client, source, state, owner):
     return pending
 
 
-def sync(client, source):
+def sync(client, ingest, source):
     key = digest(cfg.org_id, source.source_id)
     identity = digest(source.tenant, source.client_id, source.user_id)
     db.scrapers.update_one({'_id': key}, {'$setOnInsert': {'due': now(), 'binding': identity}}, upsert=True)
@@ -73,7 +74,7 @@ def sync(client, source):
     pending = decrypt(state['pending']) if state.get('pending') else page(client, source, state, owner)
     for row in pending['rows']:
         save(owner, due=now() + timedelta(minutes=3))
-        result = client.post(secure(cfg.ingest_url) + '/api/v1/ingest', json=row,
+        result = ingest.post(cfg.ingest_url + '/api/v1/ingest', json=row,
                              headers={'Authorization': 'Bearer ' + source.token.get_secret_value()})
         if result.status_code in (400, 401, 403, 409, 422):
             save(owner, blocked=result.status_code, due=None)
@@ -88,13 +89,15 @@ def sync(client, source):
 def scrape_loop():
     if cfg.graph_sources and not cfg.ingest_url:
         raise RuntimeError('INGEST_URL is required for configured Graph sources')
-    with httpx.Client(timeout=25) as client:
+    # Keep private service traffic independent of external Graph proxy settings.
+    with (httpx.Client(timeout=25) as client,
+          httpx.Client(timeout=25, trust_env=False, follow_redirects=False) as ingest):
         while True:
             for source in cfg.graph_sources:
                 try:
                     with tracer.start_as_current_span('scrape', record_exception=False,
                                                       set_status_on_exception=False):
-                        sync(client, source)
+                        sync(client, ingest, source)
                 except Exception:
                     events.add(1, {'operation': 'scrape_error'})
                     print('Graph sync deferred', flush=True)

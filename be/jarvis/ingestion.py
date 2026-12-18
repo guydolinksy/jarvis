@@ -1,5 +1,4 @@
 import hmac
-import ssl
 import time
 from datetime import timedelta
 from typing import Literal
@@ -40,7 +39,7 @@ class Record(BaseModel):
 
 
 def accept(record, token):
-    if not any(hmac.compare_digest(token.encode(), p.token.get_secret_value().encode())
+    if record.source_id.startswith("mining:") or not any(hmac.compare_digest(token.encode(), p.token.get_secret_value().encode())
                and record.source_id in p.sources for p in cfg.producers):
         raise HTTPException(403, 'Source not granted')
     key = digest(cfg.org_id, record.source_id, record.record_id)
@@ -85,8 +84,8 @@ def elastic():
     elif cfg.elastic_password:
         auth = (cfg.elastic_username, cfg.elastic_password.get_secret_value())
     return httpx.Client(base_url=cfg.elastic_url.rstrip('/') + '/jarvis-v1/',
-                        headers=headers, auth=auth, timeout=15,
-                        verify=ssl.create_default_context(cafile=cfg.elastic_ca_certs))
+                        headers=headers, auth=auth, timeout=15, follow_redirects=False,
+                        trust_env=not cfg.elastic_url.startswith('http://'))
 
 
 def index_one(client):
@@ -146,12 +145,19 @@ def search(user_id, query):
         if result.status_code == 404:
             return []
         hits = result.raise_for_status().json()['hits']['hits']
+    from .mining import grants
+    allowed = None
     results = []
     for hit in hits:
         row = db.records.find_one({'_id': hit['_id'], 'org': cfg.org_id,
                                    'users': user_id, 'version': hit['_source']['version']})
         if row:
             body = decrypt(row['body'])
+            if body['source_id'].startswith('mining:'):
+                if allowed is None:
+                    allowed = {f'mining:{platform}:{user_id}' for platform in grants(user_id)}
+                if body['source_id'] not in allowed:
+                    continue
             results.append({k: body[k] for k in ('source_id', 'record_id', 'content', 'provenance')})
     count('searches')
     return results

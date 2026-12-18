@@ -4,7 +4,7 @@ import logging
 from .core import telemetry
 
 parser = argparse.ArgumentParser()
-parser.add_argument('role', choices=['api', 'indexer', 'scraper'], nargs='?', default='api')
+parser.add_argument('role', choices=['api', 'indexer', 'scraper', 'onboarding'], nargs='?', default='api')
 role = parser.parse_args().role
 logging.getLogger('httpx').disabled = True
 telemetry()
@@ -14,6 +14,9 @@ if role == 'api':
 elif role == 'indexer':
     from .ingestion import index_loop
     index_loop()
+elif role == 'onboarding':
+    from .onboarding import monitor
+    monitor()
 else:
     from .graph import scrape_loop
     scrape_loop()

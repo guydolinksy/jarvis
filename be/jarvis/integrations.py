@@ -1,12 +1,10 @@
-from datetime import timedelta
-from uuid import uuid4
-
 import httpx
 from fastapi import APIRouter, Depends, HTTPException
-from pydantic import BaseModel, Field, SecretStr
+from pydantic import BaseModel, ConfigDict, Field, SecretStr
 
 from .auth import current
-from .core import cfg, db, decrypt, encrypt, now, secure
+from .core import cfg, db, decrypt, encrypt, http_url
+from .credentials import change_key, credential_status
 
 router = APIRouter()
 
@@ -17,62 +15,33 @@ class Key(BaseModel):
 
 @router.get('/settings')
 def settings(user=Depends(current)):
-    return {'litellm_key_configured': bool(db.users.find_one(
-        {'_id': user['id'], 'litellm': {'$exists': True}}, {'_id': 1}))}
+    prompt = db.user_prompts.find_one({'_id': user['id'], 'org': cfg.org_id})
+    return {'system_prompt': decrypt(prompt['prompt']) if prompt else '',
+            **credential_status(user['id'])}
+
+
+class Prompt(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+    system_prompt: str = Field(max_length=16000)
+
+
+@router.put('/settings/prompt', status_code=204)
+def store_prompt(data: Prompt, user=Depends(current)):
+    key = {'_id': user['id'], 'org': cfg.org_id}
+    if data.system_prompt.strip():
+        db.user_prompts.update_one(key, {'$set': {'prompt': encrypt(data.system_prompt)}}, upsert=True)
+    else:
+        db.user_prompts.delete_one(key)
 
 
 @router.put('/settings/litellm', status_code=204)
 def store_key(data: Key, user=Depends(current)):
-    db.users.update_one({'_id': user['id']}, {'$set': {'litellm': encrypt(data.api_key.get_secret_value())},
-                                           '$unset': {'generating': ''}})
+    change_key(user['id'], data.api_key.get_secret_value())
 
 
-class Chat(BaseModel):
-    model: str = Field(min_length=1, max_length=256)
-    prompt: str = Field(min_length=1, max_length=100000)
-
-
-class NoKeyError(Exception):
-    pass
-
-
-def complete(uid, data):
-    row = db.users.find_one({'_id': uid}, {'litellm': 1})
-    if not row.get('litellm'):
-        raise NoKeyError
-    r = httpx.post(secure(cfg.litellm_url) + '/chat/completions',
-                   headers={'Authorization': 'Bearer ' + decrypt(row['litellm'])},
-                   json={'model': data.model, 'messages': [{'role': 'user', 'content': data.prompt}]},
-                   timeout=120)
-    if r.status_code == 401:
-        raise HTTPException(401, 'LiteLLM rejected the supplied key')
-    return {'answer': r.raise_for_status().json()['choices'][0]['message']['content']}
-
-
-@router.post('/litellm/chat')
-def chat(data: Chat, user=Depends(current)):
-    if not cfg.litellm_url:
-        raise HTTPException(503, 'LiteLLM is disabled')
-    uid = user['id']
-    try:
-        return complete(uid, data)
-    except NoKeyError:
-        if not cfg.litellm_master_key:
-            return {'key_required': True, 'message': cfg.missing_key_message,
-                    'reply_endpoint': '/api/v1/settings/litellm'}
-    lease = uuid4().hex
-    claim = db.users.update_one({'_id': uid, 'litellm': {'$exists': False},
-                                 '$or': [{'generating': {'$exists': False}},
-                                         {'generating.until': {'$lte': now()}}]},
-                                {'$set': {'generating': {'id': lease, 'until': now() + timedelta(minutes=2)}}})
-    if not claim.modified_count:
-        raise HTTPException(409, 'Key provisioning in progress, retry')
-    result = httpx.post(secure(cfg.litellm_url) + '/key/generate',
-                        headers={'Authorization': 'Bearer ' + cfg.litellm_master_key.get_secret_value()},
-                        json={'user_id': uid}, timeout=30).raise_for_status().json()
-    db.users.update_one({'_id': uid, 'generating.id': lease},
-                        {'$set': {'litellm': encrypt(result['key'])}, '$unset': {'generating': ''}})
-    return complete(uid, data)
+@router.delete('/settings/litellm', status_code=204)
+def revoke_key(user=Depends(current)):
+    change_key(user['id'], None)
 
 
 class Skill(BaseModel):
@@ -89,11 +58,17 @@ class SkillFile(BaseModel):
 
 def management(uid, method, path, body):
     client = cfg.skill_clients.get(uid)
-    if not client or not cfg.librechat_url:
+    # The native skills router lives on LibreChat's regular service, separate
+    # from the restricted, single-use key and chat listener.
+    base = cfg.librechat_internal_url or cfg.librechat_url
+    if not client or not base:
         raise HTTPException(403, 'No approved skill identity')
-    auth = httpx.post(secure(client.token_url), auth=(client.client_id, client.client_secret.get_secret_value()),
+    if not cfg.librechat_internal_url:
+        base = http_url(base)
+    auth = httpx.post(http_url(client.token_url), auth=(client.client_id, client.client_secret.get_secret_value()),
                       data={'grant_type': 'client_credentials', 'scope': client.scope}).raise_for_status().json()
-    response = httpx.request(method, secure(cfg.librechat_url) + '/api/agents/v1/skills' + path,
+    response = httpx.request(method, base + '/api/agents/v1/skills' + path,
+                             trust_env=False, follow_redirects=False,
                              headers={'Authorization': 'Bearer ' + auth['access_token']},
                              json=body.model_dump(), timeout=30)
     if response.status_code in (400, 403, 404, 409, 422):
