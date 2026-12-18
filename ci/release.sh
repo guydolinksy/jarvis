@@ -12,14 +12,47 @@ next_patch() {
 }
 
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
-[[ $# == 0 ]] || die "Use IMAGE_PREFIX and CHART_OCI, no positional arguments"
-: "${CHART_OCI:?Set CHART_OCI to oci://registry/namespace without the chart name}"
+export PATH="$HOME/.local/bin:$PATH:/opt/homebrew/bin:/usr/local/bin"
+test_run=false
+if [[ $# == 1 && $1 == --test ]]; then
+    test_run=true
+    IMAGE_PREFIX=jarvis-ci.local/
+elif [[ $# != 0 ]]; then
+    die "Usage: ci/release.sh [--test]"
+fi
+chart_targets=()
+if ! "$test_run"; then
+    # An explicit empty namespace disables Docker Hub for private-only releases.
+    DOCKERHUB_NAMESPACE=${DOCKERHUB_NAMESPACE-guydo}
+    if [[ -n ${CHART_OCI:-} ]]; then
+        if [[ $CHART_OCI == https://* ]]; then
+            CHART_OCI="oci://${CHART_OCI#https://}"
+        fi
+        if [[ $CHART_OCI == oci://docker.io/* ]]; then
+            CHART_OCI="oci://registry-1.docker.io/${CHART_OCI#oci://docker.io/}"
+        fi
+        chart_targets+=("$CHART_OCI")
+    fi
+    if [[ -n ${DOCKERHUB_NAMESPACE:-} ]]; then
+        [[ $DOCKERHUB_NAMESPACE =~ ^[a-z0-9][a-z0-9_-]*$ ]] || die "Invalid Docker Hub namespace"
+        IMAGE_PREFIX=${IMAGE_PREFIX:-docker.io/$DOCKERHUB_NAMESPACE/}
+        hub="oci://registry-1.docker.io/$DOCKERHUB_NAMESPACE"
+        if [[ ${chart_targets[0]:-} != "$hub" ]]; then
+            chart_targets+=("$hub")
+        fi
+    fi
+    [[ ${#chart_targets[@]} -gt 0 ]] || die "Set DOCKERHUB_NAMESPACE or CHART_OCI"
+fi
 for cmd in docker helm yq; do
     command -v "$cmd" >/dev/null || die "Missing $cmd"
 done
 [[ $(yq --version) == *"version v4."* ]] || die "Use Mike Farah yq v4"
 registry='^[a-z0-9][a-z0-9.-]*(:[0-9]+)?(/[a-z0-9][a-z0-9._-]*)*$'
-[[ $CHART_OCI == oci://* && ${CHART_OCI#oci://} =~ $registry ]] || die "Invalid CHART_OCI"
+if ! "$test_run"; then
+    for target in "${chart_targets[@]}"; do
+        [[ ( $target == oci://* || $target == http://* ) && ${target#*://} =~ $registry ]] || die "Invalid chart destination"
+    done
+fi
 
 lock=ci/.release-lock
 mkdir "$lock" || die "Another release owns $lock"
@@ -31,12 +64,15 @@ base=$lock/original
 stage=$lock/chart
 cp -R chart "$base"
 cp -R "$base" "$stage"
+# Bundle the Jibre-owned extension only in the staged, offline Helm package.
+mkdir -p "$stage/files"
+cp jibre/jibre-auth.cjs "$stage/files/jibre-auth.cjs"
 prefix=${IMAGE_PREFIX:-$(yq -er '.global.imagePrefix' "$base/values.yaml")}
 [[ $prefix == */ && ${prefix%/} =~ $registry && $prefix != registry.example.org/* ]] ||
     die "Set IMAGE_PREFIX to a real registry path ending in /"
 [[ $(yq -er '.name' "$base/Chart.yaml") == jarvis ]] || die "Expected Jarvis chart"
 release=$(next_patch "$(yq -er '.version' "$base/Chart.yaml")")
-components=(be fe slack jabber mattermost)
+components=(be fe jibre slack jabber mattermost)
 images=()
 tags=()
 files=(Chart.yaml)
@@ -57,7 +93,7 @@ for component in "${components[@]}"; do
     ' "$base/$dir/Chart.yaml" >/dev/null || die "Inconsistent $component chart"
     NAME=$component TAG=$tag yq -e '
         [.dependencies[] | select(.name == strenv(NAME))] |
-        (length == 1) and .[0].version == strenv(TAG) and (.[0].repository // "") == ""
+        ((length == 1) and (.[0].version == strenv(TAG)) and ((.[0].repository // "") == ""))
     ' "$base/Chart.yaml" >/dev/null || die "Inconsistent $component dependency"
     files+=("$values" "$dir/Chart.yaml")
     tags+=("$next")
@@ -67,9 +103,11 @@ done
 for i in "${!components[@]}"; do
     docker build --tag "${images[i]}" "${components[i]}"
 done
-for image in "${images[@]}"; do
-    docker push "$image"
-done
+if ! "$test_run"; then
+    for image in "${images[@]}"; do
+        docker push "$image"
+    done
+fi
 
 # Only the private chart copy changes before OCI publication succeeds.
 for i in "${!components[@]}"; do
@@ -84,12 +122,32 @@ for i in "${!components[@]}"; do
 done
 TAG=$release yq -i '.version = strenv(TAG) | .appVersion = strenv(TAG) | .appVersion style="double"' "$stage/Chart.yaml"
 PREFIX=$prefix yq -i '.global.imagePrefix = strenv(PREFIX)' "$stage/values.yaml"
+# Ignore unrelated repositories configured on the developer or runner machine.
+export HELM_REPOSITORY_CONFIG="$PWD/$lock/repositories.yaml"
+export HELM_REPOSITORY_CACHE="$PWD/$lock/repository"
+mkdir -p "$HELM_REPOSITORY_CACHE"
 helm dependency update "$stage"
 helm package "$stage" --destination "$lock"
 if [[ -f $base/Chart.lock ]]; then files+=(Chart.lock); fi
 diff -qr "$base" chart || die "Chart changed during release"
-helm push "$lock/jarvis-$release.tgz" "$CHART_OCI"
-printf 'Published %s/jarvis:%s\n' "$CHART_OCI" "$release"
+if "$test_run"; then
+    helm show chart "$lock/jarvis-$release.tgz" >/dev/null
+    printf 'CI test passed. Built %s images and packaged jarvis-%s. No pushes or source changes.\n' "${#images[@]}" "$release"
+    exit 0
+fi
+for target in "${chart_targets[@]}"; do
+    destination="oci://${target#*://}"
+    push_args=("$lock/jarvis-$release.tgz" "$destination")
+    pull_flag=""
+    if [[ $target == http://* ]]; then
+        push_args+=(--plain-http)
+        pull_flag=" --plain-http"
+    fi
+    helm push "${push_args[@]}" ||
+        die "Check previously published destinations before retrying $target"
+    printf 'Published %s/jarvis:%s\n' "$target" "$release"
+    printf 'Pull with helm pull %s/jarvis --version %s%s\n' "$destination" "$release" "$pull_flag"
+done
 diff -qr "$base" chart || die "Chart changed during upload. Reconcile with the published chart before retrying."
 
 # Replace each file atomically. Undo our writes on a local failure.
