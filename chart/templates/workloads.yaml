@@ -1,24 +1,18 @@
-{{- $public := default (printf "https://%s" .Values.ingress.host) .Values.publicUrl }}
-{{- $chat := .Values.librechat.librechat.configEnv.DOMAIN_SERVER }}
-{{- if or (not (hasPrefix "https://" $public)) (not (hasPrefix "https://" $chat)) }}
-{{- fail "Jarvis and LibreChat require public HTTPS origins" }}
-{{- end }}
-{{- if .Values.jabber.enabled }}
-{{- if or (not .Values.workloads.jabber.indexReady) (not .Values.workloads.jabber.patchedImageReady) }}
-{{- fail "Jabber requires workloads.jabber.patchedImageReady and indexReady" }}
-{{- end }}
-{{- end }}
+{{- $beOrigin := include "jarvis.beOrigin" . }}
+{{- $public := include "jarvis.backendTarget" (dict "origin" (printf "https://%s" .Values.ingress.host) "url" .Values.publicUrl) }}
+{{- $chat := include "jarvis.backendTarget" (dict "url" .Values.librechat.librechat.configEnv.DOMAIN_SERVER "allowPath" true) }}
 {{- $elastic := .Values.externalElasticUrl }}
 {{- if .Values.elastic.enabled }}
-{{- $elastic = printf "https://%s-es-http.%s.svc:%v" .Values.elastic.fullnameOverride .Release.Namespace .Values.network.ports.elastic }}
-{{- else if not (hasPrefix "https://" $elastic) }}
-{{- fail "externalElasticUrl must be an HTTPS endpoint when elastic.enabled=false" }}
+{{- $scheme := ternary "http" "https" .Values.elastic.http.tls.selfSignedCertificate.disabled }}
+{{- $elastic = printf "%s://%s-es-http.%s.svc:%v" $scheme .Values.elastic.fullnameOverride .Release.Namespace .Values.network.ports.elastic }}
+{{- else }}
+{{- $elastic = include "jarvis.backendTarget" (dict "url" $elastic "allowPath" true) }}
 {{- end }}
 {{- range $component, $w := .Values.workloads }}
 {{- if or (not (has $component (list "slack" "jabber" "mattermost"))) (get (default dict (index $.Values $component)) "enabled") }}
 {{- $name := printf "%s-%s" $.Release.Name $component }}
 {{- $labels := dict "app.kubernetes.io/instance" $.Release.Name "jarvis.io/component" $component }}
-{{- $backend := has $component (list "be" "indexer" "scraper") }}
+{{- $backend := has $component (list "be" "indexer" "scraper" "onboarding") }}
 {{- $image := (index $.Values (ternary "be" $component $backend)).image }}
 {{- $prefix := $.Values.global.imagePrefix }}
 {{- if hasKey $image "prefix" }}
@@ -28,21 +22,71 @@
 {{- fail "Image prefixes must be empty or end with /" }}
 {{- end }}
 {{- $connector := has $component (list "slack" "mattermost" "jabber") }}
-{{- $ca := and $backend (or $.Values.elastic.enabled $.Values.elasticCA.secret) }}
+{{- $ca := and (hasPrefix "https://" $elastic) (has $component (list "be" "indexer")) (or $.Values.elastic.enabled $.Values.elasticCA.secret) }}
 {{- $env := deepCopy (default dict $w.env) }}
+{{- $origins := $.Values.internalOrigins }}
+{{- $private := has $component (list "jabber" "jibre") }}
+{{- $jibre := $.Values.workloads.jibre }}
+{{- $services := dict }}
+{{- if has $component (list "be" "onboarding") }}
+{{- $port := toString (default $jibre.port $jibre.servicePort) }}
+{{- if or (not (regexMatch "^[1-9][0-9]{0,4}$" $port)) (gt (int $port) 65535) }}
+{{- fail "Jibre service port must be an integer from 1 to 65535" }}
+{{- end }}
+{{- $_ := set $services "JIBRE_URL" (include "jarvis.backendTarget" (dict "url" $origins.jibre "origin" (printf "http://%s-jibre:%s" $.Release.Name $port))) }}
+{{- $_ := set $services "LIBRECHAT_API_URL" (include "jarvis.backendTarget" (dict "url" $origins.librechatApi "origin" (printf "http://%s-librechat-api:3091" $.Release.Name))) }}
+{{- end }}
+{{- if eq $component "be" }}
+{{- $_ := set $services "LIBRECHAT_INTERNAL_URL" (include "jarvis.backendTarget" (dict "url" $origins.librechat "origin" (printf "http://%s-librechat-internal:%v" $.Release.Name $.Values.librechat.service.containerPort))) }}
+{{- if $.Values.jabber.enabled }}
+{{- $_ := set $services "JABBER_MCP_URL" (include "jarvis.backendTarget" (dict "url" $origins.jabber "origin" (printf "http://%s-jabber:8000" $.Release.Name))) }}
+{{- end }}
+{{- end }}
+{{- if eq $component "scraper" }}
+{{- $_ := set $services "INGEST_URL" (include "jarvis.backendTarget" (dict "origin" $beOrigin "url" $.Values.ingestUrl)) }}
+{{- end }}
+{{- if $connector }}
+{{- $_ := set $services "JARVIS_URL" (include "jarvis.backendTarget" (dict "origin" $beOrigin "url" $.Values.workerUrl)) }}
+{{- end }}
+{{- range $key, $origin := $services }}
+{{- $_ := set $env $key (printf "%s%s" $origin (ternary "/mcp" "" (eq $key "JABBER_MCP_URL"))) }}
+{{- end }}
+{{- if and (eq $component "jibre") (ne (toString $w.port) "8000") }}
+{{- fail "Jibre listens on port 8000" }}
+{{- end }}
 {{- if $backend }}
 {{- $_ := set $env "PUBLIC_URL" $public }}
 {{- $_ := set $env "ELASTIC_URL" $elastic }}
-{{- $_ := set $env "INGEST_URL" (default $public $.Values.ingestUrl) }}
 {{- if $ca }}
 {{- $_ := set $env "ELASTIC_CA_CERTS" (printf "%s/ca.crt" $.Values.elasticCA.mount) }}
 {{- end }}
 {{- end }}
-{{- if has $component (list "be" "slack" "mattermost") }}
+{{- if has $component (list "be" "onboarding") }}
 {{- $_ := set $env "LIBRECHAT_URL" $chat }}
+{{- $_ := set $env "SCIM_MANAGED" (toString $.Values.oidc.scimManaged) }}
+{{- $group := $.Values.oidc.adminGroup }}
+{{- if or (not (kindIs "string" $group)) (empty (trim $group)) (ne $group (trim $group)) }}
+{{- fail "Set oidc.adminGroup to a nonempty group name without surrounding whitespace" }}
 {{- end }}
-{{- if and (eq $component "mattermost") (not (hasPrefix "https://" $env.MATTERMOST_URL)) }}
-{{- fail "workloads.mattermost.env.MATTERMOST_URL must be HTTPS" }}
+{{- $_ := set $env "OIDC_ADMIN_GROUP" $group }}
+{{- $claim := $.Values.oidc.groupsClaim }}
+{{- if or (not (kindIs "string" $claim)) (empty (trim $claim)) (ne $claim (trim $claim)) }}
+{{- fail "Set oidc.groupsClaim to a nonempty claim name without surrounding whitespace" }}
+{{- end }}
+{{- $_ := set $env "OIDC_GROUPS_CLAIM" $claim }}
+{{- end }}
+{{- if eq $component "onboarding" }}
+{{- $_ := set $env "LIBRECHAT_ENDPOINT" "JarvisLiteLLM" }}
+{{- $_ := set $env "LIBRECHAT_MODEL" (first (required "Set ownerLLM.models" $.Values.ownerLLM.models)) }}
+{{- end }}
+{{- if hasKey $env "LITELLM_MASTER_KEY" }}
+{{- fail "Supply LLM credentials through Secrets only" }}
+{{- end }}
+{{- if and (eq $component "jabber") (or (ne (int $w.port) 8000) (ne (int (default $w.port $w.servicePort)) 8000)) }}
+{{- fail "Jabber MCP requires port 8000" }}
+{{- end }}
+{{- if and (eq $component "jabber") (or (ne (toString $w.replicas) "1") (ne $w.strategy "Recreate")) }}
+{{- fail "Jabber requires workloads.jabber.replicas=1 and strategy=Recreate to avoid competing service sessions" }}
 {{- end }}
 {{- if not $w.serviceAccountName }}
 ---
@@ -60,9 +104,9 @@ metadata:
   namespace: {{ $.Release.Namespace | quote }}
   name: {{ $name }}
 spec:
-  replicas: {{ if $connector }}1{{ else }}{{ $w.replicas }}{{ end }}
+  replicas: {{ $w.replicas }}
   strategy:
-    type: {{ if $connector }}Recreate{{ else }}RollingUpdate{{ end }}
+    type: {{ default "RollingUpdate" $w.strategy }}
   selector:
     matchLabels: {{ toJson $labels }}
   template:
@@ -86,12 +130,68 @@ spec:
           {{- end }}
           securityContext: {{ toJson (default $.Values.containerSecurityContext $w.containerSecurityContext) }}
           resources: {{ toJson (default $.Values.resources $w.resources) }}
-          {{- with $w.secret }}
+          {{- if and $w.secret (not $connector) (ne $component "jibre") }}
           envFrom:
-            - secretRef: {name: {{ . | quote }}}
+            - secretRef: {name: {{ $w.secret | quote }}}
           {{- end }}
-          {{- if $env }}
+          {{- if or $env (eq $component "jibre") }}
           env:
+            {{- if has $component (list "be" "onboarding") }}
+            {{- $keys := dict "OIDC_ISSUER" $.Values.oidc.issuerKey }}
+            {{- if eq $component "be" }}
+            {{- $_ := set $keys "OIDC_CLIENT_ID" $.Values.oidc.clientIdKey }}
+            {{- $_ := set $keys "OIDC_CLIENT_SECRET" $.Values.oidc.clientSecretKey }}
+            {{- end }}
+            {{- range $name, $key := $keys }}
+            {{- if hasKey $env $name }}{{ fail "Configure OIDC only in the shared LibreChat Secret" }}{{ end }}
+            - name: {{ $name }}
+              valueFrom:
+                secretKeyRef:
+                  name: {{ required "Set global.librechat.existingSecretName" $.Values.global.librechat.existingSecretName | quote }}
+                  key: {{ required "Set the shared OpenID key" $key | quote }}
+            {{- end }}
+            {{- end }}
+            {{- if has $component (list "be" "onboarding" "jibre") }}
+            {{- if hasKey $env "JIBRE_TOKEN" }}
+            {{- fail "Supply JIBRE_TOKEN through the API Secret" }}
+            {{- end }}
+            - name: JIBRE_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: {{ required "Set workloads.be.secret" $.Values.workloads.be.secret | quote }}
+                  key: {{ required "Set workloads.jibre.tokenKey" $jibre.tokenKey | quote }}
+            {{- end }}
+            {{- if eq $component "jibre" }}
+            {{- if or (hasKey $env "MONGO_URI") (hasKey $env "CREDS_KEY") (hasKey $env "JWT_SECRET") (hasKey $env "JWT_REFRESH_SECRET") }}
+            {{- fail "Jibre requires only its MongoDB URI and service token from Secrets" }}
+            {{- end }}
+            - name: MONGO_URI
+              valueFrom:
+                secretKeyRef:
+                  name: {{ required "Set global.librechat.existingSecretName" $.Values.global.librechat.existingSecretName | quote }}
+                  key: {{ required "Set workloads.jibre.mongoUriKey" $jibre.mongoUriKey | quote }}
+            {{- end }}
+            {{- if and $.Values.jabber.enabled (has $component (list "be" "jabber")) }}
+            {{- range $variable, $key := dict "JABBER_MCP_TOKEN" $.Values.workloads.jabber.mcpTokenKey "JABBER_CONFIG_TOKEN" $.Values.workloads.jabber.configTokenKey }}
+            {{- if hasKey $env $variable }}
+            {{- fail "Supply Jabber tokens through the shared Secret only" }}
+            {{- end }}
+            - name: {{ $variable }}
+              valueFrom:
+                secretKeyRef:
+                  name: {{ required "Jabber MCP Secret name is required" $.Values.workloads.jabber.secret | quote }}
+                  key: {{ required "Set the Jabber token key in workloads.jabber" $key | quote }}
+            {{- end }}
+            {{- else if $connector }}
+            {{- if hasKey $env "JARVIS_WORKER_TOKEN" }}
+            {{- fail "Supply worker credentials through their Secret" }}
+            {{- end }}
+            - name: JARVIS_WORKER_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: {{ required "Worker Secret name is required" $w.secret | quote }}
+                  key: {{ required "Set the worker tokenKey" $w.tokenKey | quote }}
+            {{- end }}
             {{- range $key, $value := $env }}
             - name: {{ $key }}
               value: {{ $value | quote }}
@@ -101,7 +201,11 @@ spec:
           ports:
             - {name: http, containerPort: {{ $w.port }}}
           readinessProbe:
+            {{- if $private }}
+            tcpSocket: {port: http}
+            {{- else }}
             httpGet: {path: {{ $w.health }}, port: http}
+            {{- end }}
           livenessProbe:
             tcpSocket: {port: http}
             initialDelaySeconds: {{ default $.Values.initialDelaySeconds $w.initialDelaySeconds }}
@@ -114,12 +218,6 @@ spec:
             {{- if $ca }}
             - {name: ca, mountPath: {{ $.Values.elasticCA.mount | quote }}, readOnly: true}
             {{- end }}
-            {{- if $w.storage }}
-            - {name: data, mountPath: {{ default $.Values.storage.mount $w.dataMount | quote }}}
-            {{- end }}
-            {{- if $w.files }}
-            - {name: credentials, mountPath: {{ $w.mount }}, readOnly: true}
-            {{- end }}
       volumes:
         {{- with concat $.Values.extraVolumes (default list $w.extraVolumes) }}
         {{- toYaml . | nindent 8 }}
@@ -129,32 +227,8 @@ spec:
         {{- if $ca }}
         - name: ca
           secret:
-            secretName: {{ default (printf "%s-es-http-certs-public" $.Values.elastic.fullnameOverride) $.Values.elasticCA.secret | quote }}
-            items: [{key: {{ $.Values.elasticCA.key | quote }}, path: ca.crt}]
-        {{- end }}
-        {{- if $w.files }}
-        - name: credentials
-          secret: {secretName: {{ $w.files }}, defaultMode: 0440}
-        {{- end }}
-        {{- if $w.storage }}
-        - name: data
-          persistentVolumeClaim: {claimName: {{ default $name $w.existingClaim | quote }}}
-        {{- if not $w.existingClaim }}
----
-apiVersion: v1
-kind: PersistentVolumeClaim
-metadata:
-  namespace: {{ $.Release.Namespace | quote }}
-  name: {{ $name }}
-  annotations: {helm.sh/resource-policy: keep}
-spec:
-  {{- with (default $.Values.storage.className $w.storageClassName) }}
-  storageClassName: {{ . | quote }}
-  {{- end }}
-  accessModes: {{ toJson (default $.Values.storage.accessModes $w.accessModes) }}
-  resources:
-    requests: {storage: {{ $w.storage }}}
-        {{- end }}
+            secretName: {{ default (replace "{cluster}" $.Values.elastic.fullnameOverride $.Values.elasticCA.bundledSecret) $.Values.elasticCA.secret | required "Set the Elastic CA Secret name" | quote }}
+            items: [{key: {{ required "Set elasticCA.key" $.Values.elasticCA.key | quote }}, path: ca.crt}]
         {{- end }}
 {{- if $w.port }}
 ---
@@ -163,9 +237,9 @@ kind: Service
 metadata:
   namespace: {{ $.Release.Namespace | quote }}
   name: {{ $name }}
-  annotations: {{ toJson (default $.Values.service.annotations $w.serviceAnnotations) }}
+  annotations: {{ toJson (ternary (dict) (default $.Values.service.annotations $w.serviceAnnotations) $private) }}
 spec:
-  type: {{ default $.Values.service.type $w.serviceType }}
+  type: {{ ternary "ClusterIP" (default $.Values.service.type $w.serviceType) $private }}
   selector: {{ toJson $labels }}
   ports:
     - {name: http, port: {{ default $w.port $w.servicePort }}, targetPort: http}

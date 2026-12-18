@@ -16,6 +16,8 @@ dependencies:
     repository: oci://ghcr.io/librechat-ai/librechat-chart
   - name: be
     version: "0.1.0"
+  - name: jibre
+    version: "0.1.0"
   - name: fe
     version: "0.1.0"
   - name: slack

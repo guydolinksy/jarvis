@@ -1,0 +1,46 @@
+{{- $auth := dict }}
+{{- range .Values.librechat.volumes }}
+{{- if eq .name "jibre-auth" }}
+{{- $_ := set $auth "name" .configMap.name }}
+{{- end }}
+{{- end }}
+{{- if eq (int .Values.librechat.service.containerPort) 3091 }}
+{{- fail "LibreChat UI must use a separate port from its private API" }}
+{{- end }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  namespace: {{ .Release.Namespace | quote }}
+  name: {{ required "Preserve the jibre-auth ConfigMap volume in librechat.volumes" $auth.name | quote }}
+data:
+  jibre-auth.cjs: |
+    {{- required "Use the packaged chart or supply --set-file jibreAuthSource=jibre/jibre-auth.cjs" (default .Values.jibreAuthSource (.Files.Get "files/jibre-auth.cjs")) | nindent 4 }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  namespace: {{ .Release.Namespace | quote }}
+  name: {{ .Release.Name }}-librechat-api
+spec:
+  type: ClusterIP
+  selector:
+    app.kubernetes.io/instance: {{ .Release.Name }}
+    jarvis.io/component: librechat
+  ports:
+    - {name: http, protocol: TCP, port: 3091, targetPort: 3091}
+---
+# Regular native API for backend skill management, separate from delegated access.
+apiVersion: v1
+kind: Service
+metadata:
+  namespace: {{ .Release.Namespace | quote }}
+  name: {{ .Release.Name }}-librechat-internal
+spec:
+  type: ClusterIP
+  selector:
+    app.kubernetes.io/instance: {{ .Release.Name }}
+    jarvis.io/component: librechat
+  ports:
+    - name: http
+      port: {{ .Values.librechat.service.containerPort }}
+      targetPort: {{ .Values.librechat.service.containerPort }}

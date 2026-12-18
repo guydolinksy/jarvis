@@ -1,0 +1,47 @@
+{{- $origin := include "jarvis.backendTarget" (dict "origin" (include "jarvis.beOrigin" .) "url" .Values.internalOrigins.mcp) }}
+{{- $config := deepCopy .Values.chatConfig }}
+{{- $mcp := default dict $config.mcpSettings }}
+{{- $domains := default list $mcp.allowedDomains }}
+{{- $mcpHost := regexReplaceAll ":[0-9]+$" (urlParse $origin).host "" | trimAll "[]" }}
+{{- $_ := set $mcp "allowedDomains" (uniq (append $domains $mcpHost)) }}
+{{- $_ := set $config "mcpSettings" $mcp }}
+{{- $servers := default dict $config.mcpServers }}
+{{- $mcpKey := required "Set librechatMcpTokenKey" .Values.librechatMcpTokenKey }}
+{{- if not (regexMatch "^[A-Za-z_][A-Za-z0-9_]*$" $mcpKey) }}
+{{- fail "librechatMcpTokenKey must be an environment variable name" }}
+{{- end }}
+{{- $headers := dict "Authorization" (printf "Bearer ${%s}" $mcpKey) "X-Jarvis-User" "{{LIBRECHAT_USER_ID}}" }}
+{{- $_ := set $servers "jarvis" (dict "type" "streamable-http" "startup" false "url" (printf "%s/api/mcp" $origin) "headers" $headers) }}
+{{- $_ := set $servers "jarvis-inbound" (dict "type" "streamable-http" "startup" false "url" (printf "%s/api/mcp/inbound" $origin) "headers" $headers) }}
+{{- $_ := set $config "mcpServers" $servers }}
+{{- $models := .Values.ownerLLM.models }}
+{{- if or (not (kindIs "slice" $models)) (empty $models) }}
+{{- fail "ownerLLM.models must be a nonempty list of LiteLLM model aliases" }}
+{{- end }}
+{{- range $model := $models }}
+{{- if or (not (kindIs "string" $model)) (empty (trim $model)) }}
+{{- fail "Each ownerLLM.models entry must be a nonblank string" }}
+{{- end }}
+{{- end }}
+{{- $base := include "jarvis.backendTarget" (dict "url" .Values.ownerLLM.baseURL "allowPath" true) }}
+{{- if or (hasKey .Values.librechat.librechat.configEnv $mcpKey) (hasKey .Values.librechat.librechat.configEnv "LITELLM_MASTER_KEY") }}
+{{- fail "Keep the MCP token in the LibreChat Secret and provisioning credentials in the API Secret" }}
+{{- end }}
+{{- $endpoints := default dict $config.endpoints }}
+{{- $custom := default list $endpoints.custom }}
+{{- range $endpoint := $custom }}
+{{- if eq (lower $endpoint.name) "jarvislitellm" }}
+{{- fail "JarvisLiteLLM is reserved for the chart-managed owner endpoint" }}
+{{- end }}
+{{- end }}
+{{- $owner := dict "name" "JarvisLiteLLM" "apiKey" "user_provided" "baseURL" $base "models" (dict "default" $models "fetch" false) "titleConvo" false }}
+{{- $_ := set $endpoints "custom" (append $custom $owner) }}
+{{- $_ := set $config "endpoints" $endpoints }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ required "LibreChat configuration name is required" .Values.librechat.librechat.existingConfigYaml | quote }}
+  namespace: {{ .Release.Namespace | quote }}
+data:
+  librechat.yaml: |
+    {{- toYaml $config | nindent 4 }}

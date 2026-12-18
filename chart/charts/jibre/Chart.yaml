@@ -1,0 +1,6 @@
+apiVersion: v2
+name: jibre
+description: Private Jarvis adapter for LibreChat MongoDB
+type: application
+version: 0.1.0
+appVersion: "0.1.0"

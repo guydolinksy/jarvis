@@ -1,3 +1,14 @@
+# Configure OIDC only at deployment. Jarvis and LibreChat share one registration
+# in global.librechat.existingSecretName. Saved MongoDB SSO settings are ignored.
+oidc:
+  # Required in every environment, including the mock. Match one group exactly.
+  adminGroup: ""
+  # OIDC_GROUPS_CLAIM for BE and onboarding. Dots are literal, not nested paths.
+  groupsClaim: groups
+  scimManaged: false
+  issuerKey: OPENID_ISSUER
+  clientIdKey: OPENID_CLIENT_ID
+  clientSecretKey: OPENID_CLIENT_SECRET
 # One release per namespace. Override hosts, image prefix and Secret names per site.
 slack:
   enabled: false
@@ -8,7 +19,15 @@ mattermost:
 imagePullSecrets: []
 imagePullPolicy: IfNotPresent
 publicUrl: ""
+# Empty origins use private HTTP Services. Override with HTTP or HTTPS origins.
 ingestUrl: ""
+workerUrl: ""
+internalOrigins:
+  mcp: ""  # LibreChat to Jarvis. The chart appends the MCP routes.
+  jibre: ""
+  librechatApi: ""  # Delegated listener
+  librechat: ""  # Regular skill API
+  jabber: ""  # The chart appends /mcp.
 podSecurityContext:
   runAsNonRoot: true
   fsGroup: 10001
@@ -24,10 +43,6 @@ initialDelaySeconds: 30
 extraVolumes: []
 extraVolumeMounts: []
 tmp: {mount: /tmp, sizeLimit: 256Mi}
-storage:
-  className: ""
-  accessModes: [ReadWriteOnce]
-  mount: /data
 service:
   type: ClusterIP
   annotations: {}
@@ -41,24 +56,39 @@ ingress:
   tlsSecret: jarvis-tls
   annotations: {}
 network:
+  # The private Jibre policy stays in force even with site-managed policies.
   enabled: true
   # Replace with peers for the actual ingress controller or gateway.
   ingressFrom:
     - podSelector: {}  # Same namespace only until site peers are supplied.
   ports:
     dns: 53
+    http: 80
     https: 443
     mongo: 27017
     xmpp: 5222
     redis: 6379
     elastic: 9200
+  # Optional NetworkPolicy peers for both HTTP and HTTPS rules, keyed by workload.
+  # Include the Jarvis gateway and all required platform or directory endpoints.
+  httpsTo: {}
+  # Optional peers for the configured Cisco XMPP session.
+  xmppTo: []
   # A component entry replaces all generated egress rules for that component.
   egressByComponent: {}
   additionalEgress: []
 resources:
   requests: {cpu: 100m, memory: 128Mi}
   limits: {memory: 512Mi}
+# For an unpackaged source checkout only, use --set-file jibreAuthSource=jibre/jibre-auth.cjs.
+jibreAuthSource: ""
 workloads:
+  jibre:
+    replicas: 1
+    port: 8000
+    # Keys in global.librechat.existingSecretName and workloads.be.secret.
+    mongoUriKey: MONGO_URI
+    tokenKey: JIBRE_TOKEN
   be:
     command: ["python", "-m", "jarvis", "api"]
     replicas: 2
@@ -73,27 +103,40 @@ workloads:
     command: ["python", "-m", "jarvis", "scraper"]
     replicas: 1
     secret: jarvis-scraper
+  onboarding:
+    command: ["python", "-m", "jarvis", "onboarding"]
+    replicas: 1
+    secret: jarvis-onboarding
   fe:
     replicas: 2
     port: 8080
     health: /healthz
   slack:
-    files: jarvis-slack
-    mount: /run/secrets/slack
-    storage: 2Gi
+    replicas: 1
+    strategy: Recreate
+    secret: jarvis-slack-worker
+    tokenKey: JARVIS_WORKER_TOKEN
   jabber:
-    patchedImageReady: false
-    indexReady: false
-    files: jarvis-jabber
-    mount: /etc/jabber
+    # One persistent service-account session for direct chats and MCP sends.
+    replicas: 1
+    strategy: Recreate
+    port: 8000
+    secret: jarvis-jabber-mcp
+    mcpTokenKey: JABBER_MCP_TOKEN
+    configTokenKey: JABBER_CONFIG_TOKEN
   mattermost:
-    secret: jarvis-mattermost
-    storage: 2Gi
-    env:
-      MATTERMOST_URL: ""
+    replicas: 1
+    strategy: Recreate
+    secret: jarvis-mattermost-worker
+    tokenKey: JARVIS_WORKER_TOKEN
 elastic:
   enabled: true
   fullnameOverride: jarvis-search
+  # Only the bundled HTTP API. Elasticsearch node transport keeps its own TLS.
+  http:
+    tls:
+      selfSignedCertificate:
+        disabled: true
   version: "9.2.0"
   image: ""  # Override with the full mirrored Elasticsearch image including tag.
   nodeSets:
@@ -112,7 +155,8 @@ elastic:
               requests: {storage: 20Gi}
 externalElasticUrl: ""
 elasticCA:
-  secret: ""  # Defaults to the ECK public CA Secret for bundled search.
+  secret: ""  # Explicit override for bundled or external search.
+  bundledSecret: "{cluster}-es-http-certs-public"  # {cluster} is elastic.fullnameOverride.
   key: ca.crt
   mount: /etc/elastic
 global:
@@ -120,6 +164,8 @@ global:
   librechat:
     existingSecretName: jarvis-librechat
 librechat:
+  service:
+    containerPort: 3080
   replicaCount: 2
   imagePullSecrets: []
   image:
@@ -161,6 +207,11 @@ librechat:
       accessModes: ReadWriteMany
       size: 10Gi
     configEnv:
+      # For oidcmock.dev use "openid profile email" and emit the configured claim.
+      OPENID_SCOPE: "openid profile email groups"
+      OPENID_CALLBACK_URL: /oauth/openid/callback
+      OPENID_USE_PKCE: "true"
+      NODE_OPTIONS: "--require=/app/api/jibre-auth.cjs"
       DOMAIN_CLIENT: https://chat.example.org
       DOMAIN_SERVER: https://chat.example.org
       USE_REDIS: "true"
@@ -170,19 +221,35 @@ librechat:
       ALLOW_SOCIAL_LOGIN: "true"
       ALLOW_SOCIAL_REGISTRATION: "true"
       SEARCH: "false"
-    configYamlContent: |
-      version: 1.3.19
-      interface:
-        schedules: false
-      cache: true
-      endpoints:
-        agents:
-          remoteApi:
-            background:
-              enabled: true
+    existingConfigYaml: jarvis-librechat-config
   volumes:
+    - name: jibre-auth
+      configMap:
+        name: jarvis-jibre-auth
+        items: [{key: jibre-auth.cjs, path: jibre-auth.cjs}]
     - name: uploads
       persistentVolumeClaim: {claimName: jarvis-chat-uploads}
   volumeMounts:
+    - name: jibre-auth
+      mountPath: /app/api/jibre-auth.cjs
+      subPath: jibre-auth.cjs
+      readOnly: true
     - name: uploads
       mountPath: /app/uploads
+# First model is the onboarding and new-channel default. Use LiteLLM aliases.
+ownerLLM:
+  baseURL: https://litellm.example.org/v1  # OpenAI-compatible HTTP or HTTPS base, without credentials.
+  models: [gpt-4o-mini]
+# Environment key supplied by global.librechat.existingSecretName.
+librechatMcpTokenKey: JARVIS_MCP_TOKEN
+# Non-secret LibreChat options merged with the mandatory identity-bound Jarvis server.
+chatConfig:
+  version: "1.3.19"
+  interface:
+    schedules: false
+  cache: true
+  endpoints:
+    agents:
+      remoteApi:
+        background:
+          enabled: true

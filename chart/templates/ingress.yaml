@@ -21,6 +21,9 @@ spec:
       http:
         paths:
           {{- range .Values.ingress.paths }}
+          {{- if has .component (list "jabber" "jibre" "librechat-api" "librechat-internal") }}
+          {{- fail "Jabber MCP, Jibre and delegated LibreChat access are internal only" }}
+          {{- end }}
           {{- $w := index $.Values.workloads .component }}
           - path: {{ .path | quote }}
             pathType: {{ .pathType }}

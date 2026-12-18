@@ -3,6 +3,20 @@
 global:
   imagePrefix: mirror.site.invalid/apps/
 imagePullSecrets: [{name: mirror-auth}]
+# Set the issuer, client ID and client secret in global.librechat.existingSecretName.
+# Change SSO through deployment settings only. There is no settings UI or API.
+oidc:
+  # Use the literal top-level claim name in the ID token and UserInfo.
+  # Configure an array of strings. Keycloak scope stays "groups" even if
+  # the claim is renamed. Missing or invalid claims deny admin access.
+  groupsClaim: groups
+  # For oidcmock.dev set librechat.librechat.configEnv.OPENID_SCOPE to
+  # "openid profile email" and include this group in admin users' tokens.
+  adminGroup: jarvis-admins  # Exact membership only. Email is for profile use.
+  scimManaged: true  # Supply directory settings to onboarding.
+ownerLLM:
+  baseURL: https://litellm.site.invalid/v1
+  models: [gpt-4o-mini]  # Replace with approved LiteLLM aliases.
 publicUrl: https://jarvis.site.invalid
 ingress:
   enabled: false
@@ -14,8 +28,6 @@ network:
       podSelector:
         matchLabels:
           app: gateway
-storage:
-  className: site-block
 elastic:
   enabled: false
 externalElasticUrl: https://search.site.invalid:9200
