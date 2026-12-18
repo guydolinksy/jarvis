@@ -1,0 +1,19 @@
+# Alfred imports and two-way Jarvis Jabber chats
+
+Alfred imports are available to verified onboarded users even when `jabber.enabled: false`. Users create a revocable upload-only token in Connections. Allow HTTPS to `/api/v1/alfred/jabber/token` and `/api/v1/alfred/jabber/records`. Alfred reads local history. Never collect personal XMPP passwords or run personal sessions in Kubernetes. Remove Jabber from WORKER_TOKENS and retire the former worker Secret after cutover.
+
+Set `jabber.enabled: true` to deploy the dedicated Jarvis account. The chart requires one replica with the Recreate strategy. Do not attach an autoscaler or share this JID with another release. Upgrades briefly disconnect the session. Where supported, enable Message Archive Management (MAM) for the service account to recover missed direct messages. Without MAM, messages during downtime may be lost.
+
+Precreate `jarvis-jabber-mcp` (override with `workloads.jabber.secret`) with distinct random JABBER_MCP_TOKEN and JABBER_CONFIG_TOKEN values of at least 32 characters each. Only BE and Jabber receive these keys. Set JABBER_HOSTS in jarvis-api. Configure the dedicated service JID, password, trusted host and allowed recipients in Jarvis settings. Keep credentials out of Helm and model inputs.
+
+BE proxies authorized requests from /api/mcp to `JABBER_MCP_URL=http://<release>-jabber:8000/mcp` using the MCP token. Keep the ClusterIP private. Disable automatic retries for sends. Use the configured Jarvis URL and Cisco XMPP transport. The connector defaults to `xmpp_transport=starttls` and `xmpp_port=5222`. It also supports `direct_tls` and `plaintext`. Match the server port and network policy to the chosen mode. Plaintext exposes credentials and messages.
+
+The connector opens one persistent outbound XMPP session for both direct chats and administrator-authorized sends. Inbound XMPP traffic returns on that connection. No public callback, additional inbound port or connector database access is needed. Allow long-lived connections through site firewalls. For private CAs, mount the Jarvis trust bundle via workloads.jabber.extraVolumes and extraVolumeMounts and set workloads.jabber.env.SSL_CERT_FILE to its path. Provision Cisco trust in the system trust store separately.
+
+For invited rooms, enable receiving and enter the exact trusted room service domains in Jarvis’s Jabber settings. Jarvis stores this list (`muc_domains`) in MongoDB. The list starts empty, which disables room joins and leaves direct messages available. When upgrading, copy any domains from the old Helm override into Jarvis settings and remove the override. Require authoritative member identities before [group routing](channel-routing.md). Room nicknames alone cannot establish ownership.
+
+Receiving starts disabled. Archive catch-up means reading eligible direct messages missed while the Jarvis account was disconnected from Cisco. It uses only that account’s archive and the saved cursor. Personal history stays with Alfred.
+
+If replacing generated policies, allow only this release’s BE pods to reach Jabber on TCP 8000. Preserve that route in network.egressByComponent.be and permit DNS, the configured Jarvis port and trusted XMPP destinations for Jabber. Use a service mesh for encrypted transport on the internal HTTP hop if required.
+
+[Back to the deployment overview](../README.md#deployment)

@@ -1,223 +1,269 @@
-"""Direct Jabber chats, one sequential worker per linked XMPP thread."""
+"""One dedicated Jarvis session for MCP sends and direct and invited room messages."""
 import asyncio
-import hashlib
-import json
+import hmac
+import ipaddress
 import logging
+import os
+import re
 import ssl
-import time
-from pathlib import Path
-from urllib.parse import quote, urlsplit
+from contextlib import suppress
 
 import httpx
-import slixmpp
-from cryptography.fernet import Fernet
-from pymongo import AsyncMongoClient
-from pymongo.errors import PyMongoError
+import uvicorn
+from mcp.server.fastmcp import FastMCP
+from slixmpp import ClientXMPP, JID
+from starlette.responses import Response
 
-PREFIX = "4a414242-4552-"
-RANGE = {"$gte": PREFIX, "$lt": "4a414242-4553-"}
-FIELDS = {k: 1 for k in ("messageId", "conversationId", "parentMessageId",
-                          "isCreatedByUser", "isUserSubmitted", "unfinished", "error")}
-FAILURE = "Cannot safely continue this chat. Check the web conversation before retrying."
+from inbound import Receiver
+from rooms import Rooms
 
-
-class Refused(Exception):
-    pass
+# XMPP debug output may contain credentials and message bodies.
+logging.disable(logging.CRITICAL)
 
 
-def digest(*values):
-    return hashlib.sha256(json.dumps(values, separators=(",", ":")).encode()).hexdigest()
+def validate_origin(value, scheme):
+    if not isinstance(value, str):
+        raise ValueError()
+    match = re.fullmatch(
+        scheme + r"://(\[[0-9A-Fa-f:.]+\]|[A-Za-z0-9.-]+)(?::([0-9]{1,5}))?", value)
+    if not match:
+        raise ValueError()
+    host, port = match.groups()
+    if port and not 1 <= int(port) <= 65535:
+        raise ValueError()
+    if host.startswith("["):
+        ipaddress.IPv6Address(host[1:-1])
+    elif re.fullmatch(r"[0-9.]+", host):
+        ipaddress.IPv4Address(host)
+    elif len(host) > 253 or not all(
+        re.fullmatch(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?", label)
+        for label in host.removesuffix(".").split(".")
+    ):
+        raise ValueError()
 
 
-def require(value):
-    if not value:
-        raise Refused()
+def jarvis_origin():
+    scheme, sep, authority = os.environ["JARVIS_URL"].partition("://")
+    scheme = scheme.lower()
+    if not sep or scheme not in ("http", "https"):
+        raise ValueError()
+    value = scheme + sep + authority.removesuffix("/")
+    validate_origin(value, scheme)
+    return value
 
 
-class Bridge(slixmpp.ClientXMPP):
-    def __init__(self, cfg, http, state, messages):
-        super().__init__(cfg["jid"], cfg["password"])
-        self.ssl_context = ssl.create_default_context()
-        self.enable_plaintext = False
-        self.enable_starttls = True
-        self.enable_direct_tls = False
-        self.cfg, self.http, self.db, self.messages = cfg, http, state, messages
-        self.keys = Fernet(cfg["encryption_key"])
-        self.url = cfg["librechat"].rstrip("/")
-        origin = urlsplit(self.url)
-        require(origin.scheme == "https" and origin.hostname and not origin.username
-                and not origin.query and not origin.fragment and not origin.path)
-        self.api = self.url + "/api/agents/v1/responses"
-        self.workers = {}
-        self.online = asyncio.Event()
-        self.incoming = asyncio.Lock()
-        self.add_event_handler("session_start", self.start_session)
-        self.add_event_handler("message", self.receive)
-        self.add_event_handler("disconnected", lambda _: self.online.clear())
+try:
+    origin = jarvis_origin()
+except (ValueError, KeyError):
+    raise SystemExit("Expected an HTTP or HTTPS Jarvis origin") from None
 
-    async def start_session(self, _):
-        self.send_presence()
-        self.online.set()
-        async for job in self.db.jobs.find({"done": False}, {"route": 1}):
-            self.wake(job["route"])
+config_token = os.environ["JABBER_CONFIG_TOKEN"]
+mcp_token = os.environ["JABBER_MCP_TOKEN"]
+if (not all(len(t) >= 32 and t.isascii() and not re.search(r"\s", t)
+            for t in (config_token, mcp_token)) or config_token == mcp_token):
+    raise SystemExit("Expected an approved Jarvis origin and distinct service tokens")
 
-    def reply(self, job, body):
-        msg = self.make_message(job["jid"], mbody=body, mtype="chat")
-        if job["thread"]:
-            msg["thread"] = job["thread"]
-        msg.send()
+server = FastMCP("Jarvis Jabber", host="0.0.0.0", port=8000,
+                 stateless_http=True, json_response=True, streamable_http_path="/mcp")
+send_lock = asyncio.Lock()
 
-    async def receive(self, msg):
-        jid = msg["from"].bare
-        if msg["type"] != "chat" or not msg["body"] or jid not in self.cfg["links"]:
-            return
-        link = self.cfg["links"][jid]
-        thread = str(msg["thread"] or "")
-        route = digest(self.url, self.boundjid.bare, jid, thread, link["user"], link["agent"])
-        origin = msg.xml.find("{urn:xmpp:sid:0}origin-id")
-        mid = origin.get("id") if origin is not None else msg.xml.get("id")
-        job = dict(jid=jid, thread=thread, route=route, done=False)
-        if not mid or len(mid) > 512 or len(thread) > 512 or len(msg["body"]) > 32000:
-            self.reply(job, "Please send a shorter message with a stable message ID.")
-            return
-        owner = hashlib.sha256(link["user"].encode()).hexdigest()
-        key = f"jabber-{owner}-" + digest(route, mid)
-        async with self.incoming:
-            try:
-                job.update(body=self.keys.encrypt(msg["body"].encode()), created=time.time_ns())
-                await self.db.jobs.update_one({"_id": key}, {"$setOnInsert": job}, upsert=True)
-                self.wake(route)
-            except PyMongoError:
-                self.reply(job, "Unable to queue your message. Check the web chat before retrying.")
 
-    def wake(self, route):
-        if route not in self.workers:
-            self.workers[route] = asyncio.create_task(self.drain(route))
+def bare(value):
+    if not isinstance(value, str) or "/" in value or value.strip() != value:
+        raise ValueError()
+    jid = JID(value)
+    if not jid.user or not jid.domain or jid.resource:
+        raise ValueError()
+    return jid.bare
 
-    async def drain(self, route):
-        try:
-            while True:
-                await self.online.wait()
-                try:
-                    async with self.incoming:
-                        job = await self.db.jobs.find_one({"route": route, "done": False},
-                                                          sort=[("created", 1)])
-                        if not job:
-                            return
-                    link = self.cfg["links"].get(job["jid"])
-                    if not link or route != digest(self.url, self.boundjid.bare, job["jid"],
-                                                   job["thread"], link["user"], link["agent"]):
-                        return  # revoked or rebound account, never redirect pending work
-                    try:
-                        answer = await self.run_job(job, link)
-                    except Refused:
-                        answer = FAILURE
-                    await self.online.wait()
-                    self.reply(job, answer)
-                    await self.db.jobs.update_one({"_id": job["_id"]},
-                        {"$set": {"done": True}, "$unset": {"body": ""}})
-                except (PyMongoError, httpx.TransportError):
-                    await asyncio.sleep(5)
-                except Exception as exc:
-                    print("Jabber worker suspended:", type(exc).__name__, flush=True)
-                    await asyncio.sleep(30)
-        finally:
-            self.workers.pop(route, None)
 
-    async def guard(self):
-        indexes = await self.messages.index_information()
-        idx = indexes.get("jarvis_linear", {})
-        require(idx.get("unique") and idx.get("key") == [
-            ("conversationId", 1), ("parentMessageId", 1)]
-            and idx.get("partialFilterExpression") == {"conversationId": RANGE})
+active = None
 
-    async def head(self, user, cid):
-        require(cid.startswith(PREFIX))
-        rows = self.messages.find({"user": user, "conversationId": cid}, FIELDS)
-        nodes = {m["messageId"]: m async for m in rows}
-        leaves = nodes.keys() - {m.get("parentMessageId") for m in nodes.values()}
-        require(len(leaves) == 1)
-        leaf = next(iter(leaves))
-        tail = nodes[leaf]
-        require(not any(tail.get(k) for k in
-                        ("isCreatedByUser", "isUserSubmitted", "unfinished", "error")))
-        current = leaf
-        while current in nodes:
-            current = nodes.pop(current).get("parentMessageId")
-        require(not nodes and current in (None, "", "00000000-0000-0000-0000-000000000000"))
-        return leaf
 
-    async def request(self, method, url, link, **kwargs):
-        headers = {"Authorization": "Bearer " + link["key"], **kwargs.pop("headers", {})}
-        response = await self.http.request(method, url, headers=headers, **kwargs)
-        if response.status_code in (408, 429) or response.status_code >= 500:
-            raise httpx.TransportError("retry later")
-        require(response.is_success)
-        return response.json()
+async def settings(api):
+    response = await api.get("/api/v1/internal/jabber")
+    response.raise_for_status()
+    config = response.json()
+    if config.get("enabled") is not True or not config.get("revision"):
+        raise ValueError()
+    mode = config.setdefault("xmpp_transport", "starttls")
+    port = config.setdefault("xmpp_port", 5222)
+    if (mode not in ("starttls", "direct_tls", "plaintext")
+            or type(port) is not int or not 1 <= port <= 65535):
+        raise ValueError()
+    domains = config.get("muc_domains", [])
+    if not isinstance(domains, list) or any(
+        not isinstance(domain, str) or len(domain) > 253
+        or not all(re.fullmatch(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?", label)
+                   for label in domain.split("."))
+        for domain in domains
+    ):
+        raise ValueError()
+    config["muc_domains"] = frozenset(domain.lower() for domain in domains)
+    return config
 
-    async def run_job(self, job, link):
-        key, route = job["_id"], job["route"]
-        query = {"_id": key}
-        user = link["user"]
-        mapping = await self.db.threads.find_one({"_id": route})
-        cid = mapping["conversation"] if mapping else None
-        await self.guard()
-        if "parent" not in job:
-            parent = await self.head(user, cid) if cid else None
-            await self.db.jobs.update_one(query, {"$set": {"parent": parent}})
-            job["parent"] = parent
-        rid = job.get("response")
-        if not rid:
-            payload = dict(model=link["agent"], input=self.keys.decrypt(job["body"]).decode(),
-                           store=True, background=True)
-            if job["parent"]:
-                payload["previous_response_id"] = job["parent"]
-            data = await self.request("POST", self.api, link, json=payload,
-                                      headers={"Idempotency-Key": key})
-            rid = data.get("id")
-            require(isinstance(rid, str) and rid.startswith("resp_"))
-            await self.db.jobs.update_one(query, {"$set": {"response": rid}})
+
+def same_config(a, b):
+    return all(a.get(k) == b.get(k) for k in ("revision", "jid", "host", "instance", "password",
+                                               "receive_enabled", "allowed_senders", "muc_domains",
+                                               "sender_since", "receive_since", "xmpp_transport", "xmpp_port"))
+
+
+async def session(api, config):
+    global active
+    sender = bare(config["jid"])
+    host = config["host"]
+    password = config["password"]
+    if (not isinstance(password, str) or not password or len(host) > 253
+            or not all(re.fullmatch(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?", label)
+                       for label in host.split("."))):
+        raise ValueError()
+
+    mode = config["xmpp_transport"]
+    plaintext = mode == "plaintext"
+    xmpp = ClientXMPP(sender, password, plugin_config={
+        "feature_mechanisms": {
+            "unencrypted_scram": plaintext, "unencrypted_plain": plaintext,
+            "unencrypted_digest": plaintext, "unencrypted_cram": plaintext,
+        }
+    })
+    if not plaintext:
+        xmpp.ssl_context = ssl.create_default_context(cafile="/etc/ssl/certs/ca-certificates.crt")
+    xmpp.auto_authorize = False
+    xmpp.auto_subscribe = False
+    xmpp.enable_plaintext = plaintext
+    xmpp.enable_direct_tls = mode == "direct_tls"
+    xmpp.enable_starttls = mode == "starttls"
+    ready = asyncio.get_running_loop().create_future()
+
+    stopped = asyncio.Event()
+    tasks = []
+    receiver = None
+    rooms = None
+    if config.get("receive_enabled") is True and (config.get("allowed_senders") or config["muc_domains"]):
+        xmpp.register_plugin("xep_0313")
+        receiver = Receiver(api, config, sender, xmpp)
+        if receiver.allowed:
+            xmpp.add_event_handler("message", receiver.receive)
+        if config["muc_domains"]:
+            rooms = Rooms(receiver, config)
+
+    def finish(success):
+        if not success:
+            stopped.set()
+        if not ready.done():
+            ready.set_result(success)
+
+    xmpp.add_event_handler("session_start", lambda _: finish(True))
+    for event in ("failed_auth", "connection_failed", "disconnected"):
+        xmpp.add_event_handler(event, lambda _: finish(False))
+    try:
+        async with asyncio.timeout(30):
+            xmpp.connect(host, config["xmpp_port"])
+            if not await ready or stopped.is_set() or not session_matches(xmpp, sender, config):
+                raise ConnectionError()
+        tasks.append(asyncio.create_task(stopped.wait()))
+        if receiver and receiver.allowed:
+            tasks.append(asyncio.create_task(receiver.run()))
+            tasks.append(asyncio.create_task(receiver.overflow.wait()))
+        if rooms:
+            tasks.append(asyncio.create_task(rooms.run()))
+        if receiver:
+            xmpp.send_presence()
+        active = (api, config, xmpp, stopped)
         while True:
-            data = await self.request("GET", self.api + "/" + quote(rid, safe=""), link)
-            require(data.get("id") == rid)
-            if data.get("status") == "completed":
+            done, _ = await asyncio.wait(tasks, timeout=15, return_when=asyncio.FIRST_COMPLETED)
+            if done or not same_config(config, await settings(api)):
                 break
-            require(data.get("status") in ("queued", "in_progress"))
-            action = data.get("required_action") or {}
-            review = action.get("review_url", "")
-            if review.startswith(self.url + "/responses/") and action.get("action_id") != job.get("review"):
-                await self.online.wait()
-                self.reply(job, "Review this request in LibreChat: " + review)
-                job["review"] = action["action_id"]
-                await self.db.jobs.update_one(query, {"$set": {"review": job["review"]}})
-            await asyncio.sleep(3)
-        saved = await self.messages.find_one({"user": user, "messageId": rid}, FIELDS)
-        require(saved and saved["conversationId"].startswith(PREFIX))
-        require(not cid or cid == saved["conversationId"])
-        cid = saved["conversationId"]
-        await self.db.threads.update_one({"_id": route},
-            {"$setOnInsert": {"conversation": cid}}, upsert=True)
-        require(await self.head(user, cid) == rid)
-        answer = "\n".join(part["text"] for item in data.get("output", [])
-                           if item.get("type") == "message" for part in item.get("content", [])
-                           if part.get("type") == "output_text" and part.get("text"))
-        url = self.url + "/c/" + quote(cid, safe="")
-        return (answer[:6000] + ("…" if len(answer) > 6000 else "") + "\n" + url).strip()
+    finally:
+        active = None
+        if rooms:
+            rooms.stop()
+        for task in tasks:
+            task.cancel()
+        xmpp.cancel_connection_attempt()
+        if xmpp.transport:
+            with suppress(Exception):
+                await asyncio.wait_for(xmpp.disconnect(wait=2), timeout=3)
+            if xmpp.transport:
+                xmpp.abort()
+        await asyncio.gather(*tasks, return_exceptions=True)
 
 
-async def main():
-    logging.disable(logging.CRITICAL)
-    cfg = json.loads(Path("/etc/jabber/config.json").read_text())
-    async with (AsyncMongoClient(cfg["state_uri"], w="majority") as state,
-                AsyncMongoClient(cfg["history_uri"]) as history,
-                httpx.AsyncClient(timeout=40, trust_env=False) as http):
-        bridge = Bridge(cfg, http, state.get_default_database(),
-                        history.get_default_database().messages)
-        await bridge.guard()
-        await bridge.db.jobs.create_index([("route", 1), ("done", 1), ("created", 1)])
-        bridge.connect(cfg["host"], cfg.get("port", 5222))
-        await bridge.disconnected
+def session_matches(xmpp, sender, config):
+    if not xmpp.transport or xmpp.boundjid.bare != sender:
+        return False
+    encrypted = xmpp.transport.get_extra_info("ssl_object") is not None
+    return encrypted == (config["xmpp_transport"] != "plaintext")
+
+
+async def supervise():
+    tls = True if origin.startswith("http://") else ssl.create_default_context(cafile=os.getenv("SSL_CERT_FILE") or None)
+    async with httpx.AsyncClient(
+        base_url=origin, verify=tls, trust_env=False, follow_redirects=False, timeout=10,
+        headers={"Authorization": "Bearer " + config_token},
+    ) as api:
+        while True:
+            try:
+                await session(api, await settings(api))
+            except Exception:
+                print("Jabber session unavailable. Refreshing configuration.", flush=True)
+            await asyncio.sleep(5)
+
+
+@server.tool()
+async def send_jabber_message(recipient: str, text: str, thread: str = "onboarding") -> str:
+    """Send one explicit message to an allowed bare address. Never retry."""
+    try:
+        address = bare(recipient)
+        if (not text.strip() or not thread.strip() or len(thread) > 1024
+                or re.search(r"[\x00-\x08\x0b\x0c\x0e-\x1f\ufffe\uffff]", text + thread)):
+            raise ValueError()
+        async with send_lock:
+            current = active
+            if not current:
+                raise ConnectionError()
+            api, config, xmpp, stopped = current
+            latest = await settings(api)
+            sender = bare(latest["jid"])
+            allowed = latest["allowed_recipients"]
+            if (JID(address).domain in latest["muc_domains"] or current is not active
+                    or stopped.is_set() or not same_config(config, latest)
+                    or not session_matches(xmpp, sender, config) or not isinstance(allowed, list)
+                    or address == sender or address not in {bare(item) for item in allowed}):
+                raise ValueError()
+            message = xmpp.make_message(mto=address, mbody=text, mtype="chat")
+            message["thread"] = thread
+            message.send()
+    except Exception:
+        raise RuntimeError("Jabber send denied or unconfirmed. Do not retry.") from None
+    return "Submitted to Jabber. Delivery is unconfirmed."
+
+
+mcp_app = server.streamable_http_app()
+
+
+async def app(scope, receive, send):
+    if scope["type"] == "lifespan":
+        worker = asyncio.create_task(supervise())
+        try:
+            return await mcp_app(scope, receive, send)
+        finally:
+            worker.cancel()
+            await asyncio.gather(worker, return_exceptions=True)
+    if scope["type"] == "http":
+        headers = scope["headers"]
+        auth = [v for k, v in headers if k == b"authorization"]
+        if len(auth) != 1 or not hmac.compare_digest(auth[0], b"Bearer " + mcp_token.encode()):
+            return await Response(status_code=401, headers={"WWW-Authenticate": "Bearer"})(scope, receive, send)
+        if any(k == b"origin" for k, _ in headers):
+            return await Response(status_code=403)(scope, receive, send)
+        if scope["path"] != "/mcp":
+            return await Response(status_code=404)(scope, receive, send)
+        if scope["method"] != "POST":
+            return await Response(status_code=405, headers={"Allow": "POST"})(scope, receive, send)
+    await mcp_app(scope, receive, send)
 
 
 if __name__ == "__main__":
-    asyncio.run(main())
+    uvicorn.run(app, host="0.0.0.0", port=8000, access_log=False, ws="none")
