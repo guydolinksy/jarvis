@@ -10,7 +10,7 @@ Jarvis is a Kubernetes application for organization management, central scrapers
 |---|---|
 | Helm | Deploy the management frontend and backend, ingestion service, scraper workloads, and LibreChat. Elastic is a chart dependency enabled by default, with `condition: elastic.enabled` in `Chart.yaml`. Set `elastic.enabled: false` and supply an existing Elastic endpoint when appropriate. Configure HTTPS ingress, workload permissions, and network policies. Scale web/API replicas, scraper workers, and agent workers independently where supported. |
 | Organization management | Configure organizational SSO and provide organization-level analytics. |
-| MongoDB | Hold organization analytics and Jarvis state such as API keys, OIDC connection parameters, and user settings. LibreChat owns its own persistence. Scrapers and agent jobs own their execution state. |
+| MongoDB | Hold organization analytics and Jarvis state such as API keys and user settings. LibreChat owns its own persistence. Scrapers and agent jobs own their execution state. |
 | Secrets | Define `encryption_key` on the Pydantic `BaseSettings` class. Supply the key through deployment secret configuration. Store sensitive values encrypted in MongoDB and call `decrypt()` at the point of use. Exclude plaintext secrets from logs, telemetry, and persistent writes. |
 | Telemetry | Support optional OTLP export of metrics and spans. Organization analytics are held in MongoDB and shown in the management UI. |
 | Central scrapers | Schedule configured integrations reachable from Kubernetes. Workers use scoped credentials and advance their source checkpoints after ingestion acknowledges the records. Outlook via delegated Microsoft Graph is an initial candidate. |
@@ -25,9 +25,9 @@ CI increments each of the five image patch versions independently. After all fiv
 
 Before transferring the release to an isolated network, collect the packaged chart and all required images, including upstream images. Mirror them into a registry reachable from the site. Select the namespace at installation and supply ingress, registry, image and network settings through site values. Installation must work without fetching external chart dependencies.
 
-### LiteLLM missing key
+### Personal model credentials
 
-When the LiteLLM adapter encounters `NoKeyError`, it checks settings. If a full-access LiteLLM credential is configured, generate a key for the user, store it encrypted, and retry the original request. Otherwise, reply with the settings-configurable message asking the user to supply an API key in their reply. Keep supplied keys out of model inputs and telemetry. An approved principal is required for any agent-to-account mapping. The collective-account wording leaves the account model open.
+During onboarding, the backend obtains a single-use token from private Jibre for each authorized key request and synchronizes the owner’s credential through LibreChat’s native key API. When configured, the provisioning credential can generate a missing personal key. Otherwise direct the user to Jarvis Settings. LibreChat calls LiteLLM directly using the conversation owner’s credential. Keep keys out of conversation records, prompts and telemetry. See [owner inference](docs/owner-inference.md).
 
 ## Planned external APIs
 
@@ -49,13 +49,43 @@ The harness maintains a standard MCP base URL and authentication header for each
 
 LibreChat is the chosen web harness. Pin the application and Helm chart releases for the pilot. Deploy web/API replicas with shared MongoDB, Redis Streams, shared file storage where needed, and consistent signing and encryption secrets. The chart can autoscale the web/API pods. Confirm independent scaling of background execution for the pinned release. Confirm user-scoped MCP base URLs and authentication headers in both interactive and unattended runs. [Helm chart](https://www.librechat.ai/docs/local/helm_chart) · [Redis](https://www.librechat.ai/docs/configuration/redis) · [MCP configuration](https://www.librechat.ai/docs/configuration/librechat_yaml/object_structure/mcp_servers)
 
-### Agent API and Jabber continuity
+### Group onboarding and platform mining
 
-Use LibreChat’s documented beta Responses API at `POST /api/agents/v1/responses` to start an agent conversation and append follow-ups. Keep the conversation ID and response IDs distinct. Opt-in background submissions require an Agent API key and transaction-capable MongoDB, such as a replica set. Use a stable inbound message ID as the background submission's idempotency key and poll the stored response for completion. [Agents API](https://www.librechat.ai/docs/features/agents_api) · [Background Responses](https://www.librechat.ai/docs/features/background_responses)
+OIDC registration comes only from deployment configuration. Jarvis exposes no sign-in configuration page or settings API. Every deployment, including the local mock, requires an administrator group. Grant administrator access only when a valid signed ID token contains that exact group in a well-formed array under the configured top-level claim (`OIDC_GROUPS_CLAIM`, default `groups`). Missing or invalid groups grant no administrative access. Email remains a profile attribute.
 
-**One chat across Jabber and web is required.** A new Jabber thread must create a chat under the linked user's LibreChat identity and appear in that user's web history. The user must be able to switch surfaces and continue the same conversation with the previous turns from both. Upstream source reviewed on 17 December 2026 shows stored Responses API turns saved as regular agent conversations. Web visibility and two-way continuation remain to be verified on the pinned release. [Response persistence](https://github.com/LibreChat-AI/LibreChat/blob/main/packages/api/src/agents/responses/foreground.ts#L668)
+Jarvis monitors configured OIDC groups using the identity provider’s directory. A group preset in MongoDB contains its system prompt and suggested connections. Match the directory identity to the issuer and immutable OIDC subject. Wait for a matching LibreChat user when necessary. Persist all monitored group memberships in MongoDB before evaluating newcomers. For each new person or administrator-requested repeat, scan enabled presets in priority order and select the first matching group. A repeat preserves personal settings and conversation history. Administrators can also copy a template for a verified person awaiting first enrollment. Keep one onboarding conversation per user. Keep observed membership separate from template selection. Only telemetry records which preset supplied defaults. A preset never grants authorization.
 
-Implement a Jabber adapter and bind the Jabber thread and linked user to the LibreChat conversation ID. LibreChat's built-in channel integration supports Slack. A Responses follow-up uses `previous_response_id`, which identifies a specific assistant message. Reusing the last Jabber response ID after a web reply can fork the conversation. Confirm how the adapter can resolve the head of the intended editable branch before appending each turn. Handle concurrent web and Jabber turns so a stale parent cannot silently fork the conversation. A supported branch lookup and append path is an implementation dependency. [Continuation source](https://github.com/LibreChat-AI/LibreChat/blob/main/packages/api/src/agents/responses/persistence.ts#L176) · [Agent Channels](https://www.librechat.ai/docs/features/agent_channels)
+The onboarding conversation uses the Jarvis MCP server at /api/mcp. LibreChat authenticates the call and supplies its signed-in user identity. The server resolves that binding and authorizes the selected platform. Direct the user to an authenticated Jarvis form for credentials. Encrypt the account details in MongoDB and never put credentials in chat, tool arguments or model context. Use MCP to check status and queue mining for that user and platform.
+
+### Three independent messaging capabilities
+
+- **Invited chats.** The dedicated Jarvis account receives direct messages and messages in supported chats it joins. Invitations authorize routing only.
+- **Direct onboarding.** Automatic and repeat onboarding send one direct welcome through each administrator-enabled Jarvis service with a verified recipient. Personal connections and previous chats do not select destinations. Bind the recipient’s direct channel to the seeded onboarding conversation before sending. Never send the onboarding message to the group or retry an uncertain send automatically.
+- **Personal ingestion.** Slack and Mattermost workers poll for MongoDB-backed tasks through the backend. Each lease supplies the configured user’s credentials, scope and checkpoint. Submit authorized records to the backend for Elastic indexing and advance only after acknowledgment. Jabber personal imports use Alfred.
+
+### Direct messages and invited groups
+
+Configure a common OIDC issuer and a dedicated Jarvis account for each connected platform instance. Resolve stable platform member IDs through trusted directory data or signed claims. Match each recipient to a current onboarded issuer and subject with a unique LibreChat account. Group chat membership alone cannot establish identity.
+
+For each group message, the connector submits one inbound event with platform, instance, actual channel ID, stable message ID, sender, timestamp, text and authoritative membership. The backend selects every verified onboarded member with routing active for that chat. Apply identical rules to the sender, creator, owner and other members. A sender without an eligible account cannot prevent delivery to eligible members. Ignore service echoes and withhold delivery when membership evidence is incomplete. Recheck access before delivery.
+
+Persist each member’s non-direct chat setting in MongoDB at discovery. Opt-out is the default and starts new chats active. Opt-in starts them inactive. Later policy changes and membership refreshes preserve existing choices. Members can search their own chats, toggle one or apply Enable all or Disable all to a selection. Direct messages retain their existing behavior.
+
+Scope mappings by organization, platform, instance, Jarvis service account, native channel ID and recipient. Cisco direct chats use the peer’s bare JID. Explicitly linked onboarding DMs resume the seeded chat. Otherwise the first eligible message atomically reserves that recipient’s conversation and queues the encrypted turn. Discovery creates no empty conversations. Deduplicate retries per event and recipient so partial delivery can resume safely. A thread or command cannot change the destination.
+
+Each recipient gets independent history and their own prompt, copied onboarding default, safety instructions, tools and personal LiteLLM key. Never copy messages, summaries or attachments between owners or channels. Preserve original sender attribution separately from conversation ownership. The onboarding worker authorizes each turn, obtains a single-use chat token from Jibre and sends a stable message ID and frozen conversation head directly to the private LibreChat agent handler. LibreChat writes both turns. Persist the assistant response in LibreChat without relaying it to the platform. See [channel routing](docs/channel-routing.md).
+
+### Jabber delivery isolation
+
+One connector instance shares the dedicated Jarvis account session between direct messages and authorized MCP sends. The service account archive may recover missed messages when Cisco supports XMPP Message Archive Management. Never sign in to personal accounts on the server. Alfred reads selected personal exports locally and sends them to /api/v1/alfred/jabber/records using an upload-only token. This is independent of routing incoming messages addressed to Jarvis.
+
+### Group-scoped resource library
+
+Publish only skills, agents and prompt templates. An administrator assigns eligible OIDC group IDs to a resource. Keep publication and administration behind separate administrator authorization. An administrator using the ordinary library follows the same membership checks as any other reader.
+
+Resolve current group membership independently on every catalog list, detail and pull, including direct requests by ID. Bind evidence to the authenticated issuer and subject. Reject unavailable or ambiguous evidence. Never use onboarding history, a saved group assignment or browser-supplied group names to authorize access. Keep membership out of stored copies and request logs.
+
+A pull takes a snapshot in the caller’s account. Source edits, withdrawal or leaving a group affect future catalog requests. Existing personal copies remain independent. No subscription, synchronization job or ongoing source link is needed. See the [resource library](docs/resource-library.md).
 
 ### Per-user skills
 
@@ -63,7 +93,7 @@ Use the beta Agent Management API to create or update user-scoped skills. Create
 
 ### Scheduled tasks
 
-Use LibreChat Scheduled Chats for recurring prompts to saved agents where a fresh chat for each run is appropriate. The feature is experimental and opt-in. It supports recurring schedules and custom cron, requires Redis Streams in multi-replica deployments, and can require explicit authorization for unattended MCP calls. The documented public Agents API does not list schedule-management endpoints. If Jarvis needs to manage schedules through an API or append a scheduled turn to an existing Jabber chat, use a Jarvis-owned schedule to invoke Responses through the same conversation routing path. [Scheduled Chats](https://www.librechat.ai/docs/features/scheduled_chats) · [Scheduled Chats configuration](https://www.librechat.ai/docs/configuration/scheduled_chats) · [Agents API](https://www.librechat.ai/docs/features/agents_api)
+Use LibreChat Scheduled Chats for recurring prompts to saved agents where a fresh chat for each run is appropriate. The feature is experimental and opt-in. It supports recurring schedules and custom cron, requires Redis Streams in multi-replica deployments, and can require explicit authorization for unattended MCP calls. The documented public Agents API does not list schedule-management endpoints. If Jarvis needs to manage schedules through an API use a Jarvis-owned schedule to invoke Responses in LibreChat. [Scheduled Chats](https://www.librechat.ai/docs/features/scheduled_chats) · [Scheduled Chats configuration](https://www.librechat.ai/docs/configuration/scheduled_chats) · [Agents API](https://www.librechat.ai/docs/features/agents_api)
 
 ### Options considered
 
@@ -77,10 +107,8 @@ Use LibreChat Scheduled Chats for recurring prompts to saved agents where a fres
 
 ## Proposed pilot and decisions
 
-- **Week 1.** Pin the LibreChat release and confirm deployment topology, account linking, the Jabber adapter's conversation lookup and append path, skill provisioning, and scheduled task configuration. Confirm the ingestion contract and network route to configured MCP endpoints.
-- **Week 2, subject to approval.** Use one named agent, one API-provisioned personal-task skill, one Jabber thread linked to its web chat, one recurring task, one remote MCP endpoint, one central scraper, and one local producer. Use synthetic or explicitly approved data. Proposed owner-selected checks cover user separation, document permissions, interrupted jobs, and safe ingestion retries.
-- **Required continuity acceptance case.** Start a new chat from Jabber, open it in the linked user's web chat history, and reply in the web UI. Send a follow-up from Jabber and confirm that it sees the web turn and lands in the same conversation. Open the chat in the web UI again and confirm the Jabber follow-up and its answer are visible. Run this check only if the owner authorizes verification.
-- **Capability priorities.** Personal task management, local recording and MCP, meeting coordination, then command mode or voice. Use Jabber for onboarding. Consider Mattermost when multiple channels are needed. OneNote and the broader knowledge and productivity outcomes are backlog. Tetris kickoff and approval decisions were recorded Done. Pilot installation, data access, and verification remain separate owner decisions.
+- Provision directory access and match the same OIDC subjects in Jarvis and LibreChat.
+- With owner approval, check new membership, duplicate reconciliation, removal, separate user accounts, onboarding prompts, credential isolation and queue retries using synthetic data. Keep messaging mocks and pilot access on hold until requested.
 
 Requirements evidence supplied in the planning thread includes owner note `3AB0FB02A5706E1F0FAC`, Eden’s pilot note `ACC7176E8DAFD7C59E614283C766FDEB`, Albert request `3A64EADAF6C10505ABCA`, and the subsequent owner corrections.
 

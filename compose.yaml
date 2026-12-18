@@ -1,0 +1,215 @@
+name: jarvis
+x-connector-transport: &connector_transport
+  JARVIS_URL: http://gateway:8444
+x-chat-transport: &chat_transport
+  JIBRE_URL: http://jibre:8000
+  LIBRECHAT_API_URL: http://librechat:3091
+  JIBRE_TOKEN: ${JIBRE_TOKEN:?Run local/start.sh}
+  LIBRECHAT_URL: http://${JARVIS_BROWSER_HOST:?Run local/start.sh}:8080/chat
+x-backend: &backend
+  image: jarvis-be:local
+  restart: on-failure:5
+  depends_on:
+    mongo-init: {condition: service_completed_successfully}
+    elastic: {condition: service_started}
+  environment: &settings
+    OIDC_GROUPS_CLAIM: "${OIDC_GROUPS_CLAIM-groups}"
+    OIDC_ADMIN_GROUP: ${OIDC_ADMIN_GROUP:?Set the exact administrator group via local/start.sh}
+    MONGO_URL: mongodb://mongo:27017/jarvis?replicaSet=rs0
+    ELASTIC_URL: http://elastic:9200
+    ENCRYPTION_KEY: ${ENCRYPTION_KEY:?Run local/start.sh}
+    # Select shared OIDC registration for the local /chat route.
+    JARVIS_LOCAL_HTTP: "true"
+    PUBLIC_URL: http://${JARVIS_BROWSER_HOST:?Run local/start.sh}:8080
+services:
+  mongo:
+    networks: [default, jibre_db, librechat_data]
+    image: mongo:8
+    command: [mongod, --replSet, rs0, --bind_ip_all]
+    volumes: [mongo:/data/db]
+  mongo-init:
+    image: mongo:8
+    depends_on: [mongo]
+    entrypoint: [bash, -ec]
+    command:
+      - |
+        for i in {1..60}; do
+          mongosh --quiet --host mongo --eval 'try {rs.status()} catch(e) {rs.initiate({_id:"rs0",members:[{_id:0,host:"mongo:27017"}]})}; quit(db.hello().isWritablePrimary ? 0 : 1)' && exit 0
+          sleep 2
+        done
+        exit 1
+  elastic:
+    image: docker.elastic.co/elasticsearch/elasticsearch:9.2.0
+    environment:
+      discovery.type: single-node
+      xpack.security.enabled: "false"
+      ES_JAVA_OPTS: -Xms512m -Xmx512m
+    volumes: [elastic:/usr/share/elasticsearch/data]
+  redis:
+    networks: [librechat_data]
+    image: redis:7-alpine
+    volumes: [redis:/data]
+  jibre:
+    build: ./jibre
+    image: jarvis-jibre:local
+    restart: on-failure:5
+    networks: [jibre_service, jibre_db]
+    depends_on:
+      mongo-init: {condition: service_completed_successfully}
+    environment:
+      MONGO_URI: &libre_mongo mongodb://mongo:27017/${CHAT_DB:-librechat_mock}?replicaSet=rs0
+      JIBRE_TOKEN: ${JIBRE_TOKEN:?Run local/start.sh}
+  be:
+    <<: *backend
+    build: ./be
+    networks: [default, jabber_service, jibre_service, librechat_api]
+    environment:
+      <<: [*settings, *chat_transport]
+      LIBRECHAT_INTERNAL_URL: http://librechat:3080
+      OIDC_ISSUER: ${JARVIS_ISSUER:-https://oidcmock.dev}
+      SCIM_MANAGED: ${SCIM_MANAGED:-false}
+      OIDC_CLIENT_ID: ${JARVIS_CLIENT:-jarvis-local}
+      OIDC_CLIENT_SECRET: ${JARVIS_SECRET:-test-client-secret}
+      JARVIS_MCP_TOKEN: ${JARVIS_MCP_TOKEN}
+      LITELLM_URL: ${LITELLM_URL:-}
+      LITELLM_MASTER_KEY: ${LITELLM_MASTER_KEY:-}
+      WORKER_TOKENS: '{"slack":"${SLACK_WORKER_TOKEN}","mattermost":"${MATTERMOST_WORKER_TOKEN}"}'
+      JABBER_MCP_URL: http://jabber:8000/mcp
+      JABBER_MCP_TOKEN: ${JABBER_MCP_TOKEN:?Run local/start.sh}
+      JABBER_CONFIG_TOKEN: ${JABBER_CONFIG_TOKEN:?Run local/start.sh}
+      JABBER_HOSTS: ${JABBER_HOSTS:-[]}
+      MATTERMOST_URL: ${MATTERMOST_URL:-}
+  indexer:
+    <<: *backend
+    command: [python, -m, jarvis, indexer]
+  scraper:
+    <<: *backend
+    command: [python, -m, jarvis, scraper]
+  fe:
+    image: jarvis-fe:local
+    build: ./fe
+  gateway:
+    labels:
+      jarvis.local.config: ${JARVIS_GATEWAY_REVISION:-default}
+    environment:
+      JARVIS_BROWSER_HOST: ${JARVIS_BROWSER_HOST:?Run local/start.sh}
+      NGINX_ENVSUBST_FILTER: "^JARVIS_BROWSER_HOST$$"
+    image: nginx:1.28-alpine
+    depends_on: [fe, be]
+    networks: [default, librechat_web, slack_service, mattermost_service, jabber_service]
+    ports:
+      - "127.0.0.1:8080:80"
+    volumes:
+      - ./local/default.conf:/etc/nginx/templates/default.conf.template:ro
+  librechat:
+    networks: [librechat_api, librechat_web, librechat_data]
+    restart: on-failure:5
+    image: registry.librechat.ai/librechat-ai/librechat:v0.8.9
+    depends_on:
+      mongo-init: {condition: service_completed_successfully}
+      redis: {condition: service_started}
+      gateway: {condition: service_started}
+    environment:
+      HOST: 0.0.0.0
+      MONGO_URI: *libre_mongo
+      REDIS_URI: redis://redis:6379
+      USE_REDIS: "true"
+      USE_REDIS_STREAMS: "true"
+      DOMAIN_CLIENT: http://${JARVIS_BROWSER_HOST:?Run local/start.sh}:8080/chat
+      DOMAIN_SERVER: http://${JARVIS_BROWSER_HOST:?Run local/start.sh}:8080/chat
+      JARVIS_MCP_TOKEN: ${JARVIS_MCP_TOKEN}
+      LIBRECHAT_MODEL: ${LIBRECHAT_MODEL:-gpt-4o-mini}
+      LITELLM_BASE_URL: ${LITELLM_BASE_URL:-https://litellm.invalid/v1}
+      NODE_OPTIONS: --require=/app/api/jibre-auth.cjs
+      OPENID_ISSUER: ${JARVIS_ISSUER:-https://oidcmock.dev}
+      OPENID_CLIENT_ID: ${JARVIS_CLIENT:-jarvis-local}
+      OPENID_CLIENT_SECRET: ${JARVIS_SECRET:-test-client-secret}
+      OPENID_SESSION_SECRET: ${SESSION_SECRET}
+      OPENID_CALLBACK_URL: /oauth/openid/callback
+      OPENID_SCOPE: openid profile email
+      OPENID_USE_PKCE: "true"
+      ALLOW_SOCIAL_LOGIN: "true"
+      ALLOW_SOCIAL_REGISTRATION: "true"
+      ALLOW_EMAIL_LOGIN: "false"
+      ALLOW_REGISTRATION: "false"
+      SEARCH: "false"
+      JWT_SECRET: ${JWT_SECRET}-${CHAT_DB:-librechat_mock}
+      JWT_REFRESH_SECRET: ${JWT_REFRESH_SECRET}-${CHAT_DB:-librechat_mock}
+      CREDS_KEY: ${CREDS_KEY:?Run local/start.sh}
+      CREDS_IV: ${CREDS_IV}
+      SESSION_SECRET: ${SESSION_SECRET}
+    volumes:
+      - ./local/.state/librechat.yaml:/app/librechat.yaml:ro
+      - type: bind
+        source: ./jibre/jibre-auth.cjs
+        target: /app/api/jibre-auth.cjs
+        read_only: true
+        bind:
+          create_host_path: false
+      - uploads:/app/uploads
+      - images:/app/client/public/images
+  onboarding:
+    <<: *backend
+    command: [python, -m, jarvis, onboarding]
+    networks: [default, jibre_service, librechat_api]
+    depends_on:
+      mongo-init: {condition: service_completed_successfully}
+      jibre: {condition: service_started}
+    environment:
+      <<: [*settings, *chat_transport]
+      OIDC_ISSUER: ${JARVIS_ISSUER:-https://oidcmock.dev}
+      LIBRECHAT_MONGO_URL: *libre_mongo
+      LIBRECHAT_MODEL: ${LIBRECHAT_MODEL:-gpt-4o-mini}
+      LIBRECHAT_ENDPOINT: JarvisLiteLLM
+      DIRECTORY_URL: ${DIRECTORY_URL:-}
+      DIRECTORY_TOKEN: ${DIRECTORY_TOKEN:-}
+  slack:
+    build: ./slack
+    image: jarvis-slack:local
+    networks: [slack_service]
+    scale: 1
+    stop_grace_period: 30s
+    depends_on: [gateway]
+    restart: on-failure:5
+    environment:
+      <<: *connector_transport
+      JARVIS_WORKER_TOKEN: ${SLACK_WORKER_TOKEN}
+  jabber:
+    build: ./jabber
+    image: jarvis-jabber:local
+    networks: [jabber_service]
+    scale: 1
+    stop_grace_period: 30s
+    depends_on: [gateway]
+    restart: on-failure:5
+    environment:
+      <<: *connector_transport
+      JABBER_MCP_TOKEN: ${JABBER_MCP_TOKEN:?Run local/start.sh}
+      JABBER_CONFIG_TOKEN: ${JABBER_CONFIG_TOKEN:?Run local/start.sh}
+      JABBER_MUC_DOMAINS: ${JABBER_MUC_DOMAINS:-}
+  mattermost:
+    build: ./mattermost
+    image: jarvis-mattermost:local
+    networks: [mattermost_service]
+    scale: 1
+    stop_grace_period: 30s
+    depends_on: [gateway]
+    restart: on-failure:5
+    environment:
+      <<: *connector_transport
+      JARVIS_WORKER_TOKEN: ${MATTERMOST_WORKER_TOKEN}
+networks:
+  librechat_api: {internal: true}
+  librechat_data: {internal: true}
+  librechat_web: {}
+  jibre_service: {internal: true}
+  jibre_db: {internal: true}
+  slack_service: {}
+  mattermost_service: {}
+  jabber_service: {}
+volumes:
+  mongo:
+  elastic:
+  redis:
+  uploads:
+  images:
