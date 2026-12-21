@@ -1,0 +1,10 @@
+services:
+  teams:
+    environment:
+      JARVIS_CA_FILE: /etc/jarvis/teams.pem
+    volumes:
+      - type: bind
+        source: ${TEAMS_CA_FILE:?Supply an absolute PEM path}
+        target: /etc/jarvis/teams.pem
+        read_only: true
+        bind: {create_host_path: false}

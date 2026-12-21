@@ -15,7 +15,6 @@ services:
   mock-litellm:
     image: ghcr.io/berriai/litellm:v1.111.0
     networks: [proxy_db, proxy_api]
-    ports: ["127.0.0.1:4000:4000"]
     restart: unless-stopped
     depends_on:
       mock-litellm-db: {condition: service_healthy}
@@ -25,6 +24,8 @@ services:
       DATABASE_URL: postgresql://litellm:${MOCK_PROXY_DB_PASSWORD}@mock-litellm-db:5432/litellm
       LITELLM_MASTER_KEY: sk-${MOCK_PROXY_SECRET:?Use local/start.sh}
       LITELLM_SALT_KEY: sk-${MOCK_PROXY_SALT:?Use local/start.sh}
+      SERVER_ROOT_PATH: /local/litellm
+      PROXY_BASE_URL: http://localhost:8080/local/litellm
       UI_USERNAME: admin
       UI_PASSWORD: admin
       MOCK_MODEL: ${LIBRECHAT_MODEL:-gpt-4o-mini}
@@ -46,36 +47,40 @@ services:
       timeout: 4s
       retries: 10
   gs:
-    image: jarvis-gs:local
+    image: jarvis-gs:development
     build:
       context: .
       dockerfile: gs/Dockerfile
-    command: [python, -m, gs.loop]
+      target: development
     restart: unless-stopped
     networks: [default, mock]
     depends_on:
       mock-ldap: {condition: service_healthy}
       mongo-init: {condition: service_completed_successfully}
-    volumes: [./local/data/trust:/trust:ro]
+    volumes:
+      - ./local/data/trust:/trust:ro
+      - ./gs:/app/gs:ro
+      - ./common/src:/app/common/src:ro
     environment:
       MONGO_URL: mongodb://mongo:27017/jarvis?replicaSet=rs0
       ENCRYPTION_KEY: ${ENCRYPTION_KEY:?Run local/start.sh}
-      OIDC_ISSUER: http://dex.localhost:8080/mock/dex
-      DEX_CONNECTOR_ID: ldap
-      GS_PROVIDER: ldap
       GS_INTERVAL: ${GS_INTERVAL:-30}
       GS_CA_FILE: /trust/ldap.pem
       LDAP_URL: ldaps://mock-ldap:636
       LDAP_BIND_DN: cn=reader,dc=jarvis,dc=test
       LDAP_BIND_PASSWORD: ${MOCK_READER_PASSWORD:?Use local/start.sh}
       LDAP_BASE_DN: ou=people,dc=jarvis,dc=test
+      LDAP_GROUP_BASE_DN: ou=groups,dc=jarvis,dc=test
+      LDAP_GROUP_FILTER: '(objectClass=groupOfNames)'
+      LDAP_GROUP_ID_ATTR: cn
+      LDAP_GROUP_NAME_ATTR: cn
       LDAP_USER_FILTER: '(&(objectClass=inetOrgPerson)(memberOf=cn={group},ou=groups,dc=jarvis,dc=test))'
-      LDAP_SUBJECT_ATTR: uid
       LDAP_NAME_ATTR: cn
+      LDAP_EMAIL_ATTR: mail
   be:
-    networks: [mock]
+    networks: [mock, proxy_api]
     environment:
-      MATTERMOST_URL: http://mock-mattermost:8065/mock/mattermost
+      JARVIS_MOCK_MATTERMOST: "true"
       GS_ENABLED: "true"
   onboarding:
     environment:
@@ -88,33 +93,30 @@ services:
   elastic:
     volumes: [./local/data/elastic:/usr/share/elasticsearch/data]
   librechat:
-    image: jarvis-mock-librechat:local
-    build: ./mock/librechat
     networks: [mock, proxy_api]
-    environment:
-      OPENID_SCOPE: openid profile email groups
     volumes:
       - ./local/data/librechat/uploads:/app/uploads
       - ./local/data/librechat/images:/app/client/public/images
   gateway:
-    networks:
-      mock:
-        aliases: [dex.localhost]
-    volumes: [./mock/routes.conf:/etc/nginx/mock.d/routes.conf:ro]
-  dex:
-    image: ghcr.io/dexidp/dex:v2.42.0
-    command: [dex, serve, /etc/dex/ldap.yaml]
-    networks: [mock]
-    depends_on:
-      mock-ldap: {condition: service_healthy}
     environment:
-      MOCK_READER_PASSWORD: ${MOCK_READER_PASSWORD}
-      MM_DEX_SECRET: ${MM_DEX_SECRET}
-      DEX_CLIENT_SECRET: ${JARVIS_SECRET:?Use local/start.sh}
+      MATTERMOST_ACTION_PORT: "8081"
+    networks: [mock, proxy_api]
+    volumes: [./mock/routes.conf:/etc/nginx/mock.d/routes.conf:ro]
+  # Mount only the public API paths needed in each client namespace.
+  be-mattermost-loopback: &mm-loopback
+    image: nginx:1.28-alpine
+    network_mode: service:be
+    restart: unless-stopped
+    depends_on: [be]
     volumes:
-      - ./mock/dex.yaml:/etc/dex/ldap.yaml:ro
-      - ./local/data/dex:/data
-      - ./local/data/trust:/trust:ro
+      - &listener ./mock/loopback.conf:/etc/nginx/conf.d/default.conf:ro
+      - &mm-route ./mock/mattermost-loopback.conf:/etc/nginx/loopback.d/mattermost.conf:ro
+  mattermost-loopback:
+    profiles: [mattermost]
+    <<: *mm-loopback
+    network_mode: service:mattermost
+    depends_on: [mattermost, mock-mattermost]
+    volumes: [*listener, *mm-route]
   ldap-ui:
     image: jarvis-ldap-ui:local
     build: ./mock/ldap-ui
@@ -122,13 +124,6 @@ services:
     depends_on:
       mock-ldap: {condition: service_healthy}
     volumes: [./local/data/trust:/trust:ro]
-  dex-profile:
-    image: python:3.13-slim
-    networks: [mock]
-    user: "10001:10001"
-    read_only: true
-    command: [python, -B, /profile.py]
-    volumes: [./mock/profile.py:/profile.py:ro]
   mock-postgres:
     image: postgres:16-alpine
     networks: [mock]
@@ -146,19 +141,11 @@ services:
     platform: linux/amd64
     networks: [mock]
     depends_on:
-      dex-profile: {condition: service_started}
       mock-postgres: {condition: service_healthy}
     environment:
-      MM_GITLABSETTINGS_ENABLE: "true"
-      MM_GITLABSETTINGS_ID: mattermost-local
-      MM_GITLABSETTINGS_SECRET: ${MM_DEX_SECRET:?Use local/start.sh}
-      MM_GITLABSETTINGS_SCOPE: read_user
-      MM_GITLABSETTINGS_AUTHENDPOINT: http://localhost:8080/mock/oauth/authorize
-      MM_GITLABSETTINGS_TOKENENDPOINT: http://dex:5556/mock/dex/token
-      MM_GITLABSETTINGS_USERAPIENDPOINT: http://dex-profile:8000/user
-      MM_GITLABSETTINGS_BUTTONTEXT: Sign in with Dex
-      MM_SERVICESETTINGS_ALLOWEDUNTRUSTEDINTERNALCONNECTIONS: "dex dex-profile"
-      MM_SERVICESETTINGS_SITEURL: http://localhost:8080/mock/mattermost
+      MM_GITLABSETTINGS_ENABLE: "false"
+      MM_SERVICESETTINGS_ALLOWEDUNTRUSTEDINTERNALCONNECTIONS: "mattermost"
+      MM_SERVICESETTINGS_SITEURL: http://localhost:8080/local/mattermost
       MM_SERVICESETTINGS_ENABLEUSERACCESSTOKENS: "true"
       MM_TEAMSETTINGS_ENABLEOPENSERVER: "true"
       MM_SERVICESETTINGS_ENABLELOCALMODE: "true"
@@ -177,6 +164,11 @@ services:
       - ./local/data/mattermost/client-plugins:/mattermost/client/plugins
   mattermost:
     networks: [mock]
+    environment:
+      # The mock API loopback shares this container's port 8080.
+      MATTERMOST_ACTION_PORT: "8081"
+      MATTERMOST_ACTION_URL: ${MATTERMOST_ACTION_URL:-http://mattermost:8081/api/mattermost/action}
+      JARVIS_MOCK_MATTERMOST: "true"
 networks:
   proxy_api: {}
   proxy_db: {internal: true}
