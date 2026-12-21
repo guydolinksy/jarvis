@@ -7,7 +7,7 @@ if (isMainThread && /\/api\/server\/index\.js$/.test(process.argv[1] || '')) {
   const mongoose = require('mongoose');
   const passport = require('passport');
   const root = '00000000-0000-0000-0000-000000000000';
-  const endpoint = 'JarvisLiteLLM';
+  const endpoint = 'LiteLLM';
   const uuid = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i;
   const admissions = new WeakMap();
 
@@ -32,7 +32,7 @@ if (isMainThread && /\/api\/server\/index\.js$/.test(process.argv[1] || '')) {
     const scope = { user: String(user._id), conversationId, tenantId: user.tenantId ?? null };
     const chats = await db.collection('conversations').find(scope).limit(2).toArray();
     const [chat] = chats;
-    if (chats.length !== 1 || chat.isArchived || chat.endpoint !== 'JarvisLiteLLM' ||
+    if (chats.length !== 1 || chat.isArchived || chat.endpoint !== endpoint ||
         chat.endpointType !== 'custom' || !chat.model || !chat.promptPrefix) throw Error('conversation');
     const keys = await db.collection('keys').find(
       { userId: user._id, name: chat.endpoint, tenantId: scope.tenantId },
@@ -62,7 +62,7 @@ if (isMainThread && /\/api\/server\/index\.js$/.test(process.argv[1] || '')) {
       conversationId, parentMessageId, overrideUserMessageId: id, messageId: id,
       clientRequestId: id, text, sender: 'User', isCreatedByUser: true,
       endpoint, endpointType: 'custom', model: chat.model, promptPrefix: chat.promptPrefix,
-      ephemeralAgent: { mcp: ['jarvis-inbound'] }, clientTimestamp: new Date().toISOString(),
+      ephemeralAgent: { mcp: ['workspace-inbound'] }, clientTimestamp: new Date().toISOString(),
     };
   }
 
@@ -75,10 +75,10 @@ if (isMainThread && /\/api\/server\/index\.js$/.test(process.argv[1] || '')) {
   }
 
   const purposes = new Map([
-    ['GET /api/keys?name=JarvisLiteLLM', 'keys'],
+    ['GET /api/keys?name=LiteLLM', 'keys'],
     ['PUT /api/keys', 'keys'],
-    ['DELETE /api/keys/JarvisLiteLLM', 'keys'],
-    ['POST /api/agents/chat/JarvisLiteLLM', 'chat'],
+    ['DELETE /api/keys/LiteLLM', 'keys'],
+    ['POST /api/agents/chat/LiteLLM', 'chat'],
   ]);
 
   async function admit(req, res, next) {
@@ -104,6 +104,52 @@ if (isMainThread && /\/api\/server\/index\.js$/.test(process.argv[1] || '')) {
       next();
     } catch (err) {
       res.sendStatus(err.name?.startsWith('Mongo') ? 503 : 409);
+    }
+  }
+
+  async function purgeStorage(req, res) {
+    res.set('Cache-Control', 'no-store');
+    const match = /^Bearer ([A-Za-z0-9_-]{43})$/.exec(req.headers.authorization || '');
+    if (!match || req.headers.cookie || req.originalUrl !== '/internal/owner-storage') {
+      return res.sendStatus(401);
+    }
+    try {
+      const fs = require('node:fs/promises');
+      const user = await mongoose.connection.db.collection('users').findOneAndUpdate({
+        provider: 'openid', disabled: true, banned: true,
+        jibrePurgeDigest: crypto.createHash('sha256').update(match[1]).digest('hex'),
+        jibrePurgeUntil: { $gt: new Date() },
+      }, { $unset: { jibrePurgeDigest: '', jibrePurgeUntil: '' } }, {
+        projection: { _id: 1 }, includeResultMetadata: false, writeConcern: { w: 'majority' },
+      });
+      if (!user || !(user._id instanceof mongoose.Types.ObjectId)) return res.sendStatus(401);
+      const owner = user._id.toHexString();
+      if (!/^[0-9a-f]{24}$/.test(owner)) return res.sendStatus(409);
+      // Only server-derived owner directories on the two shared volumes.
+      // Never use filenames, URLs or paths from the request or file metadata.
+      const mounts = new Set((await fs.readFile('/proc/self/mountinfo', 'utf8'))
+        .split('\n').map(line => line.split(' ')[4]).filter(Boolean));
+      const roots = ['/app/uploads', '/app/client/public/images'];
+      for (const root of roots) {
+        if (!mounts.has(root) || await fs.realpath(root) !== root ||
+            !(await fs.lstat(root)).isDirectory()) return res.sendStatus(503);
+        const target = root + '/' + owner;
+        if ([...mounts].some(path => path === target || path.startsWith(target + '/'))) {
+          return res.sendStatus(503);
+        }
+      }
+      for (const root of roots) {
+        const target = root + '/' + owner;
+        const entry = await fs.lstat(target).catch(err => {
+          if (err.code !== 'ENOENT') throw err;
+        });
+        if (!entry) continue;
+        if (!entry.isDirectory() || await fs.realpath(target) !== target) return res.sendStatus(503);
+        await fs.rm(target, { recursive: true, force: true });
+      }
+      return res.status(204).end();
+    } catch {
+      return res.sendStatus(503);
     }
   }
 
@@ -133,12 +179,17 @@ if (isMainThread && /\/api\/server\/index\.js$/.test(process.argv[1] || '')) {
           if (!user || user.id !== grant.owner_id || user.provider !== 'openid' ||
               user.openidId !== grant.subject ||
               String(user.tenantId ?? '') !== String(grant.tenantId ?? '')) return this.fail(info, 401);
-          this.success(user, info);
+          // The account may have been disabled during chat or key validation.
+          authorizeOwner(mongoose.connection.db, grant).then(
+            () => grant.expiresAt > new Date() ? this.success(user, info) : this.fail(401),
+            () => this.fail(401),
+          );
         });
     };
     const express = require('express');
     const app = express();
     app.disable('x-powered-by');
+    app.delete('/internal/owner-storage', purgeStorage);
     app.use(express.json({ limit: '1mb', inflate: false }), admit, passport.initialize());
     app.use('/api/keys', require('./server/routes/keys'));
     app.use('/api/agents', require('./server/routes/agents'));
