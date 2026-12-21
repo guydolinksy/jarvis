@@ -7,7 +7,6 @@ encrypted by the caller. No conversion, defaults or connection setup takes place
 from datetime import datetime
 from typing import Literal, NotRequired, Protocol, TypedDict
 
-from bson import ObjectId
 from pymongo.collection import Collection
 
 Ciphertext = bytes
@@ -17,8 +16,11 @@ class Document(TypedDict):
     _id: str
 
 
-class Scoped(Document):
+class OrganizationDocument(Document):
     org: str
+
+
+class Scoped(OrganizationDocument):
     issuer: str
 
 
@@ -27,8 +29,19 @@ class Generation(TypedDict):
     started: datetime
 
 
+class InvitationDelivery(TypedDict):
+    """Key by config_id. Destination encrypts the native instance and account."""
+
+    platform: str
+    destination: Ciphertext
+    job_id: str
+    status: Literal["initiated", "success", "failure"]
+    updated_at: NotRequired[datetime]
+
+
 class User(Document):
     org_id: str
+    invitation_delivery: NotRequired[dict[str, InvitationDelivery]]
     profile: NotRequired[Ciphertext]
     litellm: NotRequired[Ciphertext]
     litellm_revision: NotRequired[str]
@@ -59,79 +72,100 @@ class Membership(Scoped):
     expires: datetime
 
 
-class UserDeletion(Scoped):
-    """Both states block recreation. Drop subject and owner after cleanup."""
+class IdentityBinding(Document):
+    """One forward or reverse slot, uniquely keyed by _id."""
 
-    status: Literal["pending", "deleted"]
-    created: datetime
-    subject: NotRequired[Ciphertext]
-    owner: NotRequired[str]
-    retry_at: NotRequired[datetime]
-    chat_done: NotRequired[bool]
+    org: str
+    uid: str
+    key: str
+    config_id: NotRequired[str]  # Connector reservations only.
 
 
-class Person(Scoped):
-    """Directory observation keyed by digest(org, issuer, subject)."""
+class Person(OrganizationDocument):
+    """Key by ldap_uid(org, email). Only expired rows may clear email."""
 
-    subject: Ciphertext
+    email: Ciphertext | None
     label: Ciphertext
-    source: str
+    source: Literal["gs", "walk_in"]
+    discovered_at: datetime  # UTC start of this person's current lifecycle.
     expires: datetime
     groups: Ciphertext
-    email: NotRequired[Ciphertext | None]
+    activity_since: NotRequired[datetime]  # UTC cutoff advanced only when a repeat is queued.
     last_activity_at: NotRequired[datetime]
 
 
-class DiscoveredGroup(Scoped):
+class DiscoveredGroup(OrganizationDocument):
+    """LDAP group observed by GS, configured or otherwise, keyed by digest(org, group_id)."""
+
     group_id: str
     name: str
     seen: datetime
+    source: Literal["gs"]
+    expires: datetime
 
 
-class Group(TypedDict):
-    # Replacement upserts use the compound key and let Mongo assign _id.
-    _id: NotRequired[ObjectId]
-    org: str
-    issuer: str
-    group_id: str
-    enabled: bool
-    priority: NotRequired[int]
+class WalkInError(Document):
+    """Key by organization ID. Missing or blank overrides use DEFAULT_WALK_IN_ERROR."""
+
+    message: Ciphertext
+
+
+class Cohort(OrganizationDocument):
+    """Generated string _id. None matches everyone without conferring membership."""
+
+    group_ids: list[str | None]
+    priority: int
     prompt: Ciphertext
     platforms: list[str]
+    onboarding_message: Ciphertext
 
 
-class Enrollment(Scoped):
+class PendingInvitation(TypedDict):
+    onboarding_message: Ciphertext
+
+
+class Enrollment(OrganizationDocument):
+    enrolled_at: datetime  # UTC start of this enrollment.
     prompt: Ciphertext
-    suggestions: NotRequired[list[str]]
-    pending_invitation: NotRequired[list[str]]
+    suggestions: NotRequired[list[str]]  # Separate LibreChat greeting only.
+    pending_invitation: NotRequired[PendingInvitation]
 
 
-class Onboarding(Scoped):
+class Onboarding(OrganizationDocument):
     uid: str
     owner: str
     prompt: Ciphertext
-    subject: NotRequired[Ciphertext]
     sync_pending: NotRequired[bool]
     verified_until: NotRequired[datetime]
     url: str
 
 
+class InvitationSkill(TypedDict):
+    name: str
+    message: str
+
+
+class InvitationBody(TypedDict):
+    """Plaintext shape before encryption for all proactive invitations."""
+
+    text: str
+    skills: list[InvitationSkill]
+
+
 class Invitation(Document):
     """A proactive invitation may precede a login or conversation binding."""
 
-    service: str
+    service: str  # Stable config_id.
     created: datetime
-    expires: datetime
     state: str
     email: NotRequired[Ciphertext]
     recipient: NotRequired[Ciphertext]
-    body: NotRequired[Ciphertext]
+    body: NotRequired[Ciphertext]  # InvitationBody or a string for explicit native sends.
     revision: NotRequired[str]
     epoch: NotRequired[str]
     configuration: NotRequired[str]
     uid: NotRequired[str]
     org: NotRequired[str]
-    issuer: NotRequired[str]
 
 
 class CredentialSync(Document):
@@ -153,9 +187,29 @@ class UserPrompt(Document):
     prompt: Ciphertext
 
 
+ResourceKind = Literal["skill", "agent", "prompt_template"]
+
+
+class SkillGroup(TypedDict):
+    group_id: str
+    show_in_onboarding: bool
+    onboarding_message: str
+
+
+class ResourceContent(TypedDict):
+    """Plaintext shape of Resource.content before encryption."""
+
+    kind: ResourceKind
+    name: str
+    description: str
+    body: str
+    skill_groups: NotRequired[list[SkillGroup]]
+
+
 class Resource(Scoped):
+    kind: ResourceKind
     groups: list[str]
-    enabled: bool
+    enabled: NotRequired[bool]  # Required for agents and prompt templates only.
     content: Ciphertext
 
 
@@ -212,6 +266,7 @@ class Mining(Document):
     org: str
     uid: str
     platform: str
+    config_id: NotRequired[str]  # Pinned Mattermost site for personal import cleanup.
     config: Ciphertext
     credentials: Ciphertext
     checkpoint: Ciphertext
@@ -222,8 +277,31 @@ class Mining(Document):
     attempts: NotRequired[int]
 
 
-class ChannelService(Document):
+class ChannelService(OrganizationDocument):
+    """Key by opaque config_id. Identity binds organization, platform, instance and account."""
+
+    platform: str
+    identity: str
+    name: NotRequired[str]  # Display only. Duplicate names are allowed.
     settings: Ciphertext
+    credential_id: NotRequired[str]
+
+
+class ConnectorCredential(Document):
+    ciphertext: Ciphertext
+
+
+class MattermostAction(Document):
+    """Key by token digest. Connectors may extend this type with binding fields."""
+
+    org_id: str
+    email: str
+    configuration: str  # ChannelService._id
+    user_id: str
+    channel_id: str
+    post_id: str
+    skill_name: str
+    created_at: datetime
 
 
 class Cursor(Document):
@@ -232,7 +310,10 @@ class Cursor(Document):
 
 
 class ChannelRoute(Cursor):
+    """Shares its config_id with ChannelService via _id."""
+
     org: str
+    platform: str
     identities: NotRequired[Ciphertext]
     identities_until: NotRequired[datetime]
     policy: Ciphertext
@@ -244,9 +325,13 @@ class ChannelRoute(Cursor):
 
 class DMOffset(Cursor):
     epoch: str
+    scope: NotRequired[str]
+    activation: NotRequired[str]
+    channel: NotRequired[Ciphertext]  # Encrypted native Teams channel ID.
 
 
 class DMChannel(Document):
+    config_id: str
     sender: str
     epoch: str
     channel_type: str
@@ -260,6 +345,7 @@ class DMSequence(Document):
 
 
 class InvitedRoom(Cursor):
+    config_id: str
     scope: str
     activation: str
     since: str
@@ -290,11 +376,13 @@ class ChatChoice(Document):
 
 
 class GroupEvent(Document):
+    config_id: str
     remaining: int
     payload: NotRequired[Ciphertext]
 
 
 class ChannelInbox(Document):
+    config_id: str
     org: str
     platform: str
     channel: str
@@ -318,24 +406,16 @@ class ChannelInbox(Document):
     held: NotRequired[bool]
 
 
-class JibreGrant(Document):
-    owner_id: str
-    subject: str
-    purpose: Literal["keys", "chat"]
-    tenantId: ObjectId | str | None
-    issuedAt: datetime
-    expiresAt: datetime
-
-
 class JarvisDatabase(Protocol):
-    user_deletions: Collection[UserDeletion]
+    identity_bindings: Collection[IdentityBinding]
     users: Collection[User]
     logins: Collection[Login]
     sessions: Collection[Session]
     memberships: Collection[Membership]
     people: Collection[Person]
     discovered_groups: Collection[DiscoveredGroup]
-    groups: Collection[Group]
+    cohorts: Collection[Cohort]
+    walk_in_errors: Collection[WalkInError]
     enrollments: Collection[Enrollment]
     onboarding: Collection[Onboarding]
     onboarding_outbox: Collection[Invitation]
@@ -351,6 +431,8 @@ class JarvisDatabase(Protocol):
     scrapers: Collection[Scraper]
     mining: Collection[Mining]
     channel_services: Collection[ChannelService]
+    connector_credentials: Collection[ConnectorCredential]
+    actions: Collection[MattermostAction]
     channel_routes: Collection[ChannelRoute]
     dm_offsets: Collection[DMOffset]
     dm_channels: Collection[DMChannel]
@@ -360,7 +442,3 @@ class JarvisDatabase(Protocol):
     chat_choices: Collection[ChatChoice]
     group_events: Collection[GroupEvent]
     channel_inbox: Collection[ChannelInbox]
-
-
-class JibreDatabase(Protocol):
-    jibre_grants: Collection[JibreGrant]
