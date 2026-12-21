@@ -58,32 +58,19 @@ def accept(record, token):
                 raise HTTPException(409, 'Conflicting source version')
             count('duplicates', session)
             return {'status': 'duplicate'}
-        current = db.records.find_one({'_id': key}, {'version': 1, 'purging': 1}, session=session)
+        current = db.records.find_one({'_id': key}, {'version': 1}, session=session)
         db.receipts.insert_one(Receipt(_id=identity, hash=fingerprint), session=session)
         if not current or current['version'] < version:
-            # A producer can replay an older directory snapshot after removal.
-            # Keep its version receipt, but never restore a removed owner's data.
-            retained = record.model_dump()
-            requested = record.access.users if record.access else []
-            removed = {row['_id'] for row in db.user_deletions.find(
-                {'_id': {'$in': requested}}, {'_id': 1}, session=session)} if requested else set()
-            remaining = [uid for uid in requested if uid not in removed]
-            if removed:
-                if remaining:
-                    retained['access']['users'] = remaining
-                else:
-                    retained = {}
-            users = remaining if record.access and record.access.resolved else []
+            users = record.access.users if record.access and record.access.resolved else []
             # Only known identities are searchable. Never partially grant an unresolved ACL.
-            if users and db.users.count_documents({'_id': {'$in': users}, 'org_id': cfg.org_id},
+            if users and db.users.count_documents({'_id': {'$in': users}, 'org_id': cfg.org_id,
+                                                  'profile': {'$exists': True}},
                                                  session=session) != len(set(users)):
                 users = []
             document: RecordDocument = {
                 '_id': key, 'version': version, 'org': cfg.org_id, 'users': users,
-                'body': encrypt(retained), 'pending': True, 'due': now()
+                'body': encrypt(record.model_dump()), 'pending': True, 'due': now()
             }
-            if current and current.get('purging'):
-                document['purging'] = current['purging']
             db.records.replace_one({'_id': key}, document, upsert=True, session=session)
         count('accepted', session)
         return {'status': 'accepted'}
@@ -114,6 +101,13 @@ def index_one(client):
         sort=[('due', 1)], return_document=ReturnDocument.AFTER)
     if not row:
         return False
+    publish_record(client, row)
+    db.records.update_one({'_id': row['_id'], 'lease': lease},
+                          {'$set': {'pending': False}, '$unset': {'lease': '', 'due': ''}})
+    return True
+
+
+def publish_record(client, row):
     body = decrypt(row['body'])
     # A versioned empty document retains ordering even after delete tombstones would expire.
     document = {'org': digest(cfg.org_id), 'users': row['users'], 'version': row['version']}
@@ -121,13 +115,7 @@ def index_one(client):
         document.update(content=body['content'], provenance=body['provenance'],
                         source_id=body['source_id'], record_id=body['record_id'])
     params = {'version': row['version'], 'version_type': 'external_gte'}
-    if row.get('purging'):
-        params['refresh'] = 'wait_for'
-    response = client.put('_doc/' + row['_id'], json=document, params=params)
-    response.raise_for_status()
-    db.records.update_one({'_id': row['_id'], 'lease': lease},
-                          {'$set': {'pending': False}, '$unset': {'lease': '', 'due': '', 'purging': ''}})
-    return True
+    client.put('_doc/' + row['_id'], json=document, params=params).raise_for_status()
 
 
 def index_loop():

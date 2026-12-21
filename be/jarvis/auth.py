@@ -2,6 +2,7 @@ import base64
 import hashlib
 import secrets
 from datetime import datetime, timedelta, timezone
+from functools import cache
 from typing import Literal
 from urllib.parse import urlencode
 
@@ -13,30 +14,41 @@ from fastapi.responses import RedirectResponse
 
 from jarvis_common.mongo import Login, Membership, Session
 
-from .core import cfg, db, deleted, mongo, decrypt, digest, encrypt, now, http_url
+from .identity import authenticated_uid, bound, normalize_email, oidc_login
+from .core import cfg, db, mongo, decrypt, digest, encrypt, now, http_url
 
 router = APIRouter()
 RESOURCE_COOKIE = '__Secure-jarvis-userinfo'
-SESSION_PATH = '/api/v1' if cfg.shared_oidc else '/'
-LOGIN_PATH = '/api/v1/auth/callback' if cfg.shared_oidc else '/'
+SESSION_PATH = '/api/v1' if cfg.local_chat_origin else '/'
+LOGIN_PATH = '/api/v1/auth/callback' if cfg.local_chat_origin else '/'
 RESOURCE_PATH = '/api/v1/resources'
 callback_url = cfg.public_url + '/api/v1/auth/callback'
 
 
+@cache
+def oidc_tls():
+    context = httpx.create_ssl_context(trust_env=False)
+    if cfg.oidc_ca_file:
+        context.load_verify_locations(cafile=cfg.oidc_ca_file)
+    return context
+
+
 def issuer_settings():
     # Workers share membership evidence without needing the API client credentials.
-    revision = digest('deployment', cfg.oidc_issuer, cfg.oidc_admin_group, cfg.oidc_groups_claim)
+    revision = digest('ldap-v1', cfg.oidc_issuer, cfg.oidc_admin_group)
     return dict(issuer=cfg.oidc_issuer, client_id=cfg.oidc_client_id, revision=revision,
                 session_revision=digest(revision, cfg.oidc_client_id))
 
 
 def discover(issuer):
     data = httpx.get(http_url(issuer) + '/.well-known/openid-configuration',
-                     follow_redirects=False, trust_env=False, timeout=8).raise_for_status().json()
-    if data['issuer'] != issuer:
+                     verify=oidc_tls(), follow_redirects=False, trust_env=False, timeout=8).raise_for_status().json()
+    if not isinstance(data, dict) or data.get('issuer') != issuer:
         raise HTTPException(400, 'Issuer mismatch')
     for key in ('authorization_endpoint', 'token_endpoint', 'jwks_uri'):
-        http_url(data[key])
+        endpoint = http_url(data[key])
+        if issuer.startswith('https://') and not endpoint.startswith('https://'):
+            raise HTTPException(502, 'Insecure OIDC endpoint')
     return data
 
 
@@ -50,12 +62,14 @@ def current(request: Request):
     session = db.sessions.find_one({'_id': digest(request.cookies.get('jarvis', '')),
                                     'expires': {'$gt': now()}, 'org': cfg.org_id})
     settings = issuer_settings()
-    if not session or session['revision'] != settings['session_revision'] or deleted(session['user']):
+    if not session or session['revision'] != settings['session_revision']:
         raise HTTPException(401, 'Sign in required')
     row = db.users.find_one({'_id': session['user'], 'org_id': cfg.org_id})
-    if not row:
+    if not row or not row.get('profile'):
         raise HTTPException(401, 'Account unavailable')
     profile = decrypt(row['profile'])
+    if authenticated_uid(profile.get('email')) != row['_id']:
+        raise HTTPException(401, 'Account identity changed. Sign in again.')
     return dict(id=row['_id'], org_id=cfg.org_id, **profile,
                 admin=session.get('administrator') is True and is_admin(row['_id'], settings))
 
@@ -79,11 +93,8 @@ def login(platform: Literal['slack', 'jabber', 'mattermost'] | None = None):
     challenge = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest()).decode().rstrip('=')
     db.logins.insert_one(Login(_id=digest(state), nonce=nonce, platform=platform, verifier=encrypt(verifier),
                               revision=settings['session_revision'], expires=now() + timedelta(minutes=5)))
-    scope = 'openid profile email'
-    if settings['issuer'] != 'https://oidcmock.dev':
-        scope += ' groups'
     params = dict(client_id=settings['client_id'], response_type='code', redirect_uri=callback_url,
-                  scope=scope, state=state, nonce=nonce,
+                  scope='openid profile email groups', state=state, nonce=nonce,
                   code_challenge=challenge, code_challenge_method='S256')
     result = RedirectResponse(oidc['authorization_endpoint'] + '?' + urlencode(params))
     result.set_cookie('jarvis_login', state, path=LOGIN_PATH, secure=True, httponly=True, samesite='lax', max_age=300)
@@ -108,8 +119,7 @@ def callback(request: Request, state: str, code: str):
     secret = cfg.oidc_client_secret.get_secret_value()
     auth = None
     # Select once before exchanging the single-use authorization code.
-    prefer_post = settings['issuer'] == 'https://oidcmock.dev' and 'client_secret_post' in methods
-    if 'client_secret_basic' in methods and not prefer_post:
+    if 'client_secret_basic' in methods:
         auth = (settings['client_id'], secret)
     elif 'client_secret_post' in methods:
         form.update(client_id=settings['client_id'], client_secret=secret)
@@ -117,7 +127,7 @@ def callback(request: Request, state: str, code: str):
         raise HTTPException(400, 'Unsupported OIDC client authentication')
     try:
         response = httpx.post(oidc['token_endpoint'], data=form, auth=auth,
-                              follow_redirects=False, trust_env=False, timeout=10)
+                              verify=oidc_tls(), follow_redirects=False, trust_env=False, timeout=10)
     except httpx.RequestError:
         raise HTTPException(503, 'OIDC token endpoint unavailable. Start a new sign-in.') from None
     rejection = ('OIDC token exchange rejected. Check the client authentication method, '
@@ -134,7 +144,8 @@ def callback(request: Request, state: str, code: str):
     if not isinstance(token, str) or not token.strip():
         raise HTTPException(502, 'Missing or invalid OIDC ID token. Check the openid scope and client settings.')
     try:
-        keys = jwt.PyJWKSet.from_dict(httpx.get(oidc['jwks_uri']).raise_for_status().json())
+        keys = jwt.PyJWKSet.from_dict(httpx.get(
+            oidc['jwks_uri'], verify=oidc_tls(), trust_env=False, follow_redirects=False, timeout=8).raise_for_status().json())
         key = keys[jwt.get_unverified_header(token)['kid']]
         claims = jwt.decode(token, key.key, algorithms=['RS256', 'ES256'],
                             issuer=settings['issuer'], audience=settings['client_id'],
@@ -145,20 +156,17 @@ def callback(request: Request, state: str, code: str):
             or not claims['email'].strip() or claims['nonce'] != flow['nonce']
             or claims.get('azp', settings['client_id']) != settings['client_id']):
         raise HTTPException(401, 'Unverified identity')
-    uid = digest(cfg.org_id, settings['issuer'], claims['sub'])
     sid = secrets.token_urlsafe(48)
 
     def sign_in(session):
-        if deleted(uid, session):
-            raise HTTPException(403, 'Account removed')
+        uid = oidc_login(settings['issuer'], claims['sub'], claims['email'], session)
         db.users.update_one({'_id': uid}, {'$set': {
-            'org_id': cfg.org_id, 'profile': encrypt(dict(email=claims['email'],
-                                                          email_verified=claims.get('email_verified') is True,
+            'org_id': cfg.org_id, 'profile': encrypt(dict(email=normalize_email(claims['email']),
                                                           name=claims.get('name') or claims['email']))}},
             upsert=True, session=session)
         administrator = False
         if settings['issuer'] == cfg.oidc_issuer:
-            groups = claims.get(cfg.oidc_groups_claim)
+            groups = claims.get('groups')
             if not isinstance(groups, list) or not all(isinstance(g, str) and g.strip() and len(g) <= 512 for g in groups):
                 groups = []
             expires = min(now() + timedelta(hours=8), datetime.fromtimestamp(claims['exp'], timezone.utc))
@@ -168,12 +176,6 @@ def callback(request: Request, state: str, code: str):
                 verified_at=now().isoformat(),
                 administrator=administrator,
                 expires=expires), upsert=True, session=session)
-            from .enrollment import login_discovery
-            label = claims.get('name')
-            if not isinstance(label, str) or not label.strip():
-                label = claims['email']
-            email = claims['email'] if claims.get('email_verified') is True else None
-            login_discovery(claims['sub'], label, groups, expires, email, session)
         db.sessions.insert_one(Session(_id=digest(sid), user=uid, org=cfg.org_id,
                                     administrator=administrator,
                                     revision=settings['session_revision'], expires=now() + timedelta(hours=8)), session=session)
@@ -222,11 +224,13 @@ def resource_groups(request: Request, user=Depends(current)):
     try:
         endpoint = discover(settings['issuer'])['userinfo_endpoint']
         http_url(endpoint)
+        if settings['issuer'].startswith('https://') and not endpoint.startswith('https://'):
+            raise HTTPException(502, 'Insecure UserInfo endpoint')
         if digest(endpoint) != grant['endpoint']:
             raise HTTPException(403, 'Identity provider changed')
         result = httpx.get(endpoint, headers={'Authorization': 'Bearer ' + grant['access'],
             'Cache-Control': 'no-cache, no-store', 'Accept': 'application/json'},
-            trust_env=False, follow_redirects=False, timeout=8)
+            verify=oidc_tls(), trust_env=False, follow_redirects=False, timeout=8)
         if result.status_code in (401, 403):
             raise HTTPException(result.status_code, 'Current identity unavailable')
         result.raise_for_status()
@@ -235,10 +239,10 @@ def resource_groups(request: Request, user=Depends(current)):
         raise HTTPException(503, 'Current group lookup unavailable') from None
     if not isinstance(claims, dict):
         raise HTTPException(403, 'Unverified identity')
-    subject, groups = claims.get('sub'), claims.get(cfg.oidc_groups_claim)
+    subject, groups = claims.get('sub'), claims.get('groups')
     if (not isinstance(subject, str) or not subject
             or claims.get('iss', settings['issuer']) != settings['issuer']
-            or digest(cfg.org_id, settings['issuer'], subject) != user['id']
+            or not bound(user['id'], ('oidc', settings['issuer']), subject)
             or not isinstance(groups, list)
             or any(not isinstance(g, str) or not g.strip() or len(g) > 512 for g in groups)):
         raise HTTPException(403, 'Current group membership unavailable')

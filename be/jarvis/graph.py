@@ -7,7 +7,7 @@ from uuid import uuid4
 import httpx
 from pymongo import ReturnDocument
 
-from .core import cfg, db, deleted, decrypt, digest, encrypt, events, now, http_url, tracer
+from .core import cfg, db, decrypt, digest, encrypt, events, now, http_url, tracer
 
 FIRST = ('https://graph.microsoft.com/v1.0/me/mailFolders/inbox/messages/delta'
          '?$select=id,subject,bodyPreview,webLink,lastModifiedDateTime')
@@ -61,9 +61,6 @@ def page(client, source, state, owner):
 def sync(client, ingest, source):
     key = digest(cfg.org_id, source.source_id)
     identity = digest(source.tenant, source.client_id, source.user_id)
-    if deleted(source.user_id):
-        db.scrapers.delete_one({'_id': key, 'binding': identity})
-        return
     db.scrapers.update_one({'_id': key}, {'$setOnInsert': {
         'due': now(), 'binding': identity, 'uid': source.user_id}}, upsert=True)
     owner = {'_id': key, 'lease': uuid4().hex}
@@ -73,7 +70,7 @@ def sync(client, ingest, source):
         return_document=ReturnDocument.AFTER)
     if not state:
         return
-    if not db.users.find_one({'_id': source.user_id, 'org_id': cfg.org_id}, {'_id': 1}):
+    if not db.users.find_one({'_id': source.user_id, 'org_id': cfg.org_id, 'profile': {'$exists': True}}, {'_id': 1}):
         raise ValueError('Unknown source owner')
     pending = decrypt(state['pending']) if state.get('pending') else page(client, source, state, owner)
     for row in pending['rows']:

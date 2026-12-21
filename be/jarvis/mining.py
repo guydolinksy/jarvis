@@ -14,9 +14,10 @@ from pymongo import ReturnDocument
 
 from jarvis_common.mongo import Page as PageDocument, Record
 
+from . import mattermost
 from .auth import current
 from .enrollment import active
-from .core import cfg, count, db, decrypt, digest, encrypt, mongo, now, http_url
+from .core import cfg, count, db, decrypt, digest, encrypt, mongo, now
 
 router = APIRouter()
 Platform = Literal['slack', 'mattermost']
@@ -29,9 +30,10 @@ def grants(uid, session=None):
     # All verified users have identical platform availability. An onboarding
     # suggestion never grants access to data or authorizes a history import.
     available = {'jabber'}  # Alfred imports do not require a Cisco login.
-    if cfg.worker_tokens.get('slack'):
+    if 'slack' in cfg.connectors_enabled and cfg.worker_tokens.get('slack'):
         available.add('slack')
-    if cfg.worker_tokens.get('mattermost') and cfg.mattermost_url:
+    if ('mattermost' in cfg.connectors_enabled and cfg.worker_tokens.get('mattermost')
+            and any(mattermost.sites(session))):
         available.add('mattermost')
     return available
 
@@ -51,7 +53,7 @@ class Binding(BaseModel):
     credentials: dict[str, str]
 
 
-def validate(platform, config, credentials):
+def validate(platform, config, credentials, *, stored=False):
     def require(ok):
         if not ok:
             raise HTTPException(422, 'Invalid platform settings')
@@ -62,9 +64,13 @@ def validate(platform, config, credentials):
     channels = config.get('channel_ids')
     require(isinstance(channels, list) and 0 < len(channels) <= 1000)
     if platform == 'mattermost':
-        require(set(config) == {'channel_ids'} and cfg.mattermost_url)
+        site = mattermost.selected_site(config)
+        require(site and set(config) == ({'channel_ids', 'config_id', 'base_url', 'identity'} if stored
+                                         else {'channel_ids', 'config_id'}))
+        if stored:
+            require(config['base_url'] == site['base_url'] and config['identity'] == site['identity'])
         require(all(isinstance(c, str) and re.fullmatch('[a-z0-9]{26}', c) for c in channels))
-        return dict(config, base_url=http_url(cfg.mattermost_url))
+        return dict(config, base_url=site['base_url'], identity=site['identity'])
     require(set(config) == {'channel_ids', 'team_id', 'user_id'})
     require(all(isinstance(c, str) and re.fullmatch('[A-Z0-9]{2,64}', c)
                 for c in [*channels, config['team_id'], config['user_id']]))
@@ -82,9 +88,16 @@ def platforms(uid):
             result.append(dict(platform=platform, configured=configured, config={}, status='idle'))
             continue
         row = db.mining.find_one({'_id': identity(uid, platform)})
-        result.append(dict(platform=platform, configured=bool(row),
-                           config=decrypt(row['config']) if row else {},
-                           status=row['status'] if row else 'idle'))
+        config = decrypt(row['config']) if row else {}
+        extra = {}
+        if platform == 'mattermost':
+            extra['sites'] = [{k: v for k, v in site.items() if k != 'identity'} for site in mattermost.sites()]
+            if not mattermost.current_site(config):
+                row, config = None, {}
+            config.pop('identity', None)
+            config.pop('base_url', None)
+        result.append(dict(platform=platform, configured=bool(row), config=config,
+                           status=row['status'] if row else 'idle', **extra))
     return result
 
 
@@ -97,12 +110,14 @@ def list_platforms(user=Depends(current)):
 def configure(platform: Platform, data: Binding, user=Depends(current)):
     uid = user['id']
     authorize(uid, platform)
-    validate(platform, data.config, data.credentials)
+    config = validate(platform, data.config, data.credentials)
     key = identity(uid, platform)
     row = db.mining.find_one({'_id': key})
-    values = dict(org=cfg.org_id, uid=uid, platform=platform, config=encrypt(data.config),
+    values = dict(org=cfg.org_id, uid=uid, platform=platform, config=encrypt(config),
                   credentials=encrypt(data.credentials), status='idle', job_id=None, lease=None)
-    if not row or decrypt(row['config']) != data.config or decrypt(row['credentials']) != data.credentials:
+    if platform == 'mattermost':
+        values['config_id'] = config['config_id']
+    if not row or decrypt(row['config']) != config or decrypt(row['credentials']) != data.credentials:
         values['checkpoint'] = encrypt({})
     selector = {'_id': key}
     if row:
@@ -122,6 +137,10 @@ def enqueue(uid, platform):
         raise HTTPException(403, 'Use Alfred for local Jabber import')
     authorize(uid, platform)
     key = identity(uid, platform)
+    if platform == 'mattermost':
+        saved = db.mining.find_one({'_id': key}, {'config': 1})
+        if not saved or not mattermost.current_site(decrypt(saved['config'])):
+            raise HTTPException(409, 'Reconnect to the current Mattermost site')
     job = uuid4().hex
     row = db.mining.find_one_and_update({'_id': key, 'status': {'$nin': ['running', 'queued']}},
         {'$set': {'job_id': job, 'status': 'queued', 'due': now(), 'attempts': 0}},
@@ -139,6 +158,8 @@ def mine(platform: Platform, user=Depends(current)):
 
 
 def worker(platform: Platform, auth: HTTPAuthorizationCredentials = Depends(HTTPBearer())):
+    if platform not in cfg.connectors_enabled:
+        raise HTTPException(403, 'Connector not deployed')
     secret = cfg.worker_tokens.get(platform)
     if not secret or len(secret.get_secret_value()) < 24 or not hmac.compare_digest(
             secret.get_secret_value().encode(), auth.credentials.encode()):
@@ -159,11 +180,14 @@ def claim(platform=Depends(worker)):
     try:
         authorize(row['uid'], platform)
         credentials = decrypt(row['credentials'])
-        config = validate(platform, decrypt(row['config']), credentials)
+        config = validate(platform, decrypt(row['config']), credentials, stored=True)
     except HTTPException:
         db.mining.update_one({'_id': row['_id'], 'lease': digest(lease)},
                              {'$set': {'status': 'failed', 'lease': None}})
         return Response(status_code=204)
+    if platform == 'mattermost':
+        config.pop('identity')
+        config.pop('config_id')
     return dict(job_id=row['job_id'], user_id=row['uid'], lease=lease, config=config,
                 credentials=credentials, checkpoint=decrypt(row['checkpoint']))
 
@@ -198,6 +222,8 @@ def locked(platform, job, lease, session=None):
     row = db.mining.find_one(query, session=session)
     if not row or platform not in grants(row['uid'], session):
         raise HTTPException(409, 'Lease lost')
+    if platform == 'mattermost' and not mattermost.current_site(decrypt(row['config']), session):
+        raise HTTPException(409, 'Mattermost site changed')
     return query, row
 
 
@@ -238,7 +264,8 @@ def page(job_id: str, data: Page, platform=Depends(worker)):
         for item in data.records:
             if (item.operation == 'upsert') != (item.content is not None):
                 raise HTTPException(422, 'Invalid operation')
-            key = digest(cfg.org_id, source, item.record_id)
+            key = digest(cfg.org_id, source, row['config_id'], item.record_id) if platform == 'mattermost' else digest(
+                cfg.org_id, source, item.record_id)
             old = db.records.find_one({'_id': key}, {'version': 1}, session=session)
             version = old['version'] + 1 if old else 1
             users = [row['uid']] if item.operation == 'upsert' else []

@@ -15,8 +15,12 @@ class Key(BaseModel):
 
 @router.get('/settings')
 def settings(user=Depends(current)):
-    prompt = db.user_prompts.find_one({'_id': user['id'], 'org': cfg.org_id})
+    key = {'_id': user['id'], 'org': cfg.org_id}
+    prompt = db.user_prompts.find_one(key, {'prompt': 1})
+    onboarding = db.onboarding.find_one({**key, 'uid': user['id']}, {'prompt': 1})
+    default = onboarding.get('prompt') if onboarding else None
     return {'system_prompt': decrypt(prompt['prompt']) if prompt else '',
+            'onboarding_system_prompt': decrypt(default) if default else '',
             **credential_status(user['id'])}
 
 
@@ -58,8 +62,7 @@ class SkillFile(BaseModel):
 
 def management(uid, method, path, body):
     client = cfg.skill_clients.get(uid)
-    # The native skills router lives on LibreChat's regular service, separate
-    # from the restricted, single-use key and chat listener.
+    # Skills use their own machine credentials and may use the public origin.
     base = cfg.librechat_internal_url or cfg.librechat_url
     if not client or not base:
         raise HTTPException(403, 'No approved skill identity')

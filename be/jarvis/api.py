@@ -17,15 +17,17 @@ from .ingestion import Record, accept, search
 
 @asynccontextmanager
 async def lifespan(app):
-    if cfg.jarvis_local_http and cfg.public_url.startswith('http://') and not cfg.shared_oidc:
+    if cfg.jarvis_local_http and cfg.public_url.startswith('http://') and not cfg.local_chat_origin:
         raise RuntimeError('Local HTTP requires LIBRECHAT_URL=<PUBLIC_URL>/chat')
     if not all((cfg.oidc_issuer, cfg.oidc_client_id, cfg.oidc_client_secret, cfg.oidc_admin_group.strip())):
         raise RuntimeError('Missing OIDC settings or OIDC_ADMIN_GROUP')
-    if len({bool(cfg.jibre_url), bool(cfg.jibre_token), bool(cfg.librechat_api_url)}) != 1:
-        raise RuntimeError('Configure JIBRE_URL, JIBRE_TOKEN and LIBRECHAT_API_URL together')
+    auth.oidc_tls()  # Fail startup if the configured OIDC trust file cannot be loaded.
+    if bool(cfg.jibre_url) != bool(cfg.jibre_token) or (cfg.jibre_url and not cfg.librechat_internal_url):
+        raise RuntimeError('Jibre requires JIBRE_URL, JIBRE_TOKEN and LIBRECHAT_INTERNAL_URL')
     tokens = [token.get_secret_value() for token in cfg.worker_tokens.values()]
     services = [t.get_secret_value() for t in
-                (cfg.jarvis_mcp_token, cfg.jibre_token, cfg.jabber_config_token, cfg.jabber_mcp_token) if t is not None]
+                (cfg.jarvis_mcp_token, cfg.jibre_token, cfg.jabber_config_token, cfg.jabber_mcp_token,
+                 cfg.teams_config_token, cfg.teams_mcp_token) if t is not None]
     if (any(len(t) < 24 for t in tokens) or any(len(t) < 32 for t in services)
             or (cfg.litellm_master_key and cfg.litellm_master_key.get_secret_value() in tokens + services)
             or len(set(tokens + services)) != len(tokens + services)):
@@ -33,11 +35,12 @@ async def lifespan(app):
     api_indexes(db)
     stop = Event()
     Thread(target=invitations.fanout_loop, args=(stop,), daemon=True, name='invitation-fanout').start()
-    if cfg.jabber_mcp_url and cfg.jabber_mcp_token and cfg.jabber_config_token:
-        Thread(target=invitations.jabber_loop, args=(stop,), daemon=True, name='jabber-invites').start()
+    for platform in ('jabber', 'teams'):
+        if platform in cfg.connectors_enabled and invitations.sender_ready(platform):
+            Thread(target=invitations.sender_loop, args=(stop, platform), daemon=True,
+                   name=platform + '-invites').start()
     if cfg.jibre_url:
         credential_indexes(db)
-        Thread(target=deletion.run, args=(stop,), daemon=True, name='user-deletion').start()
         Thread(target=credentials.run, args=(stop,), daemon=True, name='jibre-sync').start()
     try:
         yield

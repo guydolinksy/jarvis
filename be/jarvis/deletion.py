@@ -1,18 +1,16 @@
-"""Revoke locally first. Retry only idempotent, scoped cleanup after commit."""
-from datetime import timedelta
+"""Synchronous Jarvis-only removal. A repeated DELETE resumes cleanup."""
 import re
 from uuid import uuid4
 
 import httpx
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, ConfigDict
-from pymongo import ReturnDocument
-
-from jarvis_common.mongo import UserDeletion
+from pymongo.errors import PyMongoError
 
 from .auth import admin
-from .core import cfg, db, decrypt, digest, encrypt, events, mongo, now
-from .enrollment import scope
+from .core import cfg, db, decrypt, digest, encrypt, mongo, now
+from .identity import canonical_email
+from .ingestion import elastic, publish_record
 
 router = APIRouter()
 
@@ -26,9 +24,11 @@ def revoke(uid, session):
     key = {'_id': uid}
     db.sessions.delete_many({'org': cfg.org_id, 'user': uid}, session=session)
     db.users.delete_one({**key, 'org_id': cfg.org_id}, session=session)
-    for collection in (db.people, db.memberships, db.enrollments):
-        collection.delete_one({**key, **scope()}, session=session)
-    db.onboarding.delete_many({**scope(), 'uid': uid}, session=session)
+    for collection in (db.memberships, db.enrollments):
+        collection.delete_one({**key, 'org': cfg.org_id}, session=session)
+    bindings = {'org': cfg.org_id, 'uid': uid}
+    owners = set(db.onboarding.distinct('owner', bindings, session=session))
+    db.onboarding.delete_many(bindings, session=session)
     for collection in (db.credential_sync, db.alfred, db.user_prompts, db.chat_policies):
         collection.delete_one({**key, 'org': cfg.org_id}, session=session)
     db.mining.delete_many({'org': cfg.org_id, 'uid': uid}, session=session)
@@ -38,48 +38,53 @@ def revoke(uid, session):
         if source.user_id == uid:
             db.scrapers.delete_one({'_id': digest(cfg.org_id, source.source_id),
                                     'binding': digest(source.tenant, source.client_id, uid)}, session=session)
-    db.resource_copies.delete_many({**scope(), 'owner': uid}, session=session)
-    db.onboarding_outbox.delete_many({**scope(), 'uid': uid}, session=session)
+    db.resource_copies.delete_many({'org': cfg.org_id, 'owner': uid}, session=session)
+    db.onboarding_outbox.delete_many({'org': cfg.org_id, 'uid': uid}, session=session)
+
+    # The reverse slot identifies both opaque chat-owner reservations even
+    # when an earlier deletion already removed the onboarding document.
+    owner_slot = {'_id': digest('internal', cfg.org_id, 'chat-owner', uid),
+                  'org': cfg.org_id, 'uid': uid}
+    slot = db.identity_bindings.find_one(owner_slot, session=session)
+    owner_keys = {digest(cfg.org_id, 'chat-owner', owner) for owner in owners}
+    if slot:
+        owner_keys.add(slot['key'])
+    if owner_keys:
+        db.identity_bindings.delete_many({**bindings, 'key': {'$in': list(owner_keys)}}, session=session)
 
 
-@router.delete('/overview/users/{uid}', status_code=202)
+@router.delete('/overview/users/{uid}', status_code=200)
 def delete_user(uid: str, data: Confirmation, user=Depends(admin)):
     if not re.fullmatch('[0-9a-f]{64}', uid) or data.confirm != uid:
         raise HTTPException(422, 'Confirmation must match the selected user')
     if uid == user['id']:
         raise HTTPException(403, 'You cannot delete your own account')
-    if not cfg.jibre_url or not cfg.jibre_token:
-        raise HTTPException(503, 'Chat cleanup is not configured')
 
-    def begin(session):
-        key = {'_id': uid, **scope()}
-        if db.user_deletions.find_one(key, session=session):
-            return
+    def sweep(session, *, finish=False):
+        key = {'_id': uid, 'org': cfg.org_id}
         person = db.people.find_one(key, session=session)
         if not person:
             raise HTTPException(404, 'User unavailable')
-        subject = decrypt(person['subject'])
-        if (not isinstance(subject, str) or not 1 <= len(subject) <= 255
-                or digest(cfg.org_id, cfg.oidc_issuer, subject) != uid):
+        email = canonical_email(person)
+        if not email:
             raise HTTPException(409, 'Identity mismatch')
-        bindings = list(db.onboarding.find({**scope(), 'uid': uid}, session=session))
-        owners = {binding['owner'] for binding in bindings}
-        if len(owners) > 1 or any(b.get('subject') and decrypt(b['subject']) != subject for b in bindings):
-            raise HTTPException(409, 'Ambiguous chat identity')
-        job = UserDeletion(_id=uid, **scope(), created=now(), status='pending', subject=person['subject'])
-        if owners:
-            owner = owners.pop()
-            if not isinstance(owner, str) or not re.fullmatch('[0-9a-f]{24}', owner):
-                raise HTTPException(409, 'Invalid chat identity')
-            if db.onboarding.find_one({'org': cfg.org_id, 'owner': owner, 'uid': {'$ne': uid}}, session=session):
-                raise HTTPException(409, 'Shared chat identity')
-            job['owner'] = owner
-        db.user_deletions.insert_one(job, session=session)
+        db.actions.delete_many({'org_id': cfg.org_id, 'email': email}, session=session)
         revoke(uid, session)
+        channels(uid, session)
+        # Keep the canonical person available for retries until search cleanup succeeds.
+        if finish:
+            db.people.delete_one(key, session=session)
 
-    with mongo.start_session() as session:
-        session.with_transaction(begin)
-    return {'status': 'pending'}
+    try:
+        with mongo.start_session() as session:
+            session.with_transaction(sweep)
+            with elastic() as client:
+                records(uid, client)
+            # Also catch local writes admitted just before revocation.
+            session.with_transaction(lambda tx: sweep(tx, finish=True))
+    except (PyMongoError, httpx.HTTPError, RuntimeError, ValueError, KeyError):
+        raise HTTPException(503, 'Jarvis cleanup incomplete. Retry DELETE with the same user ID.') from None
+    return {'status': 'deleted'}
 
 
 def channels(uid, session):
@@ -98,10 +103,11 @@ def channels(uid, session):
         if decrypt(link['target'])['uid'] != uid:
             continue
         key = {'_id': link['_id']}
-        db.channel_inbox.delete_many({'org': cfg.org_id, 'channel': link['_id'], 'cid': link['cid']},
-                                     session=session)
-        db.dm_offsets.delete_one({**key, 'epoch': link['epoch']}, session=session)
-        db.dm_sequences.delete_one({'_id': link['cid']}, session=session)
+        direct = {'org': cfg.org_id, 'channel': link['_id'], 'choice': {'$exists': False}}
+        conversations = db.channel_inbox.distinct('cid', direct, session=session)
+        db.channel_inbox.delete_many(direct, session=session)
+        db.dm_offsets.delete_one(key, session=session)
+        db.dm_sequences.delete_many({'_id': {'$in': [link['cid'], *conversations]}}, session=session)
         db.dm_channels.delete_one(key, session=session)
     for row in db.channel_routes.find({'org': cfg.org_id}, session=session):
         routes = decrypt(row['routes'])
@@ -119,82 +125,62 @@ def channels(uid, session):
             'routes': encrypt(routes), 'identities': encrypt(snapshot), 'revision': uuid4().hex}}, session=session)
 
 
-def records(uid):
-    # Unresolved ACLs and source delete receipts can have an empty users
-    # projection, so inspect the encrypted body as well.
+def indexed_ids(client, uid):
+    # Mongo may already have a newer revision without this user's ACL.
+    response = client.post('_refresh')
+    if response.status_code == 404 and response.json().get('error', {}).get('type') == 'index_not_found_exception':
+        return set()
+    if response.raise_for_status().json()['_shards']['failed']:
+        raise RuntimeError('Search refresh incomplete')
+    query = {'size': 500, '_source': False,
+             'query': {'bool': {'filter': [{'term': {'org': digest(cfg.org_id)}},
+                                           {'term': {'users': uid}}]}}}
+    page = client.post('_search', json=query).raise_for_status().json()
+    if page['timed_out'] or page['_shards']['failed']:
+        raise RuntimeError('Search incomplete')
+    return {hit['_id'] for hit in page['hits']['hits']}
+
+
+def rewrite(client, row, users, body):
+    if row.get('lease') and row['due'] > now():
+        raise RuntimeError('Index write in progress')
+    # Lock this revision before publication. The external write is idempotent
+    # and a failed transaction leaves the original record available on retry.
+    selector = {'_id': row['_id'], 'org': cfg.org_id, 'body': row['body'],
+                'version': row['version'], 'lease': row.get('lease')}
+    cleaned = {'users': users, 'body': encrypt(body), 'pending': False}
+    with mongo.start_session() as session, session.start_transaction():
+        result = db.records.update_one(selector, {'$set': cleaned,
+            '$unset': {'lease': '', 'due': ''}}, session=session)
+        if not result.matched_count:
+            raise RuntimeError('Record changed during cleanup')
+        publish_record(client, {**row, **cleaned})
+
+
+def records(uid, client):
     sources = {f'mining:{platform}:{uid}' for platform in ('jabber', 'slack', 'mattermost')}
     for row in db.records.find({'org': cfg.org_id}):
         body = decrypt(row['body'])
         acl = body.get('access') or {}
-        if uid not in row['users'] and uid not in acl.get('users', []) and body.get('source_id') not in sources:
+        private = body.get('source_id') in sources
+        if (not private
+                and uid not in row['users'] and uid not in acl.get('users', [])):
             continue
         users = [v for v in row['users'] if v != uid]
         acl['users'] = [v for v in acl.get('users', []) if v != uid]
-        if body.get('source_id') in sources or not (users or acl['users']):
+        if private or not (users or acl['users']):
             users, body = [], {}
-        # Fence an indexer that already fetched the old ciphertext. Its old
-        # lease cannot acknowledge the scrubbed revision.
-        due = max(now(), row['due']) if row.get('lease') and row.get('due') else now()
-        result = db.records.update_one({'_id': row['_id'], 'org': cfg.org_id, 'body': row['body'],
-                                        'lease': row.get('lease')}, {
-            '$set': {'users': users, 'body': encrypt(body), 'pending': True, 'due': due},
-            '$addToSet': {'purging': uid}, '$unset': {'lease': ''}})
-        if not result.matched_count:
-            raise RuntimeError('Record changed during cleanup')
+        rewrite(client, row, users, body)
 
-
-def process(job):
-    uid = job['_id']
-    key = {**scope(), '_id': uid, 'status': 'pending', 'retry_at': job['retry_at']}
-
-    def sweep(session):
-        if not db.user_deletions.find_one(key, session=session):
-            return False
-        revoke(uid, session)
-        channels(uid, session)
-        return True
-
-    with mongo.start_session() as session:
-        if not session.with_transaction(sweep):
-            return
-    # Let previously admitted onboarding and credential workers drain before
-    # removing the native account. Their renewal paths now reject this UID.
-    if now() < job['created'] + timedelta(minutes=3):
-        records(uid)
-        return
-    if not job.get('chat_done'):
-        subject = decrypt(job['subject'])
-        if digest(cfg.org_id, cfg.oidc_issuer, subject) != uid:
-            raise RuntimeError('Deletion subject mismatch')
-        if not db.user_deletions.find_one({**key, 'retry_at': {'$eq': job['retry_at'], '$gt': now()}}):
-            return
-        response = httpx.request('DELETE', cfg.jibre_url + '/v1/users',
-            headers={'Authorization': 'Bearer ' + cfg.jibre_token.get_secret_value()},
-            json={'subject': subject, 'owner_id': job.get('owner')},
-            timeout=60, follow_redirects=False, trust_env=False)
-        if response.status_code != 204:
-            raise RuntimeError('Chat cleanup pending')
-        db.user_deletions.update_one(key, {'$set': {'chat_done': True}})
-    # Sweep once more after the drain to include any concurrent producer
-    # transaction admitted just before revocation.
-    records(uid)
-    if db.records.find_one({'org': cfg.org_id, 'purging': uid}, {'_id': 1}):
-        return
-    db.user_deletions.update_one(key, {'$set': {'status': 'deleted'}, '$unset': {
-        'retry_at': '', 'subject': '', 'owner': '', 'chat_done': ''}})
-
-
-def run(stop):
-    while not stop.is_set():
-        try:
-            job = db.user_deletions.find_one_and_update(
-                {**scope(), 'status': 'pending', '$or': [{'retry_at': {'$exists': False}},
-                                                       {'retry_at': {'$lte': now()}}]},
-                {'$set': {'retry_at': now() + timedelta(minutes=2)}},
-                sort=[('created', 1)], return_document=ReturnDocument.AFTER)
-            if job:
-                process(job)
-                continue
-        except Exception:
-            events.add(1, {'operation': 'user_deletion_deferred'})
-        stop.wait(3)
+    # Reconcile stale search-only grants in batches. Refresh before each
+    # read so the final empty result verifies visibility across all shards.
+    seen = set()
+    while stale := indexed_ids(client, uid):
+        if stale & seen:
+            raise RuntimeError('Search cleanup incomplete')
+        seen.update(stale)
+        for key in stale:
+            row = db.records.find_one({'org': cfg.org_id, '_id': key})
+            if not row or uid in row['users']:
+                raise RuntimeError('Search record missing or changed')
+            rewrite(client, row, row['users'], decrypt(row['body']))

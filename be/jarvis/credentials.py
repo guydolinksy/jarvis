@@ -8,8 +8,9 @@ import httpx
 from fastapi import HTTPException
 from pymongo import ReturnDocument
 
-from .core import deleted, cfg, db, decrypt, digest, encrypt, events, mongo, now
+from .core import cfg, db, decrypt, digest, encrypt, events, mongo, now
 from .enrollment import scope
+from .identity import chat_bound, directory_email
 from . import libre
 
 
@@ -23,7 +24,8 @@ class Superseded(Exception):
 
 def validate_key(value):
     reserved = [cfg.litellm_master_key, cfg.jibre_token, cfg.jarvis_mcp_token,
-                cfg.jabber_mcp_token, cfg.jabber_config_token, *cfg.worker_tokens.values()]
+                cfg.jabber_mcp_token, cfg.jabber_config_token, cfg.teams_mcp_token, cfg.teams_config_token,
+                *cfg.worker_tokens.values()]
     if (not isinstance(value, str) or not 1 <= len(value) <= 4096
             or not value.isascii() or not value.isprintable() or any(c.isspace() for c in value)
             or any(secret and value == secret.get_secret_value() for secret in reserved)):
@@ -32,8 +34,6 @@ def validate_key(value):
 
 
 def schedule(uid, session):
-    if deleted(uid, session):
-        return
     # Keep an existing lease until the old writer exits. A stale result may
     # never mark a replacement ready or cancel its pending reconciliation.
     db.credential_sync.update_one({'_id': uid, 'org': cfg.org_id}, {
@@ -64,35 +64,26 @@ def change_key(uid, value):
 
 
 def identity(uid):
-    """Resolve the verified owner independently of onboarding presets."""
-    if deleted(uid):
-        raise Blocked
-    owners = set()
-    for row in db.onboarding.find({**scope(), '_id': uid, 'verified_until': {'$gt': now()}}):
-        if not row.get('subject'):
-            raise Blocked
-        subject = decrypt(row['subject'])
-        if (not isinstance(subject, str) or not 1 <= len(subject) <= 255
-                or digest(cfg.org_id, cfg.oidc_issuer, subject) != uid
-                or not re.fullmatch('[a-f0-9]{24}', row['owner'])):
-            raise Blocked
-        owners.add((row['owner'], subject))
-    if not owners:
+    """Resolve the verified owner independently of cohorts."""
+    row = db.onboarding.find_one({**scope(), '_id': uid, 'verified_until': {'$gt': now()}})
+    if not row:
         return None
-    if len(owners) != 1:
+    owner = row['owner']
+    email = directory_email(uid)
+    if (not email or row['uid'] != uid or not chat_bound(uid, owner)
+            or not re.fullmatch('[a-f0-9]{24}', owner)):
         raise Blocked
-    owner, subject = owners.pop()
     if db.onboarding.find_one({'org': cfg.org_id, 'owner': owner, 'uid': {'$ne': uid},
                                'verified_until': {'$gt': now()}}, {'_id': 1}):
         raise Blocked
-    return {'owner_id': owner, 'subject': subject, 'endpoint': 'LiteLLM'}
+    return {'owner_id': owner, 'email': email, 'endpoint': 'LiteLLM'}
 
 
 def credential_status(uid):
     row = db.users.find_one({'_id': uid, 'org_id': cfg.org_id}, {'litellm': 1}) or {}
     job = db.credential_sync.find_one({'_id': uid, 'org': cfg.org_id}) or {}
     state = job.get('status', 'pending')
-    if not cfg.jibre_url or not cfg.jibre_token or not cfg.librechat_api_url:
+    if not cfg.jibre_url or not cfg.jibre_token or not cfg.librechat_internal_url:
         state = 'unavailable'
     elif state == 'ready':
         try:
@@ -122,11 +113,11 @@ def native_key(method, target, check, key=None):
         raise Blocked
     check()
     try:
-        headers = libre.authorization(target['owner_id'], target['subject'], purpose='keys')
+        headers = libre.authorization(target['owner_id'], target['email'])
     except libre.Denied:
         raise Blocked from None
     check()
-    result = httpx.request(method, cfg.librechat_api_url + path, headers=headers, **options,
+    result = httpx.request(method, cfg.librechat_internal_url + path, headers=headers, **options,
                            timeout=10, trust_env=False, follow_redirects=False)
     if result.status_code in (401, 403, 409, 422):
         raise Blocked
@@ -146,8 +137,6 @@ def generate(uid, owner):
     # Only a missing credential permits generation. Never fall back to the master
     # for inference or pass it to the adapter. Keep the lease on ambiguous failures.
     lease = uuid4().hex
-    if deleted(uid):
-        raise Blocked
     db.users.update_one(owner, {'$setOnInsert': {'org_id': cfg.org_id}}, upsert=True)
     selector = {**owner, 'litellm': {'$exists': False}, 'litellm_revoked': {'$ne': True},
                 'generating': {'$exists': False}}
@@ -181,10 +170,10 @@ def reconcile(job, selector):
     user = db.users.find_one(owner, {'litellm': 1, 'litellm_revision': 1, 'litellm_revoked': 1}) or {}
     target = identity(uid)
     previous = decrypt(job['target']) if job.get('target') else None
-    if previous and digest(cfg.org_id, cfg.oidc_issuer, previous['subject']) != uid:
+    if previous and not chat_bound(uid, previous['owner_id']):
         raise Blocked
     if (target and previous and job.get('managed')
-            and any(previous.get(k) != target[k] for k in ('owner_id', 'subject'))):
+            and any(previous.get(k) != target[k] for k in ('owner_id', 'email'))):
         raise Blocked
     if previous and previous.get('endpoint') != 'LiteLLM':
         # A legacy receipt proves neither ownership nor readiness of the new key.

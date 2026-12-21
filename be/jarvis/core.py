@@ -2,7 +2,7 @@ from functools import partial
 from ipaddress import IPv6Address
 import re
 from datetime import datetime, timezone
-from typing import cast
+from typing import Literal, cast
 from urllib.parse import urlsplit
 
 from cryptography.fernet import Fernet
@@ -83,18 +83,17 @@ class Settings(BaseSettings):
     elastic_api_key: SecretStr | None = None
     public_url: str
     oidc_issuer: str | None = None
+    oidc_ca_file: str | None = None
     oidc_client_id: str | None = None
     oidc_client_secret: SecretStr | None = None
     oidc_admin_group: str = ''
-    oidc_groups_claim: str = Field(default='groups', pattern=r'\S')
-    gs_enabled: bool = False
     org_id: str = 'default'
     producers: list[Producer] = []
     graph_sources: list[Graph] = []
     ingest_url: str | None = None
     librechat_url: str | None = None
+    connectors_enabled: list[Literal['slack', 'jabber', 'mattermost', 'teams']] = Field(default_factory=list)
     worker_tokens: dict[str, SecretStr] = {}
-    librechat_api_url: str | None = None
     librechat_internal_url: str | None = None
     jibre_url: str | None = None
     jibre_token: SecretStr | None = None
@@ -102,8 +101,10 @@ class Settings(BaseSettings):
     jabber_config_token: SecretStr | None = None
     jabber_mcp_token: SecretStr | None = None
     jabber_mcp_url: str | None = None
-    jabber_hosts: list[str] = []
-    mattermost_url: str | None = None
+    teams_config_token: SecretStr | None = None
+    teams_mcp_token: SecretStr | None = None
+    teams_mcp_url: str | None = None
+    jarvis_mock_mattermost: bool = False
     onboarding_interval: int = Field(default=60, ge=10, le=3600)
     librechat_mongo_url: SecretStr | None = None
     librechat_endpoint: str | None = None
@@ -114,15 +115,15 @@ class Settings(BaseSettings):
     missing_key_message: str = 'Add your personal LiteLLM key in Settings, then retry.'
     otel_exporter_otlp_endpoint: str | None = None
 
-    @field_validator('librechat_api_url', 'jibre_url', 'jabber_mcp_url',
+    @field_validator('jibre_url', 'jabber_mcp_url', 'teams_mcp_url',
                      'ingest_url', 'librechat_internal_url')
     @classmethod
     def internal_service(cls, url, info):
         if not url:
             return None
-        if info.field_name == 'jabber_mcp_url':
+        if info.field_name in ('jabber_mcp_url', 'teams_mcp_url'):
             if not url.endswith('/mcp'):
-                raise ValueError('Expected Jabber MCP endpoint at /mcp')
+                raise ValueError('Expected connector MCP endpoint at /mcp')
             internal_origin(url[:-4])
             return url
         return internal_origin(url.removesuffix('/'))
@@ -155,11 +156,11 @@ class Settings(BaseSettings):
         return http_url(url)
 
     @property
-    def shared_oidc(self):
+    def local_chat_origin(self):
         return (self.jarvis_local_http and self.public_url.startswith('http://')
                 and self.librechat_url == self.public_url + '/chat')
 
-    @field_validator('oidc_issuer', 'mattermost_url')
+    @field_validator('oidc_issuer')
     @classmethod
     def validate_url(cls, url):
         return http_url(url) if url else url
@@ -181,10 +182,6 @@ def now():
 
 encrypt = partial(encode, cipher)
 decrypt = partial(decode, cipher)
-
-
-def deleted(uid, session=None):
-    return db.user_deletions.find_one({'_id': uid}, {'_id': 1}, session=session) is not None
 
 
 def count(name, session=None):

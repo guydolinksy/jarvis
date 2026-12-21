@@ -10,6 +10,7 @@ from pymongo import UpdateOne
 
 from jarvis_common.mongo import ChannelInbox, GroupEvent
 
+from . import teams
 from .auth import current
 from .core import cfg, db, decrypt, digest, encrypt, mongo, now
 
@@ -29,7 +30,7 @@ class Selection(BaseModel):
 
 
 def service_scope(policy):
-    return digest(cfg.org_id, policy['issuer'], policy['platform'], policy['instance'], policy['account'])
+    return digest(cfg.org_id, policy['config_id'], policy['platform'], policy['instance'], policy['account'])
 
 
 def trusted_room(policy, channel):
@@ -67,7 +68,7 @@ def visible(uid, session=None, ids=None):
     services = {}
     for row in db.channel_routes.find({'org': cfg.org_id}, session=session):
         policy = decrypt(row['policy'])
-        if policy['receive']:
+        if policy.get('config_id') == row['_id']:
             services[service_scope(policy)] = (
                 row['since'], decrypt(row['routes']), eligible(policy, session), policy)
     for choice in choices:
@@ -121,11 +122,14 @@ def update_selection(data: Selection, user=Depends(current)):
 def members(data, policy):
     if data.instance != policy['instance'] or data.members is None:
         raise HTTPException(422, 'Instance and complete membership required')
-    patterns = {'slack': r'[CG][A-Z0-9]{1,63}', 'mattermost': r'[a-z0-9]{26}',
+    patterns = {'teams': teams.CHAT, 'slack': r'[CG][A-Z0-9]{1,63}', 'mattermost': r'[a-z0-9]{26}',
                 'jabber': r'[^@/\s]+@[^@/\s]+'}
     if not re.fullmatch(patterns[policy['platform']], data.channel_id):
         raise HTTPException(422, 'Invalid group channel')
     ids = set(data.members)
+    if policy['platform'] == 'teams' and any(not re.fullmatch(teams.MEMBER, member)
+                                              for member in ids - {policy['account']}):
+        raise HTTPException(422, 'Invalid Teams group membership')
     if len(ids) != len(data.members) or any(not v or len(v) > 512 or not v.isprintable() or v.strip() != v for v in ids):
         raise HTTPException(422, 'Invalid membership')
     if ids and policy['account'] not in ids:
@@ -141,8 +145,9 @@ def discover(data, row, policy, routes, key, session):
                   and previous['expires'] > instant and bool(ids))
     since = previous['since'] if continuous else instant.isoformat()
     info = dict(platform=policy['platform'], instance=policy['instance'],
+                config_id=policy['config_id'], account=policy['account'],
                 channel_id=data.channel_id, name=data.name or data.channel_id)
-    snapshot = dict(scope=service_scope(policy), activation=row['since'], since=since,
+    snapshot = dict(config_id=policy['config_id'], scope=service_scope(policy), activation=row['since'], since=since,
                     info=encrypt(info), members=digest(sorted(ids)), joined=bool(ids),
                     expires=instant + FRESH)
     if not continuous:
@@ -169,7 +174,7 @@ def discover(data, row, policy, routes, key, session):
         identifier = digest(key, uid)
         changes.append(UpdateOne({'_id': identifier}, {
             '$setOnInsert': {'uid': uid, 'org': cfg.org_id, 'room': key, 'changed': instant,
-                             'active': defaults.get(uid, 'opt_out') == 'opt_out'},
+                             'active': not data.require_opt_in and defaults.get(uid, 'opt_out') == 'opt_out'},
             '$set': {'present': True, 'joined': instant, 'version': uuid4().hex,
                      'epoch': route['epoch'], 'peer': encrypt(peer)}}, upsert=True))
     if changes:
@@ -212,9 +217,10 @@ def accept(data, row, policy, routes, key, session):
         cid = choice.get('created_cid') or str(uuid5(NAMESPACE_URL, 'jarvis:group-channel:' + digest(
             choice['_id'], route['owner'], route['uid'])))
         deliveries.append(ChannelInbox(_id=digest(event, choice['uid']), org=cfg.org_id, platform=policy['platform'],
+            config_id=policy['config_id'],
             channel=key, choice=choice['_id'], version=choice['version'], event=event, epoch=route['epoch'],
             cid=cid, sequence=sequence, created=now(), due=now(), pending=True))
-    receipt = GroupEvent(_id=event, remaining=len(deliveries))
+    receipt = GroupEvent(_id=event, config_id=policy['config_id'], remaining=len(deliveries))
     if deliveries:
         receipt['payload'] = encrypt(dict(text=data.text, sender=data.sender, thread=data.thread,
                                           message_id=data.message_id))

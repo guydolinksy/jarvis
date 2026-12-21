@@ -3,7 +3,7 @@ import time
 from datetime import timedelta
 from threading import Thread
 from typing import Literal
-from uuid import NAMESPACE_URL, uuid5
+from uuid import NAMESPACE_URL, uuid4, uuid5
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel, Field
@@ -11,72 +11,159 @@ from pymongo import MongoClient
 from pymongo.errors import PyMongoError
 
 from jarvis_common.indexes import onboarding_indexes
-from jarvis_common.mongo import Group as GroupDocument, Onboarding
+from jarvis_common.mongo import Onboarding
 
+from . import libre, walkin
 from .auth import admin, current
-from .core import cfg, db, deleted, decrypt, digest, encrypt, events, mongo, now
-from .enrollment import active, defaults, enroll, first_match, presets, scope
+from .core import cfg, db, decrypt, encrypt, events, mongo, now
+from .enrollment import active, choose, cohorts, defaults, enroll
 from .credentials import credential_status
+from .identity import canonical, canonical_email, chat_account, chat_email_index, directory, directory_email, reserve
 from .invitations import queue
-from .channels import deliver, conversation_prompt
+from .channels import PLATFORM_NAMES, connector_name, deliver, conversation_prompt
 
 router = APIRouter()
 
 
-class Group(BaseModel):
+class WalkInErrorInput(BaseModel, extra='forbid'):
+    message: str = Field(max_length=4000)
+
+
+@router.get('/admin/walk-in-error')
+def read_walk_in_error(user=Depends(admin)):
+    return {'message': walkin.error_override(), 'default_message': walkin.DEFAULT_WALK_IN_ERROR}
+
+
+@router.put('/admin/walk-in-error')
+def save_walk_in_error(data: WalkInErrorInput, user=Depends(admin)):
+    message = data.message if data.message.strip() else ''
+    db.walk_in_errors.update_one({'_id': cfg.org_id}, {'$set': {'message': encrypt(message)}}, upsert=True)
+    return {'message': message, 'default_message': walkin.DEFAULT_WALK_IN_ERROR}
+
+
+class CohortInput(BaseModel, extra='forbid'):
+    group_ids: list[str | None] = Field(min_length=1)
     system_prompt: str = Field(min_length=1, max_length=16000)
     priority: int = Field(default=100, ge=1, le=1000000)
-    enabled: bool
-    platforms: list[Literal['slack', 'mattermost', 'jabber']]
+    platforms: list[Literal['slack', 'mattermost', 'jabber', 'teams']]
+    onboarding_message: str
 
 
-@router.get('/groups')
-def groups(user=Depends(admin)):
-    return [dict(group_id=g['group_id'], system_prompt=decrypt(g['prompt']), enabled=g['enabled'],
-                 platforms=g['platforms'], priority=g.get('priority', 100)) for g in presets()]
+def cohort_record(cid, data):
+    if not data.system_prompt.strip():
+        raise HTTPException(422, 'Empty system prompt')
+    if any(g is not None and (not g.strip() or g != g.strip() or len(g) > 512) for g in data.group_ids):
+        raise HTTPException(422, 'Invalid group ID')
+    return dict(_id=cid, org=cfg.org_id, group_ids=list(dict.fromkeys(data.group_ids)),
+                priority=data.priority, prompt=encrypt(data.system_prompt),
+                platforms=sorted(set(data.platforms)), onboarding_message=encrypt(data.onboarding_message))
+
+
+def public_cohort(row):
+    return dict(id=row['_id'], group_ids=row['group_ids'], priority=row['priority'],
+                system_prompt=decrypt(row['prompt']), platforms=row['platforms'],
+                onboarding_message=decrypt(row['onboarding_message']))
+
+
+@router.get('/cohorts')
+def list_cohorts(user=Depends(admin)):
+    return [public_cohort(row) for row in cohorts()]
+
+
+@router.post('/cohorts', status_code=201)
+def create_cohort(data: CohortInput, user=Depends(admin)):
+    row = cohort_record(uuid4().hex, data)
+    db.cohorts.insert_one(row)
+    return public_cohort(row)
+
+
+@router.put('/cohorts/{cohort_id}')
+def update_cohort(cohort_id: str, data: CohortInput, user=Depends(admin)):
+    row = cohort_record(cohort_id, data)
+    if not db.cohorts.replace_one({'org': cfg.org_id, '_id': cohort_id}, row).matched_count:
+        raise HTTPException(404, 'Unknown cohort')
+    return public_cohort(row)
+
+
+@router.delete('/cohorts/{cohort_id}', status_code=204)
+def delete_cohort(cohort_id: str, user=Depends(admin)):
+    if not db.cohorts.delete_one({'org': cfg.org_id, '_id': cohort_id}).deleted_count:
+        raise HTTPException(404, 'Unknown cohort')
 
 
 @router.get('/discovery')
 def discovery(user=Depends(admin)):
-    enrolled = set(db.enrollments.distinct('_id', scope()))
-    people = [dict(id=p['_id'], label=decrypt(p['label']), subject=decrypt(p['subject']))
-              for p in db.people.find({**scope(), 'expires': {'$gt': now()}}) if p['_id'] not in enrolled]
-    return dict(groups=[dict(id=r['group_id'], name=r['name']) for r in
-                        db.discovered_groups.find(scope()).sort('name', 1)], people=people)
+    enrolled = set(db.enrollments.distinct('_id', {'org': cfg.org_id}))
+    addresses = directory()
+    people = [dict(id=p['_id'], label=decrypt(p['label']))
+              for p in db.people.find({'org': cfg.org_id, 'source': 'gs', 'expires': {'$gt': now()}})
+              if p['_id'] not in enrolled and p['_id'] in addresses]
+    catalog = {'org': cfg.org_id, 'source': 'gs', 'expires': {'$gt': now()}}
+    rows = db.discovered_groups.find(catalog, {'group_id': 1, 'name': 1}).sort([('name', 1), ('group_id', 1)])
+    return dict(groups=[dict(id=r['group_id'], name=r['name']) for r in rows], people=people)
 
 
-@router.put('/groups/{group_id:path}', status_code=204)
-def save_group(group_id: str, data: Group, user=Depends(admin)):
-    if not data.system_prompt.strip() or not group_id.strip() or len(group_id) > 512 or group_id in ('.', '..'):
-        raise HTTPException(422, 'Invalid group')
-    preset: GroupDocument = {
-        **scope(), 'group_id': group_id, 'enabled': data.enabled, 'priority': data.priority,
-        'prompt': encrypt(data.system_prompt), 'platforms': sorted(set(data.platforms))
-    }
-    db.groups.replace_one({**scope(), 'group_id': group_id}, preset, upsert=True)
+def invitation_outcomes(deliveries, services):
+    outcomes = {}
+    for key, delivery in deliveries.items():
+        service = services.get(key)
+        platform = delivery.get('platform') or (service and service['platform']) or key
+        if platform not in PLATFORM_NAMES or delivery.get('status') not in ('initiated', 'success', 'failure'):
+            continue
+        if service and service['platform'] != platform:
+            continue
+        if key in PLATFORM_NAMES and key != platform:
+            continue
+        destination = decrypt(delivery['destination']) if delivery.get('destination') else {}
+        outcomes[key] = dict(platform=platform, status=delivery['status'], updated_at=delivery.get('updated_at'),
+                             name=connector_name(service) if service else PLATFORM_NAMES[platform],
+                             instance=destination.get('instance'), account=destination.get('account'))
+    # Platform-only history predates account-scoped attempts. Never assign it to a current account.
+    for key, outcome in list(outcomes.items()):
+        if key not in PLATFORM_NAMES:
+            outcomes.pop(outcome['platform'], None)
+    return outcomes
 
 
 @router.get('/overview/users')
-def overview(q: str = '', filter: Literal['total', 'active', 'inactive', 'invited', 'walk_in'] = 'total',
+def overview(q: str = '', filter: Literal['total', 'active', 'inactive', 'invited', 'initiated', 'failed', 'no_invitation', 'walk_in'] = 'total',
              offset: int = Query(0, ge=0), limit: int = Query(50, ge=1, le=500), user=Depends(admin)):
     cutoff = now() - timedelta(days=7)
     needle = q.strip().casefold()
-    enabled = {g['group_id'] for g in presets() if g['enabled']}
-    counts = dict(total=0, active=0, inactive=0, invited=0, walk_in=0)
+    configured = {gid for row in cohorts() for gid in row['group_ids'] if gid is not None}
+    counts = dict(total=0, active=0, inactive=0, invited=0, initiated=0, failed=0, no_invitation=0, walk_in=0)
+    services = {row['_id']: row for row in db.channel_services.find(
+        {'org': cfg.org_id}, {'name': 1, 'platform': 1})}
+    deliveries = {u['_id']: invitation_outcomes(u['invitation_delivery'], services)
+                  for u in db.users.find({'org_id': cfg.org_id, 'invitation_delivery': {'$exists': True}},
+                                         {'invitation_delivery': 1})}
     rows = []
-    for person in db.people.find(scope(), {'label': 1, 'groups': 1, 'last_activity_at': 1}):
+    for person in db.people.find({'org': cfg.org_id, 'source': {'$in': ['gs', 'walk_in']}}):
+        if not canonical(person):
+            continue
         name = decrypt(person['label'])
         if needle not in name.casefold():
             continue
         stamp = person.get('last_activity_at')
-        bucket = 'invited' if not stamp else 'active' if stamp >= cutoff else 'inactive'
+        outcomes = deliveries.get(person['_id'], {})
+        statuses = {item['status'] for item in outcomes.values()}
+        if stamp:
+            bucket = 'active' if stamp >= cutoff else 'inactive'
+        elif 'success' in statuses:
+            bucket = 'invited'
+        elif statuses == {'failure'}:
+            bucket = 'failed'
+        else:
+            bucket = 'initiated' if outcomes else None
         groups = decrypt(person['groups']) if person.get('groups') else []
-        walk_in = bool(stamp and enabled.isdisjoint(groups))
+        walk_in = bool(stamp and configured.isdisjoint(groups))
         counts['total'] += 1
-        counts[bucket] += 1
+        category = bucket if bucket is not None else 'no_invitation'
+        counts[category] += 1
         counts['walk_in'] += int(walk_in)
-        if filter in ('total', bucket) or (filter == 'walk_in' and walk_in):
-            rows.append(dict(id=person['_id'], name=name, last_activity_at=stamp))
+        if filter in ('total', category) or (filter == 'walk_in' and walk_in):
+            rows.append(dict(id=person['_id'], name=name, last_activity_at=stamp,
+                             status=bucket, invitation_status=outcomes))
     rows.sort(key=lambda row: (row['name'].casefold(), row['id']))
     return dict(counts=counts, users=rows[offset:offset + limit], total=len(rows))
 
@@ -86,18 +173,24 @@ class RepeatOnboarding(BaseModel):
 
 
 def repeat_one(uid, session):
-    person = db.people.find_one({'_id': uid, **scope()}, session=session)
-    if (not person or person['expires'] <= now() or not person.get('groups')
-            or person['source'] != ('gs' if cfg.gs_enabled else 'login')):
+    person = db.people.find_one({'_id': uid, 'org': cfg.org_id}, session=session)
+    if not person or person['expires'] <= now() or not canonical(person):
         return 'unavailable', 'Current membership unavailable. Refresh the directory or sign in again.'
-    winner = first_match(set(decrypt(person['groups'])), presets(session))
+    winner = choose(person, session)
     if not winner:
-        return 'no_match', 'No enabled group matches this user.'
+        return 'unavailable', 'No matching cohort. Configure a cohort and try again.'
     db.enrollments.update_one({'_id': uid}, {'$setOnInsert': defaults(uid, winner)},
                               upsert=True, session=session)
-    queued = queue(uid, winner['platforms'], session)
+    db.enrollments.update_one({'_id': uid, 'org': cfg.org_id},
+                              {'$unset': {'pending_invitation': ''}}, session=session)
+    queued = queue(uid, winner, session)
     if not queued:
-        return 'no_recipient', 'No enabled service or unique verified directory email.'
+        return 'no_recipient', 'No configured service or unique verified directory email.'
+    # Commit the new attempt and its activity boundary together. A failed
+    # queue request leaves the previous activity and cutoff untouched.
+    db.people.update_one({'_id': uid, 'org': cfg.org_id},
+                         {'$unset': {'last_activity_at': ''}, '$set': {'activity_since': now()}},
+                         session=session)
     return 'queued', 'Invitation queued for ' + ', '.join(queued) + '.'
 
 
@@ -116,24 +209,28 @@ def again(data: RepeatOnboarding, user=Depends(admin)):
 
 class Direct(BaseModel):
     uid: str
-    preset_id: str
+    cohort_id: str
 
 
 @router.post('/onboarding/direct', status_code=202)
 def direct(data: Direct, user=Depends(admin)):
-    person = db.people.find_one({'_id': data.uid, **scope(), 'expires': {'$gt': now()}})
-    preset = db.groups.find_one({**scope(), 'group_id': data.preset_id})
-    if not person or not preset:
-        raise HTTPException(404, 'Choose a current directory user and preset')
-    if not enroll(data.uid, preset, manual=True):
-        raise HTTPException(409, 'Already onboarded or pending')
+    def copy_and_invite(session):
+        cohort = db.cohorts.find_one({'org': cfg.org_id, '_id': data.cohort_id}, session=session)
+        if not cohort or not directory_email(data.uid, session):
+            raise HTTPException(404, 'Choose a current directory user and cohort')
+        if not enroll(data.uid, cohort, manual=True, session=session):
+            raise HTTPException(409, 'Already onboarded or pending')
+        queue(data.uid, cohort, session)
+
+    with mongo.start_session() as session:
+        session.with_transaction(copy_and_invite)
     return {'status': 'pending'}
 
 
 @router.get('/onboarding')
 def onboarding(user=Depends(current)):
     uid = user['id']
-    if not db.enrollments.find_one({'_id': uid, **scope()}, {'_id': 1}):
+    if not db.enrollments.find_one({'_id': uid, 'org': cfg.org_id}, {'_id': 1}):
         return []
     ready = active(uid)
     state = credential_status(uid)
@@ -147,115 +244,114 @@ def onboarding(user=Depends(current)):
                  litellm_message=state['litellm_message'] if ready else None)]
 
 
-def provision(chat, defaults, uid, subject):
-    if deleted(uid):
-        return
+def provision(chat, defaults, uid, account):
     binding = uid
-    # Match only the immutable subject on the deployment's sole OpenID provider.
-    owners = list(chat.users.find({'provider': 'openid', 'openidId': subject},
-                                  {'_id': 1, 'tenantId': 1}).limit(2))
-    if len(owners) != 1:
-        db.onboarding.delete_one({'_id': binding})
-        return
-    owner = str(owners[0]['_id'])
-    existing = db.onboarding.find_one({'_id': binding, 'owner': owner})
+    owner = str(account['_id'])
+
+    def claim(session):
+        if (directory_email(uid, session) != account['email'] or not db.enrollments.find_one(
+                {'_id': uid, 'org': cfg.org_id}, {'_id': 1}, session=session)):
+            raise ValueError('Directory changed')
+        reserve(uid, 'chat-owner', owner, session)
+
+    with mongo.start_session() as session:
+        session.with_transaction(claim)
+    existing = db.onboarding.find_one({'_id': binding})
     if existing:
-        # Backfill older bindings without rewriting their conversations or user turns.
+        if existing['owner'] != owner or existing['org'] != cfg.org_id or existing['uid'] != uid:
+            raise ValueError('Chat identity changed')
         update = {'verified_until': defaults['valid_until']}
-        if not existing.get('subject') or existing.get('verified_until', now()) <= now():
-            update.update(subject=encrypt(subject), sync_pending=True)
-        db.onboarding.update_one({'_id': binding, 'owner': owner},
-                                 {'$set': update})
+        if existing.get('verified_until', now()) <= now():
+            update['sync_pending'] = True
+        db.onboarding.update_one({'_id': binding, 'owner': owner}, {'$set': update})
         return
-    # Preserve a prior welcome chat only after matching its actual owner and tenant.
-    legacy = db.onboarding.find({'org': cfg.org_id, 'uid': uid, 'owner': owner,
-                                 'group': {'$exists': True}}).sort('_id', 1)
-    for previous in legacy:
-        cid = previous['url'].rsplit('/', 1)[-1]
-        if chat.conversations.find_one({'conversationId': cid, 'user': owner,
-                                        'tenantId': owners[0].get('tenantId')}, {'_id': 1}):
-            break
-    else:
-        cid = None
-    reuse = bool(cid)
-    cid = cid or str(uuid5(NAMESPACE_URL, 'jarvis:onboarding:' + binding + ':' + owner))
+    cid = str(uuid5(NAMESPACE_URL, 'jarvis:onboarding:' + binding + ':' + owner))
     mid = str(uuid5(NAMESPACE_URL, 'jarvis:welcome:' + binding + ':' + owner))
     prompt = conversation_prompt(defaults)
     instant = now()
     welcome = ('Welcome! Which messaging platform would you like to connect? '
                'Enter credentials only in the [secure setup form](' + cfg.public_url + '/#connections).')
     if defaults.get('suggestions'):
-        names = {'slack': 'Slack', 'mattermost': 'Mattermost', 'jabber': 'Jabber via Alfred'}
+        names = {'slack': 'Slack', 'mattermost': 'Mattermost', 'jabber': 'Jabber via Alfred', 'teams': 'Teams'}
         welcome += ' Suggested connections: ' + ', '.join(names[k] for k in defaults['suggestions']) + '.'
-    scope = {'conversationId': cid, 'user': owner, 'tenantId': owners[0].get('tenantId')}
+    scope = {'conversationId': cid, 'user': owner, 'tenantId': account.get('tenantId')}
     if chat.conversations.find_one({'conversationId': cid, '$nor': [scope]}, {'_id': 1}):
         raise ValueError('Conversation scope changed')
-    if not reuse:
-        # Seed only an owner-bound chat. Reconciliation never rewrites existing user turns.
-        chat.conversations.update_one(scope, {
-            '$setOnInsert': {'createdAt': instant, 'updatedAt': instant, 'title': 'Getting started',
-                             'endpoint': cfg.librechat_endpoint, 'model': cfg.librechat_model,
-                             **({'endpointType': 'custom'} if cfg.librechat_endpoint == 'LiteLLM' else {}),
-                             'isArchived': False, 'messages': []},
-            '$set': {'promptPrefix': prompt, 'mcpServers': ['workspace']}
-        }, upsert=True)
-        message = chat.messages.find_one_and_update({**scope, 'messageId': mid},
-            {'$setOnInsert': dict(parentMessageId='00000000-0000-0000-0000-000000000000',
-                                 sender='Assistant', isCreatedByUser=False, model=cfg.librechat_model,
-                                 endpoint=cfg.librechat_endpoint, createdAt=instant, updatedAt=instant,
-                                 text=welcome, content=[{'type': 'text', 'text': welcome}])},
-            upsert=True, return_document=True)
-        chat.conversations.update_one(scope,
-                                       {'$addToSet': {'messages': message['_id']}})
+    # Seed only an owner-bound chat. Reconciliation never rewrites existing user turns.
+    chat.conversations.update_one(scope, {
+        '$setOnInsert': {'createdAt': instant, 'updatedAt': instant, 'title': 'Getting started',
+                         'endpoint': cfg.librechat_endpoint, 'model': cfg.librechat_model,
+                         **({'endpointType': 'custom'} if cfg.librechat_endpoint == 'LiteLLM' else {}),
+                         'isArchived': False, 'messages': []},
+        '$set': {'promptPrefix': prompt, 'mcpServers': ['workspace']}
+    }, upsert=True)
+    message = chat.messages.find_one_and_update({**scope, 'messageId': mid},
+        {'$setOnInsert': dict(parentMessageId='00000000-0000-0000-0000-000000000000',
+                             sender='Assistant', isCreatedByUser=False, model=cfg.librechat_model,
+                             endpoint=cfg.librechat_endpoint, createdAt=instant, updatedAt=instant,
+                             text=welcome, content=[{'type': 'text', 'text': welcome}])},
+        upsert=True, return_document=True)
+    chat.conversations.update_one(scope,
+                                   {'$addToSet': {'messages': message['_id']}})
     binding_doc: Onboarding = {
-        '_id': binding, 'org': cfg.org_id, 'uid': uid, 'owner': owner, 'issuer': cfg.oidc_issuer,
+        '_id': binding, 'org': cfg.org_id, 'uid': uid, 'owner': owner,
         'prompt': defaults['prompt'],
-        'subject': encrypt(subject), 'sync_pending': True,
+        'sync_pending': True,
         'verified_until': defaults['valid_until'], 'url': cfg.librechat_url + '/c/' + cid,
     }
-    if deleted(uid):
-        return
-    db.onboarding.replace_one({'_id': binding}, binding_doc, upsert=True)
-    db.enrollments.update_one({'_id': uid}, {'$unset': {'suggestions': ''}})
-    # No history is removed. Retire only superseded routing metadata.
-    db.onboarding.delete_many({'org': cfg.org_id, 'uid': uid, 'owner': owner,
-                               'group': {'$exists': True}})
+
+    def save_binding(session):
+        enrollment = db.enrollments.update_one({'_id': uid, 'org': cfg.org_id},
+                                               {'$unset': {'suggestions': ''}}, session=session)
+        if enrollment.matched_count:
+            db.onboarding.update_one({'_id': binding, 'owner': owner},
+                                     {'$setOnInsert': binding_doc}, upsert=True, session=session)
+
+    with mongo.start_session() as session:
+        session.with_transaction(save_binding)
 
 
 def enroll_synced_people():
-    """Consume complete GS snapshots. The enrollment insert arbitrates worker replicas."""
-    ordered = presets()
-    if not any(group['enabled'] for group in ordered):
+    """Reconsider current directory users and verified walk-ins without an enrollment."""
+    candidates = cohorts()
+    if not candidates:
         return
-    enrolled = set(db.enrollments.distinct('_id', scope()))
-    for person in db.people.find({**scope(), 'source': 'gs', 'expires': {'$gt': now()}},
-                                 {'groups': 1, 'subject': 1}):
+    enrolled = set(db.enrollments.distinct('_id', {'org': cfg.org_id}))
+    for person in db.people.find({'org': cfg.org_id, 'source': {'$in': ['gs', 'walk_in']}, 'expires': {'$gt': now()}}):
         uid = person['_id']
-        if uid in enrolled or digest(cfg.org_id, cfg.oidc_issuer, decrypt(person['subject'])) != uid:
+        if uid in enrolled or not canonical(person):
             continue
-        winner = first_match(set(decrypt(person['groups'])), ordered)
+        winner = choose(person, candidates=candidates)
         if winner:
-            enroll(uid, winner)
+            enroll(uid, winner, manual=person['source'] == 'walk_in')
 
 
 def reconcile(chat):
-    if cfg.gs_enabled:
-        enroll_synced_people()
-    source = 'gs' if cfg.gs_enabled else 'login'
-    for row in db.enrollments.find(scope()):
+    enroll_synced_people()
+    for row in db.enrollments.find({'org': cfg.org_id}):
         uid = row['_id']
-        person = db.people.find_one({'_id': uid, **scope(), 'source': source, 'expires': {'$gt': now()}})
-        if not person:
-            db.onboarding.update_one({'_id': uid}, {'$set': {'verified_until': now()}})
-            continue
         try:
-            subject = decrypt(person['subject'])
-            if digest(cfg.org_id, cfg.oidc_issuer, subject) != uid:
-                raise ValueError('Invalid subject')
-            row.update(valid_until=person['expires'])
-            provision(chat, row, uid, subject)
+            person = db.people.find_one({'_id': uid, 'org': cfg.org_id, 'source': {'$in': ['gs', 'walk_in']},
+                                         'expires': {'$gt': now()}})
+            email = canonical_email(person) if person else None
+            binding = db.onboarding.find_one({'_id': uid, 'org': cfg.org_id}, {'owner': 1})
+            # Bootstrap once. Jibre creates the native account if necessary.
+            # Independently confirm its owner before reserving either binding.
+            owner = binding['owner'] if binding else None
+            if email and not binding:
+                owner = libre.issue(email)[0]
+            account = chat_account(chat, email) if email else None
+            if account and str(account['_id']) == owner:
+                valid_until = person['expires']
+                if person['source'] == 'walk_in':
+                    valid_until = now() + timedelta(seconds=3 * cfg.onboarding_interval)
+                row.update(valid_until=valid_until)
+                provision(chat, row, uid, account)
+                continue
         except Exception:
             events.add(1, {'operation': 'onboarding_deferred'})
+        # Retain the binding as evidence even when a match becomes unavailable.
+        db.onboarding.update_one({'_id': uid}, {'$set': {'verified_until': now()}})
 
 
 def delivery_loop(chat):
@@ -269,14 +365,14 @@ def delivery_loop(chat):
 
 def monitor():
     if not all((cfg.librechat_url, cfg.librechat_mongo_url, cfg.librechat_endpoint,
-                cfg.librechat_model, cfg.oidc_issuer)):
+                cfg.librechat_model)):
         raise SystemExit('Incomplete onboarding settings')
+    if bool(cfg.jibre_url) != bool(cfg.jibre_token) or (cfg.jibre_url and not cfg.librechat_internal_url):
+        raise SystemExit('Jibre requires JIBRE_URL, JIBRE_TOKEN and LIBRECHAT_INTERNAL_URL')
     chat = MongoClient(cfg.librechat_mongo_url.get_secret_value(),
-                       serverSelectionTimeoutMS=8000).get_default_database()
+                       tz_aware=True, serverSelectionTimeoutMS=8000).get_default_database()
+    chat_email_index(chat)
     onboarding_indexes(db)
-    db.groups.update_many({**scope(), 'members': {'$exists': True}},
-        {'$unset': {key: '' for key in ('members', 'ims', 'identity_since', 'claims',
-                                        'sso_revision', 'valid_until', 'revision')}})
     Thread(target=delivery_loop, args=(chat,), daemon=True, name='channel-delivery').start()
     while True:
         try:

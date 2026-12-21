@@ -6,14 +6,17 @@ import re
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 
-from . import jabber
-from .core import deleted, cfg, db, now
+from . import sender
+from .core import cfg, db, now
+from .enrollment import active
 from .mining import authorize, enqueue, platforms
 
 router = APIRouter()
 VERSIONS = ('2025-11-25', '2025-06-18', '2025-03-26')
 NAMES = ['slack', 'jabber', 'mattermost']
+SENDERS = {'send_jabber_message': 'jabber', 'send_teams_message': 'teams'}
 TOOLS = {
+    'send_teams_message': 'Send one explicitly requested Teams DM to an allowed work email. Never retry.',
     'connect_platform': 'Return a secure setup link. Never ask for credentials in chat.',
     'mining_status': 'List permitted platforms, connection state and mining status.',
     'enqueue_mining': 'Start Slack or Mattermost mining for this user.',
@@ -30,29 +33,35 @@ def principal(request: Request, auth: HTTPAuthorizationCredentials = Depends(HTT
             or request.headers.get('origin') not in (None, cfg.librechat_url)):
         raise HTTPException(403, 'Untrusted chat caller')
     matches = {r['uid'] for r in db.onboarding.find({
-        'org': cfg.org_id, 'issuer': cfg.oidc_issuer, 'owner': owner,
+        'org': cfg.org_id, 'owner': owner,
         'verified_until': {'$gt': now()}}, {'uid': 1}) if r['_id'] == r['uid']}
-    if len(matches) != 1 or deleted(next(iter(matches))):
+    if len(matches) != 1 or not active(next(iter(matches))):
         raise HTTPException(403, 'No unique active user')
     return matches.pop()
 
 
 def schema(name):
     fields = {} if name == 'mining_status' else {'platform': {'type': 'string', 'enum': NAMES}}
-    if name == 'send_jabber_message':
+    if name == 'send_teams_message':
+        fields = {'recipient': {'type': 'string', 'format': 'email'},
+                  'text': {'type': 'string', 'maxLength': 4000}}
+    elif name == 'send_jabber_message':
         fields = {'recipient': {'type': 'string'}, 'text': {'type': 'string', 'maxLength': 4000},
                   'thread': {'type': 'string', 'maxLength': 1024,
                              'description': 'Explicit onboarding selects the verified onboarding chat before sending.'}}
     elif name == 'enqueue_mining':
         fields['platform']['enum'] = ['slack', 'mattermost']
+    if name in SENDERS:
+        fields['config_id'] = {'type': 'string', 'pattern': '^[0-9a-f]{32}$',
+                               'description': 'Account ID from connector settings. Required for ambiguous recipients.'}
     return dict(name=name, description=TOOLS[name],
                 inputSchema={'type': 'object', 'properties': fields,
-                             'required': [k for k in fields if k != 'thread'], 'additionalProperties': False})
+                             'required': [k for k in fields if k not in ('thread', 'config_id')], 'additionalProperties': False})
 
 
 def call(uid, name, args):
-    if name == 'send_jabber_message':
-        return jabber.send(uid, args)
+    if name in SENDERS:
+        return sender.send(uid, SENDERS[name], args)
     if name == 'mining_status' and args == {}:
         return [{k: p[k] for k in ('platform', 'configured', 'status')} for p in platforms(uid)]
     if not isinstance(args, dict) or set(args) != {'platform'} or args['platform'] not in NAMES:
@@ -103,7 +112,7 @@ def handle(message, uid, allowed, server):
         result = {}
     elif method == 'tools/list':
         result = {'tools': [schema(name) for name in allowed
-                            if name != 'send_jabber_message' or jabber.can_send(uid)]}
+                            if name not in SENDERS or sender.can_send(uid, SENDERS[name])]}
     elif method == 'tools/call':
         if params.get('name') not in allowed:
             return error(-32602, 'Unknown tool')

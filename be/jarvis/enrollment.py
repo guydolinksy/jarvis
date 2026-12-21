@@ -1,42 +1,44 @@
-"""Select a preset once. Never retain its identity in a user's account."""
+"""Select a cohort once. Never retain its identity in a user's account."""
 from pymongo.errors import DuplicateKeyError
 
-from jarvis_common.mongo import Enrollment, Group, Person
+from jarvis_common.mongo import Enrollment
 
-from .core import cfg, db, deleted, decrypt, digest, encrypt, now, tracer
+from .core import cfg, db, decrypt, encrypt, now, tracer
+from .identity import chat_bound, directory_email
 
 
 def scope():
-    return {'org': cfg.org_id, 'issuer': cfg.oidc_issuer}
+    return {'org': cfg.org_id}
 
 
-def catalogue(group_id, label=None, session=None):
-    if not isinstance(group_id, str) or not group_id or len(group_id) > 512:
-        return
-    db.discovered_groups.update_one({'_id': digest(cfg.org_id, cfg.oidc_issuer, group_id)},
-        {'$set': {**scope(), 'group_id': group_id, 'name': label or group_id, 'seen': now()}}, upsert=True, session=session)
+def cohorts(session=None):
+    return list(db.cohorts.find(scope(), session=session).sort('priority', 1))
 
 
-def presets(session=None) -> list[Group]:
-    return sorted(db.groups.find(scope(), session=session), key=lambda g: (g.get('priority', 100), g['group_id']))
+def first_match(groups, candidates):
+    memberships = set(groups)
+    matches = (row for row in candidates
+               if any(group is None or group in memberships for group in row['group_ids']))
+    return min(matches, key=lambda row: row['priority'], default=None)
 
 
-def first_match(groups, ordered: list[Group]) -> Group | None:
-    return next((g for g in ordered if g['enabled'] and g['group_id'] in groups), None)
+def choose(person, session=None, candidates=None):
+    groups = decrypt(person['groups']) if person['source'] == 'gs' and person.get('groups') else []
+    return first_match(groups, cohorts(session) if candidates is None else candidates)
 
 
-def defaults(uid: str, preset: Group) -> Enrollment:
-    return {'_id': uid, **scope(), 'prompt': encrypt(decrypt(preset['prompt'])), 'suggestions': preset['platforms']}
+def defaults(uid: str, cohort) -> Enrollment:
+    return {'_id': uid, 'org': cfg.org_id, 'enrolled_at': now(), 'prompt': encrypt(decrypt(cohort['prompt'])),
+            'suggestions': cohort['platforms']}
 
 
-def enroll(uid, preset, manual=False, session=None):
-    if deleted(uid, session):
-        return False
-    data = defaults(uid, preset)
+def enroll(uid, cohort, manual=False, session=None, *, triggered_at=None):
+    data = defaults(uid, cohort)
+    if triggered_at is not None:
+        # A batch of walk-in DMs can all predate the worker's receipt of the first.
+        data['enrolled_at'] = triggered_at
     if not manual:
-        # The API owns the channel credentials. Keep this independent of the
-        # suggestions removed by the LibreChat provisioning worker.
-        data['pending_invitation'] = preset['platforms']
+        data['pending_invitation'] = {'onboarding_message': cohort['onboarding_message']}
     try:
         result = db.enrollments.update_one({'_id': uid}, {'$setOnInsert': data}, upsert=True, session=session)
     except DuplicateKeyError:
@@ -46,60 +48,27 @@ def enroll(uid, preset, manual=False, session=None):
     if result.upserted_id is None:
         return False
     with tracer.start_as_current_span('jarvis.onboarding') as span:
-        span.add_event('preset.applied', {'group.id': preset['group_id'],
-                                         'user.id': uid, 'manual': manual})
+        span.add_event('cohort.applied', {'user.id': uid, 'manual': manual})
     return True
 
 
-def observe(subject, label, expires, groups, email, session):
-    uid = digest(cfg.org_id, cfg.oidc_issuer, subject)
-    data = Person(_id=uid, **scope(), subject=encrypt(subject), label=encrypt(label or subject),
-                expires=expires, source='login', groups=encrypt(sorted(set(groups))))
-    data['email'] = encrypt(email) if email else None
-    db.people.update_one({'_id': uid}, {'$set': {k: v for k, v in data.items() if k != '_id'}}, upsert=True, session=session)
-    return uid
-
-
-def login_discovery(subject, label, groups, expires, email, session):
-    uid = digest(cfg.org_id, cfg.oidc_issuer, subject)
-    if cfg.gs_enabled:
-        db.people.update_one({'_id': uid}, {'$setOnInsert': {
-            **scope(), 'label': encrypt(label), 'subject': encrypt(subject),
-            'source': 'login', 'expires': expires, 'groups': encrypt([])},
-            '$max': {'last_activity_at': now()}}, upsert=True, session=session)
-        return
-    observe(subject, label, expires, groups, email, session)
-    activity(uid, session)
-    for name in set(groups):
-        catalogue(name, session=session)
-    preset = first_match(set(groups), presets(session))
-    if preset:
-        enroll(uid, preset, session=session)
-
-
-def activity(uid, session=None, stamp=None):
-    db.people.update_one({'_id': uid, **scope()}, {'$max': {'last_activity_at': stamp or now()}},
-                         session=session)
+def activity(uid, session, stamp):
+    # Delayed room messages can still belong in other members' histories.
+    # Only the sender's activity is subject to their repeat-onboarding cutoff.
+    db.people.update_one(
+        {'_id': uid, 'org': cfg.org_id, 'source': {'$in': ['gs', 'walk_in']},
+         '$or': [{'activity_since': {'$exists': False}}, {'activity_since': {'$lt': stamp}}]},
+        {'$max': {'last_activity_at': stamp}}, session=session)
 
 
 def active(uid, session=None):
-    if deleted(uid, session):
-        return None
-    return db.onboarding.find_one({'_id': uid, **scope(), 'verified_until': {'$gt': now()}},
-                                  session=session)
+    return active_account(uid, session)[0]
 
-def directory(session=None):
-    """Only unique addresses from the active authoritative source may be mapped."""
-    source = 'gs' if cfg.gs_enabled else 'login'
-    query = {**scope(), 'source': source, 'expires': {'$gt': now()}, 'email': {'$ne': None}}
-    addresses, duplicates = {}, set()
-    for person in db.people.find(query, {'subject': 1, 'email': 1}, session=session):
-        email = decrypt(person['email'])
-        if not isinstance(email, str) or email.count('@') != 1 or not all(email.split('@')) or any(
-                c.isspace() or ord(c) < 32 for c in email):
-            continue
-        email = email.casefold()
-        if email in addresses or digest(cfg.org_id, cfg.oidc_issuer, decrypt(person['subject'])) != person['_id']:
-            duplicates.add(email)
-        addresses[email] = person['_id']
-    return {uid: email for email, uid in addresses.items() if email not in duplicates}
+
+def active_account(uid, session=None):
+    row = db.onboarding.find_one({'_id': uid, **scope(), 'verified_until': {'$gt': now()}}, session=session)
+    if row and row['uid'] == uid and chat_bound(uid, row['owner'], session):
+        email = directory_email(uid, session)
+        if email:
+            return row, email
+    return None, None
