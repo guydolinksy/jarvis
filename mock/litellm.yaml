@@ -1,0 +1,10 @@
+model_list:
+  - model_name: os.environ/MOCK_MODEL
+    litellm_params:
+      model: os.environ/MOCK_PROVIDER_MODEL
+      api_key: os.environ/OPENAI_API_KEY
+general_settings:
+  master_key: os.environ/LITELLM_MASTER_KEY
+  database_url: os.environ/DATABASE_URL
+litellm_settings:
+  turn_off_message_logging: true

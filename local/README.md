@@ -6,7 +6,7 @@ for the same launch. The release script publishes artifacts and is unrelated.
 
 ## Shared sign-in
 
-Open the URLs printed by the launcher. Jarvis uses `/` and LibreChat uses `/chat/`.
+Open the URLs printed by the launcher. Jarvis uses `/` and Chat uses `/chat/`.
 To change the browser hostname, set `JARVIS_BROWSER_HOST` in the shell or
 PyCharm run environment and rerun the launcher. Use a lowercase hostname
 that resolves to 127.0.0.1, without a scheme, port or path. The launcher
@@ -18,14 +18,15 @@ Use the default loopback name for HTTP development. A custom DNS alias
 can resolve to the same IP and still be rejected by the browser for secure
 cookies. Use HTTPS for such aliases.
 
-The nginx gateway binds only to 127.0.0.1 on port 8080. It forwards /api to Jarvis, strips /chat before proxying to LibreChat and serves the frontend at /. Local HTTP requires no certificate or
+The nginx gateway binds only to 127.0.0.1 on port 8080. It forwards /api to Jarvis, strips /chat before proxying to Chat and serves the frontend at /. Local HTTP requires no certificate or
 Keychain change. Keep `local/.state` private with the database volumes.
-The default mock identity provider uses HTTPS.
+Dex uses HTTP on loopback. The directory connection uses verified LDAPS.
 
-The initial development issuer is [oidcmock.dev](https://oidcmock.dev/).
-Use disposable data only. The mock lets anyone choose test claims.
+The default localhost launcher uses [Dex and LDAP](#try-automatic-onboarding-with-mock-ldap).
+Set `MOCK_LDAP=false` for the separate [oidcmock.dev](https://oidcmock.dev/) flow.
+Use disposable data only. The public mock lets anyone choose test claims.
 Start a new login from Jarvis each time. Leave the generated state, nonce,
-PKCE challenge and redirect URL intact. For the default registration, use
+PKCE challenge and redirect URL intact. For the public mock registration, use
 `jarvis-local`, the disposable mock secret `test-client-secret` and
 `client_secret_post` for Jarvis.
 
@@ -47,7 +48,9 @@ no effect on administrator access.
 
 ### Sign in with the mock OIDC provider
 
-1. Open [Jarvis](http://localhost:8080/) and click **Sign in with SSO**.
+These steps apply only to `MOCK_LDAP=false` with no custom issuer.
+
+1. Open [Management](http://localhost:8080/) and click **Sign in with SSO**.
 2. On oidcmock.dev, open **ID Token → ID Token Payload**. Update the existing
    `email` and add `name`, `email_verified` and `groups` as shown below.
    **Merge these fields into the existing JSON. Leave the generated `sub`
@@ -99,14 +102,66 @@ For local Compose, register both callbacks on the same client.
 - `http://<JARVIS_BROWSER_HOST>:8080/chat/oauth/openid/callback`
 
 **Rerun Jarvis Docker or `./local/start.sh` after changing the environment.**
-A plain restart retains the old container settings. Jarvis and LibreChat
+A plain restart retains the old container settings. Jarvis and Chat
 use the deployment registration directly. The launcher ignores old MongoDB
-overrides. Each issuer keeps its own LibreChat database and signing context,
+overrides. Each issuer keeps its own Chat database and signing context,
 so switching issuers leaves previous conversations in their original database.
 
 Jarvis uses signed ID token groups for admin access and login-based
-onboarding. When using SCIM for onboarding, set `DIRECTORY_URL` and
-`DIRECTORY_TOKEN` and match SCIM `externalId` to the OIDC subject.
+onboarding. GS discovers LDAP members before their first sign-in.
+
+## Try automatic onboarding with mock LDAP
+
+Run `./local/start.sh` or **Jarvis Docker** with the default localhost
+settings. The mock uses Docker Desktop, Python 3 and curl. On Apple Silicon,
+Mattermost Team Edition runs its amd64 image under emulation.
+
+| LDAP username | Password | Group |
+| --- | --- | --- |
+| `admin` | `admin` | `/jarvis/admins` |
+| `engineer` | `engineer` | `/engineering` |
+| `manager` | `manager` | `/management` |
+
+Use these disposable accounts on loopback only. Never expose the mock to
+a shared network or use it with production services.
+
+- [Management](http://localhost:8080/) and [Chat](http://localhost:8080/chat/oauth/openid)
+  share the Dex OIDC issuer. The local Chat image permits HTTP only for
+  this specific mock issuer. [Dex discovery](http://localhost:8080/mock/dex/.well-known/openid-configuration)
+  advertises `http://dex.localhost:8080/mock/dex`.
+- [Mattermost sign-in](http://localhost:8080/mock/mattermost/oauth/gitlab/login)
+  uses the same Dex credentials. Team Edition uses its GitLab OAuth interface.
+  The local gateway maps the requested scope and a private adapter converts
+  Dex UserInfo to the expected profile. The LDAP login `admin` appears as
+  `jarvis-owner` in Mattermost. The [team](http://localhost:8080/mock/mattermost/jarvis)
+  includes all three users and a dedicated Jarvis account.
+- [phpLDAPadmin](http://localhost:8080/mock/ldap/) uses the directory manager
+  DN `cn=admin,dc=jarvis,dc=test`. Retrieve its separate generated password
+  locally with `cat local/data/ldap/bind`. Edit group `member` values under
+  `ou=groups`. Users live under `ou=people`. The directory is private to Docker.
+
+On first startup `mock/connect.py` creates the local Mattermost team,
+connects the dedicated Jarvis account and configures engineering and management
+presets. The engineer and manager have Mattermost accounts before they contact
+Jarvis. The bootstrap does not sign them in to Jarvis or Chat.
+
+GS reads directory users and monitored memberships over verified TLS every
+30 seconds. The onboarding worker checks for new members every 10 seconds.
+Mattermost resolves its own recipients. Leave platform IDs out of LDAP.
+
+To exercise first contact, create an LDAP user with
+`docker exec jarvis-mock-ldap-1 sh /opt/mock/add-user demo-004 /engineering`.
+The generated password is in `local/data/ldap/demo-password`. Sign in to
+**Mattermost only** through Dex to provision the matching account and join
+the Jarvis team. A directory record alone cannot receive a platform message.
+If discovery happened before the account was ready, select the user in
+**Overview** and choose **Onboard again** after provisioning. No previous DM,
+personal connection or Jarvis login is required.
+
+Data lives in ignored `local/data/` subdirectories. Keep `local/.state/keys`
+with these databases. Use `MOCK_LDAP=false ./local/start.sh` for the independent
+public mock. A custom issuer also disables the local mock
+by default.
 
 ## Resource library
 
@@ -114,7 +169,7 @@ Use a trusted OIDC provider that returns the current membership array under the 
 matching `sub` at its UserInfo endpoint. Compose requests the groups scope from Keycloak by default. Rerun the launcher
 and sign in again so the new session has the required authorization.
 The default public mock does not advertise the groups scope. A successful
-mock login or a SCIM onboarding record alone cannot grant catalog access.
+mock login or an onboarding record alone cannot grant catalog access.
 No extra Docker service or host port is required. See the
 [resource library guide](../docs/resource-library.md) for access and copy behavior.
 
@@ -123,7 +178,7 @@ No extra Docker service or host port is required. See the
 Compose sets the browser origin separately from the service URLs that Docker
 containers use. The three connectors inherit `JARVIS_URL` from
 `x-connector-transport`. The API and onboarding worker inherit the private
-Jibre and LibreChat endpoints from `x-chat-transport`. Only the API needs
+Jibre and Chat endpoints from `x-chat-transport`. Only the API needs
 the Jabber MCP endpoint.
 
 The API uses `LIBRECHAT_INTERNAL_URL` on port 3080 for skills. The restricted
@@ -137,29 +192,21 @@ and browser restrictions can still apply.
 ## Direct messages and invited chats
 
 1. Configure deployment sign-in and group onboarding with a common OIDC issuer for
-   Jarvis and LibreChat. Supply trusted platform identifiers separately.
+   Jarvis and Chat.
 2. In Settings connect any combination of a Cisco server, Slack workspace and
    Mattermost server. Configure a dedicated Jarvis account for each. Leave
    receiving disabled until the identity source and monitored group are ready.
-   The connectors require no personal login or manual user-to-channel mappings.
-3. Supply authoritative platform identities through the directory or signed OIDC
-   claims. The ID must be scoped to the configured instance. Never use an editable
-   user profile field as proof of identity. An onboarding template never controls routing.
-4. Enable receiving for the selected services. A valid account in the directory
-   and the corresponding LibreChat owner are required. Only members with a unique,
-   current identity match can receive a conversation.
-
-A named claim in the signed ID token uses this shape for a Slack workspace.
-
-```json
-{"jarvis_slack":{"instance":"TEXAMPLE","id":"UEXAMPLE"}}
-```
-
-For this example enter `jarvis_slack` as the claim name. With no claim name,
-configure the trusted SCIM directory to supply the equivalent scoped entry in
-`ims`, for example `{"type":"slack","instance":"TEXAMPLE","value":"UEXAMPLE"}`.
-The instance field is a Jarvis convention. Confirm that your provider supplies
-it. OIDC sign-in alone does not establish platform-specific sender IDs.
+   For Slack, grant `users:read` and `users:read.email` for confirmed email lookup.
+   For Jabber, set `JABBER_SEARCH_JID` to your trusted XEP-0055 directory
+   service before starting Compose. Without it, Jabber cannot verify users
+   or deliver first-contact invitations. Keep the outbound allowlist in place.
+3. Each connector resolves native senders and group members before forwarding
+   inbound messages. The backend authorizes the resulting Jarvis identities.
+   An editable name or message field cannot establish ownership.
+4. Enable receiving for services that should handle incoming messages.
+   Proactive onboarding uses the enabled dedicated accounts independently.
+   Each connector looks up the recipient and opens a direct channel if needed.
+   Missing or ambiguous matches stop delivery to that recipient.
 
 | Integration | Instance | Sender | Direct channel |
 | --- | --- | --- | --- |
@@ -176,7 +223,7 @@ share the service account with another connector instance.
 **Routing contract.** A linked onboarding DM resumes its original chat. In a
 supported invited group, one inbound message fans out to every verified
 onboarded member with that chat active, including the sender when eligible.
-Each member gets separate LibreChat history per channel, their own prompt
+Each member gets separate Chat history per channel, their own prompt
 (original onboarding prompt when blank) and personal key. Discovery alone creates no chat.
 Reopening a Mattermost DM keeps its history. A distinct channel starts fresh.
 
@@ -201,19 +248,41 @@ HTTP port 8444. It is not published on the host. Each connector uses its own
 network and service credentials. The internal Jabber MCP endpoint accepts
 authorized outbound requests from the backend. No platform mocks are included.
 
+## Local LiteLLM
+
+The default mock starts [LiteLLM](http://localhost:4000/ui/) on loopback.
+Sign in with `admin` / `admin`. Use these credentials only for isolated local
+development. The database lives in `local/data/litellm`. Keep it with
+`local/.state/keys`, which holds the generated database password, salt and
+proxy master secret.
+
+For OpenAI inference, supply `OPENAI_API_KEY` in the launcher environment or
+put the key alone in `local/.state/openai-api-key` with mode `600`. The file
+takes precedence. Run `./local/start.sh` again after changing it. The provider
+key goes to the proxy only. Leave `LITELLM_MASTER_KEY` and `LITELLM_URL`
+unset to keep automatic personal key generation disabled.
+
+On a new empty database, create `engineer` and `manager` manually in LiteLLM
+as internal users with matching IDs and addresses `engineer@example.test`
+and `manager@example.test`. Disable automatic key creation for each.
+The launcher never recreates them or issues personal keys. An administrator
+must separately authorize a virtual key before a user can run inference.
+Use that personal key in Settings. Keep the provider and proxy master keys
+out of personal settings.
+
 ## Agent execution and personal keys
 
 Set these in the launch environment before starting Jarvis Docker.
 
 | Variable | Purpose |
 | --- | --- |
-| `LITELLM_BASE_URL` | Trusted HTTP or HTTPS OpenAI-compatible inference base reachable from LibreChat, including any required path such as `/v1`. Defaults to `LITELLM_URL` when set. Otherwise the reserved `https://litellm.invalid/v1` placeholder leaves inference unavailable. |
+| `LITELLM_BASE_URL` | Trusted HTTP or HTTPS OpenAI-compatible inference base reachable from Chat, including any required path such as `/v1`. Defaults to `LITELLM_URL` when set. The LDAP mock defaults to `http://mock-litellm:4000/v1`. Outside the mock the reserved `https://litellm.invalid/v1` placeholder leaves inference unavailable. |
 | `LIBRECHAT_MODEL` | Approved model alias available to each owner. Defaults to `gpt-4o-mini`. |
 | `LITELLM_URL` and `LITELLM_MASTER_KEY` | Optional backend provisioning base and secret for generating missing personal keys. The backend appends `/key/generate`. |
 
-Save personal keys in Jarvis Settings. The backend uses LibreChat’s native
-key API for the matching owner. The launcher renders a `JarvisLiteLLM`
-custom endpoint with `user_provided`. LibreChat uses the owner’s credential
+Save personal keys in Jarvis Settings. The backend uses Chat’s native
+key API for the matching owner. The launcher renders a `LiteLLM`
+custom endpoint with `user_provided`. Chat uses the owner’s credential
 directly. Keep personal keys out of the launch environment and generated YAML.
 A synced credential alone does not prove that LiteLLM will accept the model.
 
@@ -227,20 +296,20 @@ returned opaque token expires after 60 seconds and can be used once. Never
 log these tokens or use them as browser sessions.
 
 Only the API and onboarding worker receive `LIBRECHAT_API_URL=http://librechat:3091`.
-They reach LibreChat on the internal `librechat_api` network. The gateway
+They reach Chat on the internal `librechat_api` network. The gateway
 forwards browser requests to port 3080 only. Neither port 3091 nor Jibre’s
 port 8000 is published on the host. The listener binds all container
 interfaces, so token validation remains necessary on every request.
 
-LibreChat v0.8.9 loads `jibre/jibre-auth.cjs` read-only at
-`/app/api/jibre-auth.cjs` through `NODE_OPTIONS`. Keep Jibre and LibreChat
+Chat v0.8.9 loads `jibre/jibre-auth.cjs` read-only at
+`/app/api/jibre-auth.cjs` through `NODE_OPTIONS`. Keep Jibre and Chat
 on the same issuer-specific Mongo database for token verification. Only
-LibreChat receives its JWT secrets and credential encryption key. Recreate
+Chat receives its JWT secrets and credential encryption key. Recreate
 the services with the launcher after changing the extension or issuer.
 
 [Automated turns](../docs/channel-routing.md#agent-execution) use the restricted
 `jarvis-inbound` MCP connection at `/api/mcp/inbound`. Interactive chats retain
-the normal Jarvis MCP. Responses stay in LibreChat.
+the normal Jarvis MCP. Responses stay in Chat.
 
 ## Personal history imports
 
@@ -253,4 +322,4 @@ Use disposable transcripts only. Set MATTERMOST_URL for Mattermost deployments.
 MongoDB runs as a single-node replica set. The mongo-init container exits after
 initialization. MongoDB, Redis and Elasticsearch use internal Docker networking
 without authentication. Use disposable development data on a trusted machine.
-Stop with `OIDC_ADMIN_GROUP="${OIDC_ADMIN_GROUP:-/jarvis/admins}" docker compose --env-file local/.state/browser.env --env-file local/.state/keys down` to keep named volumes.
+Stop the Dex stack in Docker Desktop. For the public mock, stop with `OIDC_ADMIN_GROUP="${OIDC_ADMIN_GROUP:-/jarvis/admins}" docker compose --env-file local/.state/browser.env --env-file local/.state/keys down` to keep named volumes.

@@ -11,7 +11,7 @@
 | jarvis-api, jarvis-indexer, jarvis-scraper, jarvis-onboarding | Each needs MONGO_URL and ENCRYPTION_KEY (same stable Fernet key). Use separate database grants. Supply scoped ELASTIC_API_KEY only to the API and indexer. |
 | jarvis-api | Add PRODUCERS as JSON source grants, optional SKILL_CLIENTS per user, JIBRE_TOKEN (at least 32 random characters), HTTP or HTTPS LITELLM_URL for key provisioning and optional LITELLM_MASTER_KEY for provisioning. Supply WORKER_TOKENS (JSON mapping enabled Slack and Mattermost platform names to separate worker tokens), JARVIS_MCP_TOKEN, JABBER_HOSTS (JSON array of trusted XMPP hosts when using Jabber) and MATTERMOST_URL (trusted HTTP or HTTPS origin when using Mattermost). Register the management callback at /api/v1/auth/callback. |
 | jarvis-scraper | Add GRAPH_SOURCES as described in the backend configuration. Its producer tokens must match the server grants. |
-| jarvis-onboarding | LIBRECHAT_MONGO_URL (including database). In SCIM mode also set DIRECTORY_URL (SCIM v2 base) and DIRECTORY_TOKEN. Grant read access to encrypted user_prompts and channel routes and read/write access to the Jarvis inbound queue. Allow LibreChat replica set transactions with read access to users and read/write access to conversations and messages. |
+| jarvis-onboarding | LIBRECHAT_MONGO_URL (including database). Grant read access to encrypted user_prompts and channel routes and read/write access to the Jarvis inbound queue. Allow LibreChat replica set transactions with read access to users and read/write access to conversations and messages. |
 | jarvis-slack-worker, jarvis-mattermost-worker | Only create the Secret for each enabled platform. Its JARVIS_WORKER_TOKEN must match that platform’s entry in the API WORKER_TOKENS map. Use a unique token per worker platform. |
 | jarvis-librechat | JARVIS_MCP_TOKEN (shared with jarvis-api), MONGO_URI, REDIS_URI, CREDS_KEY, CREDS_IV, JWT_SECRET, JWT_REFRESH_SECRET, OPENID_ISSUER, OPENID_CLIENT_ID, OPENID_CLIENT_SECRET, OPENID_SESSION_SECRET, plus any unrelated provider credentials. Keep user and master keys out of the Kubernetes Secret. Jibre reuses only MONGO_URI. Restrict identity-provider access to approved accounts. Keep signing and encryption keys identical on every replica. |
 
@@ -32,7 +32,7 @@ grant administration. For the mock, set
 `librechat.librechat.configEnv.OPENID_SCOPE` to `openid profile email`
 and include the configured administrator group in the signed ID token.
 
-For SCIM discovery set `oidc.scimManaged: true`. See
+Configure GS for LDAP membership discovery. See
 [onboarding](onboarding.md) for permissions and discovery behavior.
 
 Secret names and key selectors are in [values.yaml](../chart/values.yaml). Set `workloads.be.secret` and `global.librechat.existingSecretName` for the shared sources. Jibre uses `workloads.jibre.tokenKey` and `workloads.jibre.mongoUriKey`. Set `librechatMcpTokenKey` to the environment key exported by the LibreChat Secret. Slack and Mattermost each use `workloads.<component>.tokenKey`. Jabber uses `workloads.jabber.mcpTokenKey` and `configTokenKey`. For bundled ECK, `elasticCA.bundledSecret` substitutes the cluster name unless `elasticCA.secret` overrides it. See [direct LiteLLM and Jibre setup](owner-inference.md#direct-litellm-access) before upgrading.

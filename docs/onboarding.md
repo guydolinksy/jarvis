@@ -1,5 +1,17 @@
 # Group onboarding and personal mining
 
+## Delete a user
+
+In **Overview**, select the delete action on a user’s row. Review their name
+and ID, type `DELETE` and confirm. Only administrators can do this. They cannot
+delete themselves. A pending response means cleanup has started. Disappearance
+from the table alone does not confirm completion.
+
+The application revokes access and removes personal records. Background
+cleanup covers Chat, files and search data. A scoped deletion marker prevents
+directory sync from recreating the user. Shared data belonging to other users
+and external LDAP, messaging and LiteLLM accounts remain separate.
+
 ## Overview and repeat onboarding
 
 Search **Overview** to narrow the user table. Counts reflect everyone matching
@@ -24,8 +36,9 @@ Automatic and repeat onboarding use the first enabled matching preset in
 priority order. A person with no matching preset needs a matching rule or
 a separate first-time manual enrollment. Jarvis sends a direct welcome via
 each service the administrator enabled in **Settings** where the recipient
-has a verified identity. The user's personal connections and previous chats
-do not determine which services send a welcome. A queued request does not
+has a verified identity. The connector finds the platform account without a
+prior conversation, personal connection or Jarvis login. GS only provides
+directory discovery and membership information. A queued request does not
 confirm delivery.
 
 ## Initial defaults
@@ -49,16 +62,13 @@ check uses the signed identity assertion.
 
 ## Discovery and activation
 
-The onboarding Deployment runs `python -m jarvis onboarding`. Enable SCIM
-with `oidc.scimManaged` and grant read access to paginated Users and Groups
-and their direct members. Match active users by SCIM externalId equal to
-OIDC sub. Otherwise discover groups and users on verified Jarvis sign-in.
+The onboarding Deployment runs `python -m jarvis onboarding`. GS discovers monitored LDAP group members before they sign in. Jarvis also reads group claims at verified OIDC sign-in.
 In sign-in mode a new preset applies on the next matching login. The **Verified user** picker is for first enrollment only. It excludes
 people already enrolled and people whose verification has expired. If it is
 empty, check directory sync or sign in again to refresh login-based discovery.
 Use **Overview** for repeat onboarding. Login-based discovery observes only
 the people who sign in. Use directory sync to find members before first login.
-The worker waits for one matching LibreChat identity. Revalidation checks
+Creating the conversation waits for one matching LibreChat identity. A proactive welcome can precede that sign-in. Revalidation checks
 the account itself independently of any group. Inactive accounts lose
 access and stale directory data expires after three polling intervals.
 

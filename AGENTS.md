@@ -1,10 +1,10 @@
 # Jarvis component coordination
 
-Read JARVIS-SERVER-PLAN.md. Component names and directories are be, fe, chart, slack, jabber, mattermost, jibre and ci. Work in your own directory. Each component owns its container build definition and configuration documentation. Coordinate shared contracts early.
+Read JARVIS-SERVER-PLAN.md. Component names and directories are be, fe, chart, slack, jabber, mattermost, jibre, common, gs and ci. Work in your own directory. Each component owns its container build definition and configuration documentation. Coordinate shared contracts early.
 
 ## Main chat ownership boundary
 
-The main chat (local) may inspect component files but must never edit, create, delete, move, revert, stage or commit them, including through scripts, agents or bulk operations. This covers be/, fe/, chart/, slack/, jabber/, mattermost/, ci/, jibre/ and component-owned files elsewhere. Only the owning component chat may change its files. The main chat owns project coordination, root documentation and local Compose/gateway integration.
+The main chat (local) may inspect component files but must never edit, create, delete, move, revert, stage or commit them, including through scripts, agents or bulk operations. This covers be/, fe/, chart/, slack/, jabber/, mattermost/, ci/, jibre/, common/, gs/ and component-owned files elsewhere. Only the owning component chat may change its files. The main chat owns project coordination, root documentation and local Compose/gateway integration.
 
 A failed, interrupted, unavailable or unanswered handoff never transfers ownership. Check the target chat for existing progress, recover only confirmed undelivered requests with the original ID and byte range through the dedicated local chat, or report the blocker to the owner. Do not replay accepted work. If no dedicated chat is mapped, report that gap. Never implement a component change in the main chat as a fallback.
 
@@ -26,6 +26,8 @@ For authorized actionable work, the **sending chat** must complete the desktop h
 
 Development is local to this Mac. Never route work to Albert or the old remote chats. Use hostId "local" for every component handoff.
 
+- common `01a29658-fd27-71f3-b260-49e3467bf55c`
+- gs `01a2965a-3e0a-7111-a5f1-179a46289b7c`
 - be `01a28625-4ec4-7c23-8d6a-80c03ad76dfa`
 - fe `01a28625-5808-7251-ac05-4c2414b0a035`
 - chart `01a28625-4bbd-7dd3-95fb-13b870ef7474`

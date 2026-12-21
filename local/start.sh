@@ -3,6 +3,9 @@ set -eu
 cd "$(dirname "$0")/.."
 export PATH="$PATH:/usr/local/bin:/opt/homebrew/bin"
 umask 077
+if [[ -z "${MOCK_LDAP:-}" && -z "${OIDC_ISSUER:-}" && "${JARVIS_BROWSER_HOST:-localhost}" == localhost ]]; then
+  MOCK_LDAP=true
+fi
 if [[ -n "${OIDC_ISSUER:-}${OIDC_CLIENT_ID:-}${OIDC_CLIENT_SECRET:-}" ]]; then
   : "${OIDC_ISSUER:?Set OIDC_ISSUER for the provider}"
   : "${OIDC_CLIENT_ID:?Set OIDC_CLIENT_ID for the provider}"
@@ -32,6 +35,23 @@ if [[ ${#JARVIS_BROWSER_HOST} -gt 253 ]] || ! [[ "$JARVIS_BROWSER_HOST" =~ ^$lab
 fi
 printf 'JARVIS_BROWSER_HOST=%s\n' "$JARVIS_BROWSER_HOST" > local/.state/browser.env
 # Recreate nginx when its startup template changes.
+CHAT_SITE_TITLE=$(python3 - "${SITE_BRANDING_DIR:-fe/public/branding}" <<'PYTHON'
+import json, sys
+from pathlib import Path
+site = json.loads((Path(sys.argv[1]) / 'site.json').read_text())
+for key in ('name', 'title'):
+    value = site.get(key)
+    if not isinstance(value, str) or not value.strip() or not value.isprintable():
+        raise SystemExit(f'Expected a nonblank single-line branding {key}')
+manifest = dict(name=site['name'], short_name=site['name'], start_url='/chat/',
+                scope='/chat/', display='standalone',
+                icons=[dict(src='/branding/favicon.svg', sizes='any', type='image/svg+xml')])
+Path('local/.state/chat.webmanifest').write_text(json.dumps(manifest))
+print('Chat | ' + site['title'].strip())
+PYTHON
+)
+export CHAT_SITE_TITLE
+chmod 644 local/.state/chat.webmanifest
 export JARVIS_GATEWAY_REVISION="$(shasum -a 256 local/default.conf | cut -d ' ' -f 1)"
 if [ ! -f local/.state/keys ]; then
   {
@@ -42,7 +62,7 @@ if [ ! -f local/.state/keys ]; then
     echo "CREDS_IV=$(openssl rand -hex 16)"
   } > local/.state/keys
 fi
-for k in JIBRE_TOKEN JARVIS_MCP_TOKEN SLACK_WORKER_TOKEN JABBER_MCP_TOKEN JABBER_CONFIG_TOKEN MATTERMOST_WORKER_TOKEN; do
+for k in MM_DEX_SECRET MOCK_READER_PASSWORD MOCK_USER_PASSWORD MOCK_DB_PASSWORD MOCK_DEX_SECRET MOCK_LDAP_PASSWORD JIBRE_TOKEN JARVIS_MCP_TOKEN SLACK_WORKER_TOKEN JABBER_MCP_TOKEN JABBER_CONFIG_TOKEN MATTERMOST_WORKER_TOKEN; do
   if ! grep -q "^$k=" local/.state/keys; then
     echo "$k=$(openssl rand -hex 32)" >> local/.state/keys
   fi
@@ -51,8 +71,11 @@ source local/.state/keys
 export LIBRECHAT_MODEL="${LIBRECHAT_MODEL:-gpt-4o-mini}"
 if ! [[ "$LIBRECHAT_MODEL" =~ ^[a-zA-Z0-9_][a-zA-Z0-9_.:/@-]{0,255}$ ]] ||
    [[ "$LIBRECHAT_MODEL" == *://* || "$LIBRECHAT_MODEL" == *..* ]]; then
-  echo "Invalid LibreChat model alias" >&2
+  echo "Invalid Chat model alias" >&2
   exit 1
+fi
+if [[ "${MOCK_LDAP:-false}" == true ]]; then
+  source mock/litellm-env.sh
 fi
 # Keep credentials out of the rendered, container-readable YAML.
 export LITELLM_BASE_URL="${LITELLM_BASE_URL:-${LITELLM_URL:-https://litellm.invalid/v1}}"
@@ -63,12 +86,42 @@ if ! [[ "$LITELLM_BASE_URL" =~ ^https?://[A-Za-z0-9.-]+(:[0-9]+)?(/[A-Za-z0-9._~
 fi
 sed -e "s|__JARVIS_MODEL__|$LIBRECHAT_MODEL|g" -e "s|__JARVIS_LITELLM_BASE__|$LITELLM_BASE_URL|g" local/librechat.yaml > local/.state/librechat.yaml
 chmod 644 local/.state/librechat.yaml
+files=(-f compose.yaml)
+builds=(be fe jibre slack jabber mattermost)
+if [[ "${MOCK_LDAP:-false}" == true ]]; then
+  if [[ "$JARVIS_ISSUER" != https://oidcmock.dev || "$JARVIS_BROWSER_HOST" != localhost ]]; then
+    echo "Mock LDAP requires localhost and no custom issuer" >&2
+    exit 1
+  fi
+  export JARVIS_ISSUER=http://dex.localhost:8080/mock/dex
+  export JARVIS_CLIENT=jarvis-local JARVIS_SECRET="$MOCK_DEX_SECRET"
+  CHAT_DB=$(python3 local/oidc.py)
+  mkdir -p local/data
+  (umask 022; mkdir -p local/data/{mongo,mongo-config,ldap,trust,dex,redis,elastic,postgres,librechat/{uploads,images},mattermost/{config,data,logs,plugins,client-plugins}})
+  files+=(-f mock/gs.compose.yaml)
+  builds+=(mock-ldap ldap-ui gs librechat)
+elif [[ -n "$(docker ps -aq --filter label=com.docker.compose.project=jarvis --filter label=com.docker.compose.service=gs)" ]]; then
+  # An older mock may predate the proxy secrets. Stop never creates services.
+  MOCK_PROXY_SECRET=unused MOCK_PROXY_SALT=unused MOCK_PROXY_DB_PASSWORD=unused \
+    docker compose --env-file local/.state/browser.env --env-file local/.state/keys -f compose.yaml -f mock/gs.compose.yaml stop mock-litellm mock-litellm-db gs dex dex-profile mock-ldap ldap-ui mock-mattermost mock-postgres
+fi
+if [[ -n "${SITE_BRANDING_DIR:-}" ]]; then
+  export SITE_BRANDING_DIR
+  files+=(-f compose.branding.yaml)
+fi
 compose_local() {
-  docker compose --env-file local/.state/browser.env --env-file local/.state/keys "$@"
+  docker compose --env-file local/.state/browser.env --env-file local/.state/keys "${files[@]}" "$@"
 }
-compose_local build be fe jibre slack jabber mattermost
+compose_local build "${builds[@]}"
 compose_local up -d mongo
 compose_local run --rm --no-deps -T mongo-init
-if [ -n "${DIRECTORY_URL:-}" ]; then export SCIM_MANAGED=true; fi
 compose_local up -d "$@"
-printf 'Jarvis     http://%s:8080/\nLibreChat  http://%s:8080/chat/\n' "$JARVIS_BROWSER_HOST" "$JARVIS_BROWSER_HOST"
+if [[ "${MOCK_LDAP:-false}" == true && "$#" == 0 ]]; then
+  if [[ ! -f local/data/.connected ]]; then
+    python3 mock/connect.py
+    touch local/data/.connected
+  fi
+  printf 'LiteLLM    http://localhost:4000/ui/\n'
+  printf 'LDAP       http://localhost:8080/mock/ldap/\nMattermost http://localhost:8080/mock/mattermost/\n'
+fi
+printf 'Workspace  http://%s:8080/\nChat       http://%s:8080/chat/\n' "$JARVIS_BROWSER_HOST" "$JARVIS_BROWSER_HOST"

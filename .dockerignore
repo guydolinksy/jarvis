@@ -1,0 +1,7 @@
+.git
+com/
+local/.state/
+local/data/
+.env
+.venv/
+**/__pycache__/

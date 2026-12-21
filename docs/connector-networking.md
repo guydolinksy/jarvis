@@ -4,6 +4,6 @@ Leave `workerUrl` empty for direct HTTP to the private Jarvis Service. Helm supp
 
 [Local Compose](../local/README.md#internal-service-urls) supplies its private gateway URL and the backend’s private service URLs. Each endpoint uses its configured scheme. No connector needs the browser hostname or credentials for another connector.
 
-Set `network.httpsTo.<workload>` to a list of Kubernetes NetworkPolicy peers for the generated HTTPS rule. Include the gateway only for an HTTPS override, Slack or Mattermost API destinations for their workers and the SCIM endpoint for onboarding. Set `network.xmppTo` to Cisco peers. Empty or omitted lists leave destinations unrestricted on those ports. For a nonstandard gateway port, use `workloads.<connector>.additionalEgress` scoped to the gateway on each enabled connector. A `network.egressByComponent` entry replaces all generated rules for that workload, including DNS and database access.
+Set `network.httpsTo.<workload>` to a list of Kubernetes NetworkPolicy peers for the generated HTTPS rule. Include the gateway only for an HTTPS override and Slack or Mattermost API destinations for their workers. Set `network.xmppTo` to Cisco peers. Empty or omitted lists leave destinations unrestricted on those ports. For a nonstandard gateway port, use `workloads.<connector>.additionalEgress` scoped to the gateway on each enabled connector. A `network.egressByComponent` entry replaces all generated rules for that workload, including DNS and database access.
 
 [Back to the deployment overview](../README.md#deployment)

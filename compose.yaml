@@ -50,24 +50,30 @@ services:
     image: redis:7-alpine
     volumes: [redis:/data]
   jibre:
-    build: ./jibre
+    build:
+      context: ./jibre
+      additional_contexts:
+        common: ./common
     image: jarvis-jibre:local
     restart: on-failure:5
-    networks: [jibre_service, jibre_db]
+    networks: [jibre_service, jibre_db, librechat_api]
     depends_on:
       mongo-init: {condition: service_completed_successfully}
     environment:
+      LIBRECHAT_API_URL: http://librechat:3091
       MONGO_URI: &libre_mongo mongodb://mongo:27017/${CHAT_DB:-librechat_mock}?replicaSet=rs0
       JIBRE_TOKEN: ${JIBRE_TOKEN:?Run local/start.sh}
   be:
     <<: *backend
-    build: ./be
+    build:
+      context: ./be
+      additional_contexts:
+        common: ./common
     networks: [default, jabber_service, jibre_service, librechat_api]
     environment:
       <<: [*settings, *chat_transport]
       LIBRECHAT_INTERNAL_URL: http://librechat:3080
       OIDC_ISSUER: ${JARVIS_ISSUER:-https://oidcmock.dev}
-      SCIM_MANAGED: ${SCIM_MANAGED:-false}
       OIDC_CLIENT_ID: ${JARVIS_CLIENT:-jarvis-local}
       OIDC_CLIENT_SECRET: ${JARVIS_SECRET:-test-client-secret}
       JARVIS_MCP_TOKEN: ${JARVIS_MCP_TOKEN}
@@ -100,6 +106,7 @@ services:
     ports:
       - "127.0.0.1:8080:80"
     volumes:
+      - ./local/.state/chat.webmanifest:/etc/nginx/chat.webmanifest:ro
       - ./local/default.conf:/etc/nginx/templates/default.conf.template:ro
   librechat:
     networks: [librechat_api, librechat_web, librechat_data]
@@ -111,6 +118,8 @@ services:
       gateway: {condition: service_started}
     environment:
       HOST: 0.0.0.0
+      APP_TITLE: "${CHAT_SITE_TITLE:-Chat | Management}"
+      CUSTOM_FOOTER: "Chat"
       MONGO_URI: *libre_mongo
       REDIS_URI: redis://redis:6379
       USE_REDIS: "true"
@@ -160,9 +169,7 @@ services:
       OIDC_ISSUER: ${JARVIS_ISSUER:-https://oidcmock.dev}
       LIBRECHAT_MONGO_URL: *libre_mongo
       LIBRECHAT_MODEL: ${LIBRECHAT_MODEL:-gpt-4o-mini}
-      LIBRECHAT_ENDPOINT: JarvisLiteLLM
-      DIRECTORY_URL: ${DIRECTORY_URL:-}
-      DIRECTORY_TOKEN: ${DIRECTORY_TOKEN:-}
+      LIBRECHAT_ENDPOINT: LiteLLM
   slack:
     build: ./slack
     image: jarvis-slack:local
@@ -186,6 +193,7 @@ services:
       <<: *connector_transport
       JABBER_MCP_TOKEN: ${JABBER_MCP_TOKEN:?Run local/start.sh}
       JABBER_CONFIG_TOKEN: ${JABBER_CONFIG_TOKEN:?Run local/start.sh}
+      JABBER_SEARCH_JID: ${JABBER_SEARCH_JID:-}
       JABBER_MUC_DOMAINS: ${JABBER_MUC_DOMAINS:-}
   mattermost:
     build: ./mattermost

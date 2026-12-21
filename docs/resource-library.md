@@ -4,7 +4,7 @@ An administrator publishes a skill, agent or prompt template in Jarvis and selec
 
 ## Who can see an item?
 
-The catalog checks the signed-in user’s current groups at the issuer’s UserInfo endpoint. UserInfo must use the same literal top-level membership key as the ID token (`OIDC_GROUPS_CLAIM`, default `groups`). The returned subject must match the Jarvis session. An enabled item appears if at least one of its audience IDs exactly matches a current group ID. Use the IDs returned in the provider’s `groups` claim. Display names or SCIM IDs work only if they are the same values.
+The catalog checks the signed-in user’s current groups at the issuer’s UserInfo endpoint. UserInfo must use the same literal top-level membership key as the ID token (`OIDC_GROUPS_CLAIM`, default `groups`). The returned subject must match the Jarvis session. An enabled item appears if at least one of its audience IDs exactly matches a current group ID. Use the IDs returned in the provider’s `groups` claim. Display names work only if they are the same values.
 
 Jarvis repeats this lookup when opening or pulling an item, even if the user already saw it in the list. For example, if a user leaves the only matching group after opening a preview, the next pull is denied. Anyone who already pulled a copy keeps it. Editing, disabling or deleting the original leaves independent copies unchanged.
 

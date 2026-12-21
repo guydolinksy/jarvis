@@ -1,0 +1,183 @@
+services:
+  mock-litellm-db:
+    image: postgres:16-alpine
+    networks: [proxy_db]
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: litellm
+      POSTGRES_USER: litellm
+      POSTGRES_PASSWORD: ${MOCK_PROXY_DB_PASSWORD:?Use local/start.sh}
+    volumes: [./local/data/litellm:/var/lib/postgresql/data]
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "litellm"]
+      interval: 3s
+      retries: 20
+  mock-litellm:
+    image: ghcr.io/berriai/litellm:v1.111.0
+    networks: [proxy_db, proxy_api]
+    ports: ["127.0.0.1:4000:4000"]
+    restart: unless-stopped
+    depends_on:
+      mock-litellm-db: {condition: service_healthy}
+    command: ["--config", "/app/mock.yaml", "--port", "4000"]
+    volumes: [./mock/litellm.yaml:/app/mock.yaml:ro]
+    environment:
+      DATABASE_URL: postgresql://litellm:${MOCK_PROXY_DB_PASSWORD}@mock-litellm-db:5432/litellm
+      LITELLM_MASTER_KEY: sk-${MOCK_PROXY_SECRET:?Use local/start.sh}
+      LITELLM_SALT_KEY: sk-${MOCK_PROXY_SALT:?Use local/start.sh}
+      UI_USERNAME: admin
+      UI_PASSWORD: admin
+      MOCK_MODEL: ${LIBRECHAT_MODEL:-gpt-4o-mini}
+      MOCK_PROVIDER_MODEL: openai/${LIBRECHAT_MODEL:-gpt-4o-mini}
+      OPENAI_API_KEY: ${OPENAI_API_KEY:-}
+      LITELLM_TELEMETRY: "False"
+  mock-ldap:
+    image: jarvis-mock-ldap:local
+    build: ./mock/ldap
+    networks: [mock]
+    environment:
+      LDAP_BIND_PASSWORD: ${MOCK_LDAP_PASSWORD:?Use local/start.sh}
+      MOCK_USER_PASSWORD: ${MOCK_USER_PASSWORD:?Use local/start.sh}
+      MOCK_READER_PASSWORD: ${MOCK_READER_PASSWORD:?Use local/start.sh}
+    volumes: [./local/data/ldap:/data, ./local/data/trust:/trust]
+    healthcheck:
+      test: ["CMD", "env", "LDAPTLS_CACERT=/trust/ldap.pem", "ldapwhoami", "-x", "-H", "ldaps://mock-ldap", "-D", "cn=admin,dc=jarvis,dc=test", "-y", "/data/bind"]
+      interval: 5s
+      timeout: 4s
+      retries: 10
+  gs:
+    image: jarvis-gs:local
+    build:
+      context: .
+      dockerfile: gs/Dockerfile
+    command: [python, -m, gs.loop]
+    restart: unless-stopped
+    networks: [default, mock]
+    depends_on:
+      mock-ldap: {condition: service_healthy}
+      mongo-init: {condition: service_completed_successfully}
+    volumes: [./local/data/trust:/trust:ro]
+    environment:
+      MONGO_URL: mongodb://mongo:27017/jarvis?replicaSet=rs0
+      ENCRYPTION_KEY: ${ENCRYPTION_KEY:?Run local/start.sh}
+      OIDC_ISSUER: http://dex.localhost:8080/mock/dex
+      DEX_CONNECTOR_ID: ldap
+      GS_PROVIDER: ldap
+      GS_INTERVAL: ${GS_INTERVAL:-30}
+      GS_CA_FILE: /trust/ldap.pem
+      LDAP_URL: ldaps://mock-ldap:636
+      LDAP_BIND_DN: cn=reader,dc=jarvis,dc=test
+      LDAP_BIND_PASSWORD: ${MOCK_READER_PASSWORD:?Use local/start.sh}
+      LDAP_BASE_DN: ou=people,dc=jarvis,dc=test
+      LDAP_USER_FILTER: '(&(objectClass=inetOrgPerson)(memberOf=cn={group},ou=groups,dc=jarvis,dc=test))'
+      LDAP_SUBJECT_ATTR: uid
+      LDAP_NAME_ATTR: cn
+  be:
+    networks: [mock]
+    environment:
+      MATTERMOST_URL: http://mock-mattermost:8065/mock/mattermost
+      GS_ENABLED: "true"
+  onboarding:
+    environment:
+      GS_ENABLED: "true"
+      DIRECTORY_INTERVAL: "10"
+  mongo:
+    volumes: [./local/data/mongo:/data/db, ./local/data/mongo-config:/data/configdb]
+  redis:
+    volumes: [./local/data/redis:/data]
+  elastic:
+    volumes: [./local/data/elastic:/usr/share/elasticsearch/data]
+  librechat:
+    image: jarvis-mock-librechat:local
+    build: ./mock/librechat
+    networks: [mock, proxy_api]
+    environment:
+      OPENID_SCOPE: openid profile email groups
+    volumes:
+      - ./local/data/librechat/uploads:/app/uploads
+      - ./local/data/librechat/images:/app/client/public/images
+  gateway:
+    networks:
+      mock:
+        aliases: [dex.localhost]
+    volumes: [./mock/routes.conf:/etc/nginx/mock.d/routes.conf:ro]
+  dex:
+    image: ghcr.io/dexidp/dex:v2.42.0
+    command: [dex, serve, /etc/dex/ldap.yaml]
+    networks: [mock]
+    depends_on:
+      mock-ldap: {condition: service_healthy}
+    environment:
+      MOCK_READER_PASSWORD: ${MOCK_READER_PASSWORD}
+      MM_DEX_SECRET: ${MM_DEX_SECRET}
+      DEX_CLIENT_SECRET: ${JARVIS_SECRET:?Use local/start.sh}
+    volumes:
+      - ./mock/dex.yaml:/etc/dex/ldap.yaml:ro
+      - ./local/data/dex:/data
+      - ./local/data/trust:/trust:ro
+  ldap-ui:
+    image: jarvis-ldap-ui:local
+    build: ./mock/ldap-ui
+    networks: [mock]
+    depends_on:
+      mock-ldap: {condition: service_healthy}
+    volumes: [./local/data/trust:/trust:ro]
+  dex-profile:
+    image: python:3.13-slim
+    networks: [mock]
+    user: "10001:10001"
+    read_only: true
+    command: [python, -B, /profile.py]
+    volumes: [./mock/profile.py:/profile.py:ro]
+  mock-postgres:
+    image: postgres:16-alpine
+    networks: [mock]
+    environment:
+      POSTGRES_DB: mattermost
+      POSTGRES_USER: mattermost
+      POSTGRES_PASSWORD: ${MOCK_DB_PASSWORD:?Use local/start.sh}
+    volumes: [./local/data/postgres:/var/lib/postgresql/data]
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "mattermost"]
+      interval: 5s
+      retries: 15
+  mock-mattermost:
+    image: mattermost/mattermost-team-edition:10.11
+    platform: linux/amd64
+    networks: [mock]
+    depends_on:
+      dex-profile: {condition: service_started}
+      mock-postgres: {condition: service_healthy}
+    environment:
+      MM_GITLABSETTINGS_ENABLE: "true"
+      MM_GITLABSETTINGS_ID: mattermost-local
+      MM_GITLABSETTINGS_SECRET: ${MM_DEX_SECRET:?Use local/start.sh}
+      MM_GITLABSETTINGS_SCOPE: read_user
+      MM_GITLABSETTINGS_AUTHENDPOINT: http://localhost:8080/mock/oauth/authorize
+      MM_GITLABSETTINGS_TOKENENDPOINT: http://dex:5556/mock/dex/token
+      MM_GITLABSETTINGS_USERAPIENDPOINT: http://dex-profile:8000/user
+      MM_GITLABSETTINGS_BUTTONTEXT: Sign in with Dex
+      MM_SERVICESETTINGS_ALLOWEDUNTRUSTEDINTERNALCONNECTIONS: "dex dex-profile"
+      MM_SERVICESETTINGS_SITEURL: http://localhost:8080/mock/mattermost
+      MM_SERVICESETTINGS_ENABLEUSERACCESSTOKENS: "true"
+      MM_TEAMSETTINGS_ENABLEOPENSERVER: "true"
+      MM_SERVICESETTINGS_ENABLELOCALMODE: "true"
+      MM_SQLSETTINGS_DRIVERNAME: postgres
+      MM_SQLSETTINGS_DATASOURCE: postgres://mattermost:${MOCK_DB_PASSWORD}@mock-postgres:5432/mattermost?sslmode=disable
+      MM_LOGSETTINGS_ENABLEFILE: "false"
+      MM_LOGSETTINGS_ENABLEDIAGNOSTICS: "false"
+      MM_PLUGINSETTINGS_ENABLE: "false"
+      MM_PRIVACYSETTINGS_SHOWEMAILADDRESS: "true"
+      MM_EMAILSETTINGS_SENDEMAILNOTIFICATIONS: "false"
+    volumes:
+      - ./local/data/mattermost/config:/mattermost/config
+      - ./local/data/mattermost/data:/mattermost/data
+      - ./local/data/mattermost/logs:/mattermost/logs
+      - ./local/data/mattermost/plugins:/mattermost/plugins
+      - ./local/data/mattermost/client-plugins:/mattermost/client/plugins
+  mattermost:
+    networks: [mock]
+networks:
+  proxy_api: {}
+  proxy_db: {internal: true}
+  mock: {internal: true}

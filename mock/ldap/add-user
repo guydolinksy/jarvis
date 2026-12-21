@@ -1,0 +1,29 @@
+#!/bin/sh
+set -eu
+[ "$#" -ge 2 ] || { echo 'Usage: add-user SUBJECT /group [/other-group ...]' >&2; exit 2; }
+uid=$1
+shift
+case "$uid" in ''|*[!A-Za-z0-9._-]*) exit 2;; esac
+for group do
+  case "$group" in ''|*[!A-Za-z0-9._/-]*) exit 2;; esac
+done
+export LDAPTLS_CACERT=/trust/ldap.pem
+dn="uid=$uid,ou=people,dc=jarvis,dc=test"
+admin='cn=admin,dc=jarvis,dc=test'
+ldapadd -x -H ldaps://mock-ldap -D "$admin" -y /data/bind <<LDIF
+dn: $dn
+objectClass: inetOrgPerson
+uid: $uid
+cn: $uid
+sn: $uid
+mail: $uid@example.test
+userPassword: $(slappasswd -T "${PASSWORD_FILE:-/data/demo-password}")
+LDIF
+for group do
+  ldapmodify -x -H ldaps://mock-ldap -D "$admin" -y /data/bind <<LDIF
+dn: cn=$group,ou=groups,dc=jarvis,dc=test
+changetype: modify
+add: member
+member: $dn
+LDIF
+done

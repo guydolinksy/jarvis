@@ -1,0 +1,18 @@
+services:
+  fe:
+    volumes:
+      - type: bind
+        source: ${SITE_BRANDING_DIR:?Provide the site branding directory}/site.json
+        target: /srv/jarvis/branding/site.json
+        read_only: true
+        bind: {create_host_path: false}
+      - type: bind
+        source: ${SITE_BRANDING_DIR}/logo.svg
+        target: /srv/jarvis/branding/logo.svg
+        read_only: true
+        bind: {create_host_path: false}
+      - type: bind
+        source: ${SITE_BRANDING_DIR}/favicon.svg
+        target: /srv/jarvis/branding/favicon.svg
+        read_only: true
+        bind: {create_host_path: false}

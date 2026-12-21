@@ -2,15 +2,26 @@
 
 Enable the desired connectors via `slack.enabled`, `mattermost.enabled` and `jabber.enabled`. All default off. Keep the onboarding worker running for directory refresh and queued delivery. Receiving invited chats, sending an admin-requested onboarding DM and importing personal history are independent capabilities. See the connector guides for available channel types and permissions. Slack DM scopes alone are insufficient for groups.
 
-Use the same OIDC issuer for Jarvis, LibreChat and the connected platforms. Configure the shared registration once in the LibreChat Secret. The directory must supply SCIM `externalId` equal to the immutable OIDC `sub`. Configure integrations in Jarvis via `/api/v1/settings/{platform}`. Set `enabled` and opt into `receive_enabled` separately. Administrators configure the service account once. No per-user mapping is required.
+Use the same OIDC issuer for Jarvis, LibreChat and the connected platforms. Configure the shared registration once in the LibreChat Secret. Configure integrations in Jarvis via `/api/v1/settings/{platform}`. Set `enabled` and opt into `receive_enabled` separately. Administrators configure the service account once. No per-user mapping is required.
 
 | Platform | Dedicated service settings | Trusted instance and sender ID |
 | --- | --- | --- |
-| slack | team_id, user_id, token with `im:read` and `im:history` | Workspace team_id and stable Slack user ID |
+| slack | team_id, user_id, token with `im:read`, `im:history`, `users:read` and `users:read.email` | Workspace team_id and stable Slack user ID |
 | mattermost | base_url matching MATTERMOST_URL, user_id, token | HTTP or HTTPS base_url and stable Mattermost user ID |
-| jabber | host, jid, password, allowed_recipients for outbound sends | Lowercase Cisco host and bare sender JID |
+| jabber | host, jid, password, JABBER_SEARCH_JID for directory lookup, allowed_recipients for outbound sends | Lowercase Cisco host and bare sender JID |
 
-Leave `identity_claim` empty for SCIM `ims` entries shaped like `{"type":"slack","instance":"<team_id>","value":"<user_id>"}`. Alternatively name a signed claim containing `{"instance":"<instance>","id":"<sender_id>"}`. BE resolves the issuer and subject from trusted identity data. Email, display names and message metadata cannot establish ownership. Missing, stale or ambiguous membership or identity must block routing.
+GS discovers directory users and their monitored memberships. It does not
+resolve or publish platform account IDs. Each connector checks its own
+instance for an unambiguous, trusted identity match in both directions.
+BE supplies unique trusted directory email addresses over the internal API.
+Each connector posts a short-lived snapshot of verified native IDs to
+`/api/v1/internal/{platform}/identities` for its instance and service account.
+Resolve incoming senders and group members before forwarding the event.
+For an invitation, resolve the intended user to a platform account and
+open a direct channel even if the person has never contacted Jarvis.
+Reject ambiguous or stale matches. Display names and message text are
+insufficient evidence. BE enforces organization, issuer, enrollment and
+conversation access independently of platform lookup.
 
 ## Discovery and settings
 
@@ -36,7 +47,7 @@ For example, if two members enable a room and a third disables it, a message fro
 
 The onboarding worker verifies each recipient’s active identity, membership, chat setting and conversation ownership. It reserves a conversation when needed and freezes the parent message ID and deterministic user message ID. An empty chat uses the all-zero parent UUID. Group text retains the original sender.
 
-For each authorized request the worker obtains a short-lived, single-use token from Jibre’s private `POST /v1/token` endpoint with purpose `chat`. It sends the turn to LibreChat’s private `POST /api/agents/chat/JarvisLiteLLM` handler. LibreChat writes both turns using the owner’s history, prompt, personal credential and restricted `jarvis-inbound` MCP tools. Keep responses in LibreChat.
+For each authorized request the worker obtains a short-lived, single-use token from Jibre’s private `POST /v1/token` endpoint with purpose `chat`. It sends the turn to LibreChat’s private `POST /api/agents/chat/LiteLLM` handler. LibreChat writes both turns using the owner’s history, prompt, personal credential and restricted `workspace-inbound` MCP tools. Keep responses in LibreChat.
 
 Reconcile uncertain execution against the persisted user turn and its assistant reply. A token receipt alone does not prove delivery. Hold conflicting histories for review and never silently rebase a turn or repeat uncertain tool calls.
 
