@@ -1,11 +1,8 @@
-/com/*
-!/com/post.py
-!/com/watch.py
-!/com/dispatch.py
+/com/
 /ci/.release-lock/
 .DS_Store
 __pycache__/
 .env
-/local/.state/
+/local/
 
 /.idea/
