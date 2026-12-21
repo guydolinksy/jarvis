@@ -5,7 +5,7 @@
 {{- end }}
 {{- end }}
 {{- if eq (int .Values.librechat.service.containerPort) 3091 }}
-{{- fail "LibreChat UI must use a separate port from its private API" }}
+{{- fail "Chat UI must use a separate port from its private API" }}
 {{- end }}
 apiVersion: v1
 kind: ConfigMap
@@ -14,6 +14,9 @@ metadata:
   name: {{ required "Preserve the jibre-auth ConfigMap volume in librechat.volumes" $auth.name | quote }}
 data:
   jibre-auth.cjs: |
+    'use strict';
+    process.env.APP_TITLE = {{ printf "Chat | %s" (trim .Values.branding.title) | mustToJson }};
+    process.env.CUSTOM_FOOTER = 'Chat';
     {{- required "Use the packaged chart or supply --set-file jibreAuthSource=jibre/jibre-auth.cjs" (default .Values.jibreAuthSource (.Files.Get "files/jibre-auth.cjs")) | nindent 4 }}
 ---
 apiVersion: v1

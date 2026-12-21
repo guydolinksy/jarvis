@@ -1,0 +1,3 @@
+{{- if .Values.gs.enabled }}
+{{- include "jarvis.gs.cronjob" . }}
+{{- end }}

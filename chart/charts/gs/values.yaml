@@ -1,0 +1,28 @@
+image:
+  repository: jarvis-gs
+  tag: "0.1.0"
+enabled: false
+schedule: "*/5 * * * *"
+ttlSeconds: 900
+activeDeadlineSeconds: 600
+provider: ""
+orgId: "default"
+# Only MONGO_URL and ENCRYPTION_KEY are read from this Secret.
+databaseSecret: jarvis-gs-db
+directorySecret: jarvis-gs
+# Optional NetworkPolicy peers. Empty lists allow the corresponding port to any peer.
+mongoTo: []
+directoryTo: []
+caSecret: ""
+groupMap: {}
+keycloak:
+  url: ""
+  realm: ""
+  clientId: ""
+ldap:
+  url: ""
+  baseDN: ""
+  userFilter: "(&(objectClass=person)(memberOf={group}))"
+  subjectAttribute: uid
+  nameAttribute: displayName
+  dexConnectorId: ""

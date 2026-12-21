@@ -1,0 +1,22 @@
+{{- $site := .Values.branding }}
+{{- range $key := list "name" "title" }}
+{{- $value := index $site $key }}
+{{- if or (not (kindIs "string" $value)) (empty (trim $value)) }}
+{{- fail (printf "Set branding.%s to a nonblank string" $key) }}
+{{- end }}
+{{- end }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ .Release.Name }}-fe-branding
+  namespace: {{ .Release.Namespace | quote }}
+data:
+  nginx.conf: |
+    {{- tpl (.Files.Get "files/chat-nginx.conf") . | nindent 4 }}
+  manifest.webmanifest: {{ dict "name" $site.name "short_name" $site.name "start_url" "/chat/" "scope" "/chat/" "display" "standalone" "icons" (list (dict "src" "/branding/favicon.svg" "sizes" "any" "type" "image/svg+xml")) | mustToJson | quote }}
+  site.json: {{ dict "name" $site.name "title" $site.title | mustToJson | quote }}
+  {{- range $key := list "logo" "favicon" }}
+  {{- with index $site $key }}
+  {{ $key }}.svg: {{ . | quote }}
+  {{- end }}
+  {{- end }}

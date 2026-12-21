@@ -5,11 +5,12 @@ oidc:
   adminGroup: ""
   # OIDC_GROUPS_CLAIM for BE and onboarding. Dots are literal, not nested paths.
   groupsClaim: groups
-  scimManaged: false
   issuerKey: OPENID_ISSUER
   clientIdKey: OPENID_CLIENT_ID
   clientSecretKey: OPENID_CLIENT_SECRET
 # One release per namespace. Override hosts, image prefix and Secret names per site.
+gs:
+  enabled: false
 slack:
   enabled: false
 jabber:
@@ -19,6 +20,12 @@ mattermost:
 imagePullSecrets: []
 imagePullPolicy: IfNotPresent
 publicUrl: ""
+# Public files served under /branding/. Supply trusted SVG content with --set-file.
+branding:
+  name: Assistant
+  title: Management
+  logo: ""
+  favicon: ""
 # Empty origins use private HTTP Services. Override with HTTP or HTTPS origins.
 ingestUrl: ""
 workerUrl: ""
@@ -51,7 +58,7 @@ ingress:
   paths:
     - {component: be, path: /api, pathType: Prefix}
     - {component: fe, path: /, pathType: Prefix}
-  host: jarvis.example.org
+  host: management.example.org
   className: ""
   tlsSecret: jarvis-tls
   annotations: {}
@@ -66,6 +73,7 @@ network:
     http: 80
     https: 443
     mongo: 27017
+    ldaps: 636
     xmpp: 5222
     redis: 6379
     elastic: 9200
@@ -190,16 +198,9 @@ librechat:
   meilisearch: {enabled: false}
   librechat-rag-api: {enabled: false}
   channelGateway: {enabled: false}
+  # The frontend proxies /chat/ and serves shared site branding.
   ingress:
-    enabled: true
-    className: ""
-    annotations: {}
-    hosts:
-      - host: chat.example.org
-        paths: [{path: /, pathType: Prefix}]
-    tls:
-      - secretName: jarvis-chat-tls
-        hosts: [chat.example.org]
+    enabled: false
   librechat:
     injectBundledCredentials: {mongodb: false, redis: false}
     imageVolume:
@@ -212,8 +213,8 @@ librechat:
       OPENID_CALLBACK_URL: /oauth/openid/callback
       OPENID_USE_PKCE: "true"
       NODE_OPTIONS: "--require=/app/api/jibre-auth.cjs"
-      DOMAIN_CLIENT: https://chat.example.org
-      DOMAIN_SERVER: https://chat.example.org
+      DOMAIN_CLIENT: https://management.example.org/chat
+      DOMAIN_SERVER: https://management.example.org/chat
       USE_REDIS: "true"
       USE_REDIS_STREAMS: "true"
       ALLOW_EMAIL_LOGIN: "false"

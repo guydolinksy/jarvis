@@ -17,6 +17,9 @@
 {{- $workloads := dict "jibre" .Values.workloads.jibre }}
 {{- if .Values.network.enabled }}
 {{- $workloads = merge (dict "librechat" (dict "port" .Values.librechat.service.containerPort)) (deepCopy .Values.workloads) }}
+{{- if .Values.gs.enabled }}
+{{- $_ := set $workloads "gs" (dict) }}
+{{- end }}
 {{- end }}
 {{- range $component, $w := $workloads }}
 {{- if or (not (has $component (list "slack" "jabber" "mattermost"))) (get (default dict (index $.Values $component)) "enabled") }}
@@ -34,7 +37,13 @@ spec:
   policyTypes: [Ingress, Egress]
   {{- if $w.port }}
   ingress:
-    {{- if has $component (list "jabber" "jibre") }}
+    {{- if eq $component "librechat" }}
+    - from:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/instance: {{ $.Release.Name }}
+              jarvis.io/component: fe
+    {{- else if has $component (list "jabber" "jibre") }}
     - from:
         - podSelector:
             matchLabels:
@@ -72,7 +81,7 @@ spec:
             matchLabels:
               app.kubernetes.io/instance: {{ $.Release.Name }}
             matchExpressions:
-              - {key: jarvis.io/component, operator: In, values: [be, onboarding]}
+              - {key: jarvis.io/component, operator: In, values: [be, onboarding, jibre]}
       ports: [{protocol: TCP, port: 3091}]
     {{- end }}
   {{- else }}
@@ -81,13 +90,31 @@ spec:
   {{- if hasKey $.Values.network.egressByComponent $component }}
   egress: {{ toJson (index $.Values.network.egressByComponent $component) }}
   {{- else if eq $component "fe" }}
-  egress: []
+  egress:
+    - ports:
+        - {protocol: UDP, port: {{ $ports.dns }}}
+        - {protocol: TCP, port: {{ $ports.dns }}}
+    - to:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/instance: {{ $.Release.Name }}
+              jarvis.io/component: librechat
+      ports: [{protocol: TCP, port: {{ $.Values.librechat.service.containerPort }}}]
   {{- else }}
   egress:
     - ports:
         - {protocol: UDP, port: {{ $ports.dns }}}
         - {protocol: TCP, port: {{ $ports.dns }}}
-    {{- if ne $component "jibre" }}
+    {{- if eq $component "gs" }}
+    - ports: [{protocol: TCP, port: {{ $ports.mongo }}}]
+      {{- with $.Values.gs.mongoTo }}
+      to: {{ toJson . }}
+      {{- end }}
+    - ports: [{protocol: TCP, port: {{ ternary $ports.ldaps $ports.https (eq $.Values.gs.provider "ldap") }}}]
+      {{- with $.Values.gs.directoryTo }}
+      to: {{ toJson . }}
+      {{- end }}
+    {{- else if ne $component "jibre" }}
     - ports:
         - {protocol: TCP, port: {{ $ports.http }}}
         - {protocol: TCP, port: {{ $ports.https }}}
@@ -126,7 +153,7 @@ spec:
               jarvis.io/component: be
       ports: [{protocol: TCP, port: {{ $.Values.workloads.be.port }}}]
     {{- end }}
-    {{- if has $component (list "be" "onboarding") }}
+    {{- if has $component (list "be" "onboarding" "jibre") }}
     - to:
         - podSelector:
             matchLabels:
@@ -137,6 +164,8 @@ spec:
         {{- if eq $component "be" }}
         - {protocol: TCP, port: {{ $.Values.librechat.service.containerPort }}}
         {{- end }}
+    {{- end }}
+    {{- if has $component (list "be" "onboarding") }}
     - to:
         - podSelector:
             matchLabels:
@@ -152,7 +181,7 @@ spec:
               jarvis.io/component: jabber
       ports: [{protocol: TCP, port: 8000}]
     {{- end }}
-    {{- if ne $component "jibre" }}
+    {{- if not (has $component (list "jibre" "gs")) }}
     {{- with $.Values.network.additionalEgress }}
     {{- toYaml . | nindent 4 }}
     {{- end }}

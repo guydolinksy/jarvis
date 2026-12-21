@@ -34,6 +34,8 @@
 {{- fail "Jibre service port must be an integer from 1 to 65535" }}
 {{- end }}
 {{- $_ := set $services "JIBRE_URL" (include "jarvis.backendTarget" (dict "url" $origins.jibre "origin" (printf "http://%s-jibre:%s" $.Release.Name $port))) }}
+{{- end }}
+{{- if has $component (list "be" "onboarding" "jibre") }}
 {{- $_ := set $services "LIBRECHAT_API_URL" (include "jarvis.backendTarget" (dict "url" $origins.librechatApi "origin" (printf "http://%s-librechat-api:3091" $.Release.Name))) }}
 {{- end }}
 {{- if eq $component "be" }}
@@ -63,7 +65,7 @@
 {{- end }}
 {{- if has $component (list "be" "onboarding") }}
 {{- $_ := set $env "LIBRECHAT_URL" $chat }}
-{{- $_ := set $env "SCIM_MANAGED" (toString $.Values.oidc.scimManaged) }}
+{{- $_ := set $env "GS_ENABLED" (toString $.Values.gs.enabled) }}
 {{- $group := $.Values.oidc.adminGroup }}
 {{- if or (not (kindIs "string" $group)) (empty (trim $group)) (ne $group (trim $group)) }}
 {{- fail "Set oidc.adminGroup to a nonempty group name without surrounding whitespace" }}
@@ -76,7 +78,7 @@
 {{- $_ := set $env "OIDC_GROUPS_CLAIM" $claim }}
 {{- end }}
 {{- if eq $component "onboarding" }}
-{{- $_ := set $env "LIBRECHAT_ENDPOINT" "JarvisLiteLLM" }}
+{{- $_ := set $env "LIBRECHAT_ENDPOINT" "LiteLLM" }}
 {{- $_ := set $env "LIBRECHAT_MODEL" (first (required "Set ownerLLM.models" $.Values.ownerLLM.models)) }}
 {{- end }}
 {{- if hasKey $env "LITELLM_MASTER_KEY" }}
@@ -112,6 +114,10 @@ spec:
   template:
     metadata:
       labels: {{ toJson $labels }}
+      {{- if eq $component "fe" }}
+      annotations:
+        checksum/branding: {{ include (print $.Template.BasePath "/branding.yaml") $ | sha256sum | quote }}
+      {{- end }}
     spec:
       serviceAccountName: {{ default $name $w.serviceAccountName }}
       automountServiceAccountToken: false
@@ -143,7 +149,7 @@ spec:
             {{- $_ := set $keys "OIDC_CLIENT_SECRET" $.Values.oidc.clientSecretKey }}
             {{- end }}
             {{- range $name, $key := $keys }}
-            {{- if hasKey $env $name }}{{ fail "Configure OIDC only in the shared LibreChat Secret" }}{{ end }}
+            {{- if hasKey $env $name }}{{ fail "Configure OIDC only in the shared Chat Secret" }}{{ end }}
             - name: {{ $name }}
               valueFrom:
                 secretKeyRef:
@@ -211,6 +217,18 @@ spec:
             initialDelaySeconds: {{ default $.Values.initialDelaySeconds $w.initialDelaySeconds }}
           {{- end }}
           volumeMounts:
+            {{- if eq $component "fe" }}
+            - {name: branding, mountPath: /etc/nginx/nginx.conf, subPath: nginx.conf, readOnly: true}
+            - {name: branding, mountPath: /srv/jarvis/branding/manifest.webmanifest, subPath: manifest.webmanifest, readOnly: true}
+            {{- range $file := list "site.json" "logo.svg" "favicon.svg" }}
+            {{- if or (eq $file "site.json") (index $.Values.branding (trimSuffix ".svg" $file)) }}
+            - name: branding
+              mountPath: /srv/jarvis/branding/{{ $file }}
+              subPath: {{ $file }}
+              readOnly: true
+            {{- end }}
+            {{- end }}
+            {{- end }}
             {{- with concat $.Values.extraVolumeMounts (default list $w.extraVolumeMounts) }}
             {{- toYaml . | nindent 12 }}
             {{- end }}
@@ -219,6 +237,11 @@ spec:
             - {name: ca, mountPath: {{ $.Values.elasticCA.mount | quote }}, readOnly: true}
             {{- end }}
       volumes:
+        {{- if eq $component "fe" }}
+        - name: branding
+          configMap:
+            name: {{ $.Release.Name }}-fe-branding
+        {{- end }}
         {{- with concat $.Values.extraVolumes (default list $w.extraVolumes) }}
         {{- toYaml . | nindent 8 }}
         {{- end }}

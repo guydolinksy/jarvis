@@ -13,12 +13,23 @@ oidc:
   # For oidcmock.dev set librechat.librechat.configEnv.OPENID_SCOPE to
   # "openid profile email" and include this group in admin users' tokens.
   adminGroup: jarvis-admins  # Exact membership only. Email is for profile use.
-  scimManaged: true  # Supply directory settings to onboarding.
 ownerLLM:
   baseURL: https://litellm.site.invalid/v1
   models: [gpt-4o-mini]  # Replace with approved LiteLLM aliases.
-publicUrl: https://jarvis.site.invalid
+# Send /chat and /branding to the frontend without stripping the prefix.
+# Set both chat domains below to publicUrl plus /chat. Register the callback
+# at /chat/oauth/openid/callback. Restart chat pods after branding changes
+# so the mounted startup configuration is refreshed.
+publicUrl: https://management.site.invalid
+# Navbar and browser title. Empty image overrides retain the frontend defaults.
+# Supply trusted static images with --set-file branding.logo=logo.svg,branding.favicon=favicon.svg
+branding:
+  name: Assistant
+  title: Management
 ingress:
+  # Site gateways must forward /api to the API, preserving the method and
+  # JSON confirmation body for DELETE /api/v1/overview/users/{uid}.
+  # Keep the Jibre cleanup endpoint private to the cluster.
   enabled: false
 network:
   ingressFrom:
@@ -34,6 +45,10 @@ externalElasticUrl: https://search.site.invalid:9200
 elasticCA:
   secret: search-ca
   key: ca.crt
+# Chat performs owner-scoped cleanup with its existing filesystem permissions.
+# All Chat replicas must share writable ReadWriteMany storage for /app/uploads
+# and /app/client/public/images. Keep both mounts exclusive to Chat.
+# Allow Jibre to reach the private Chat service on TCP 3091 in custom policies.
 librechat:
   image:
     registry: mirror.site.invalid
@@ -44,5 +59,13 @@ librechat:
     enabled: false
   librechat:
     configEnv:
-      DOMAIN_CLIENT: https://chat.site.invalid
-      DOMAIN_SERVER: https://chat.site.invalid
+      DOMAIN_CLIENT: https://management.site.invalid/chat
+      DOMAIN_SERVER: https://management.site.invalid/chat
+
+# Upgrade the backend, onboarding worker and LibreChat configuration together.
+# Remove former managed endpoint and MCP entries from custom site overlays.
+# The endpoint is now LiteLLM. MCP selectors are workspace and workspace-inbound.
+# Stored conversations, agents and per-user keys are not rewritten. Reconnect
+# each owner's key under LiteLLM through the normal credential flow and reselect
+# the new tools for affected agents. Start a new conversation if the old one
+# retains a retired selector. Keep history and credentials intact for rollback.
