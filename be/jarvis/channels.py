@@ -14,9 +14,11 @@ from pymongo import ReturnDocument
 from pymongo.errors import DuplicateKeyError
 from pymongo.write_concern import WriteConcern
 
+from jarvis_common.mongo import ChannelInbox, ChannelRoute, ChannelService, DMChannel, Invitation
+
 from .core import cfg, db, decrypt, digest, encrypt, events, mongo, now
-from .auth import admin, issuer_settings
-from .enrollment import active, activity
+from .auth import admin
+from .enrollment import active, activity, directory
 from . import invitations, invited, libre
 
 router = APIRouter()
@@ -30,7 +32,7 @@ class Strict(BaseModel):
 def conversation_prompt(defaults, uid=None):
     personal = db.user_prompts.find_one({'_id': uid, 'org': cfg.org_id}) if uid else None
     prompt = decrypt(personal['prompt'] if personal else defaults['prompt'])
-    prompt += ('\nUse jarvis MCP connect_platform to direct the user to secure setup. '
+    prompt += ('\nUse the connect_platform tool to direct the user to secure setup. '
                'Never request or process passwords, tokens or credentials in chat. '
                'Use mining_status and enqueue_mining only for the signed-in user. '
                'Jabber history is imported locally through Alfred. Never request its upload token. '
@@ -64,8 +66,8 @@ def dispatch_turn(chat, item, payload, route, lease):
         account = active(route['uid'])
         if not account or account['owner'] != owner:
             raise ValueError('Inactive owner')
-        defaults = dict(model=cfg.librechat_model, endpoint='JarvisLiteLLM', endpointType='custom',
-                        promptPrefix=conversation_prompt(account, route['uid']), mcpServers=['jarvis'])
+        defaults = dict(model=cfg.librechat_model, endpoint='LiteLLM', endpointType='custom',
+                        promptPrefix=conversation_prompt(account, route['uid']), mcpServers=['workspace'])
 
     def prepare(session):
         user = chat.users.find_one({'_id': ObjectId(owner), 'provider': 'openid'},
@@ -112,10 +114,10 @@ def dispatch_turn(chat, item, payload, route, lease):
             if cid == seed or not can_create:
                 raise ValueError('Mapped conversation deleted')
             instant = now()
-            chat.conversations.insert_one(dict(selector, **defaults, title='Jarvis · ' + item['platform'],
+            chat.conversations.insert_one(dict(selector, **defaults, title=item['platform'].capitalize() + ' conversation',
                 createdAt=instant, updatedAt=instant, isArchived=False, messages=[]), session=session)
             existing = defaults
-        if (existing.get('endpoint') != 'JarvisLiteLLM' or existing.get('endpointType') != 'custom'
+        if (existing.get('endpoint') != 'LiteLLM' or existing.get('endpointType') != 'custom'
                 or not existing.get('model') or not existing.get('promptPrefix')):
             raise TurnHeld
         messages = list(chat.messages.find(selector, {'messageId': 1, 'parentMessageId': 1},
@@ -149,7 +151,7 @@ def dispatch_turn(chat, item, payload, route, lease):
     ready = db.credential_sync.find_one({'_id': route['uid'], 'org': cfg.org_id,
         'status': 'ready', 'confirmed_until': {'$gt': now()}}, {'target': 1})
     if not ready or not ready.get('target') or decrypt(ready['target']) != {
-            'owner_id': owner, 'subject': subject}:
+            'owner_id': owner, 'subject': subject, 'endpoint': 'LiteLLM'}:
         raise TurnPending
     headers = libre.authorization(owner, subject, 'chat')
     # Recheck the current grant after the network round trip.
@@ -162,9 +164,9 @@ def dispatch_turn(chat, item, payload, route, lease):
         raise TurnPending
     body = dict(conversationId=cid, parentMessageId=parent, messageId=mid,
                 overrideUserMessageId=mid, clientRequestId=mid, text=text, sender='User',
-                isCreatedByUser=True, endpoint='JarvisLiteLLM', endpointType='custom',
+                isCreatedByUser=True, endpoint='LiteLLM', endpointType='custom',
                 model=conversation['model'], promptPrefix=conversation['promptPrefix'],
-                ephemeralAgent={'mcp': ['jarvis-inbound']}, clientTimestamp=now().isoformat())
+                ephemeralAgent={'mcp': ['workspace-inbound']}, clientTimestamp=now().isoformat())
     # A majority receipt precedes the single non-idempotent request. All later
     # attempts reconcile persisted owner-scoped messages, even after a timeout.
     saved = db.channel_inbox.with_options(write_concern=WriteConcern('majority')).update_one(
@@ -173,7 +175,7 @@ def dispatch_turn(chat, item, payload, route, lease):
                   'turn_hash': digest(owner, subject, cid, mid, parent, text)}})
     if not saved.matched_count:
         raise TurnPending
-    with httpx.stream('POST', cfg.librechat_api_url + '/api/agents/chat/JarvisLiteLLM',
+    with httpx.stream('POST', cfg.librechat_api_url + '/api/agents/chat/LiteLLM',
                       json=body, headers=headers, timeout=120, trust_env=False,
                       follow_redirects=False) as response:
         if 400 <= response.status_code < 500:
@@ -186,7 +188,6 @@ def dispatch_turn(chat, item, payload, route, lease):
 class Integration(Strict):
     enabled: bool
     receive_enabled: bool = False
-    identity_claim: str = Field(default='', max_length=256)
 
 
 class Cisco(Integration):
@@ -247,13 +248,13 @@ def read_settings(platform: Platform, user=Depends(admin)):
     if not row:
         empty = {'jabber': dict(jid='', host='', allowed_recipients=[], muc_domains=[]),
                  'slack': dict(team_id='', user_id=''), 'mattermost': dict(base_url=cfg.mattermost_url or '', user_id='')}
-        return dict(empty[platform], configured=False, enabled=False, receive_enabled=False,
-                    identity_claim='')
+        return dict(empty[platform], configured=False, enabled=False, receive_enabled=False)
     settings = decrypt(row['settings'])
     settings.pop('include_private_pairs', None)
     settings.pop('group_id', None)
     if platform == 'jabber':
         settings.setdefault('muc_domains', [])
+    settings.pop('identity_claim', None)
     settings.pop('token', None)
     settings.pop('password', None)
     return dict(settings, configured=True)
@@ -288,10 +289,10 @@ def save(platform: Platform, data: Cisco | Slack | Mattermost, user=Depends(admi
         if not secret and not same:
             raise HTTPException(422, 'Supply a dedicated service credential')
         values[credential] = secret.get_secret_value() if secret else old[credential]
-        db.channel_services.replace_one(key, {'settings': encrypt(values)}, upsert=True, session=session)
+        db.channel_services.replace_one(key, ChannelService(_id=key['_id'], settings=encrypt(values)), upsert=True, session=session)
         route = db.channel_routes.find_one(key, session=session)
         policy = dict(platform=platform, instance=instance, account=account,
-                      claim=data.identity_claim, receive=data.enabled and data.receive_enabled,
+                      receive=data.enabled and data.receive_enabled,
                       issuer=cfg.oidc_issuer)
         prior = decrypt(route['policy']) if route else {}
         # Room trust changes must not reset unrelated direct conversations.
@@ -305,7 +306,7 @@ def save(platform: Platform, data: Cisco | Slack | Mattermost, user=Depends(admi
             db.channel_routes.update_one(key, {'$set': {'revision': uuid4().hex, 'policy': encrypt(policy)},
                                                 '$unset': {'private_pairs_since': ''}}, session=session)
         else:
-            db.channel_routes.replace_one(key, dict(org=cfg.org_id, claim=data.identity_claim,
+            db.channel_routes.replace_one(key, ChannelRoute(_id=key['_id'], org=cfg.org_id,
                 policy=encrypt(policy), revision=uuid4().hex, since=now().isoformat(),
                 routes=encrypt({}), cursor_hash=digest(None)), upsert=True, session=session)
 
@@ -321,46 +322,35 @@ def remove(platform: Platform, user=Depends(admin)):
         db.channel_routes.delete_one(key, session=session)
 
 
-def eligible(policy, session=None):
-    """Resolve only fresh identities. Multiple subjects or possible chats deny routing."""
-    settings = issuer_settings()
-    issuer = policy['issuer']
-    if not issuer or not policy['receive'] or issuer != cfg.oidc_issuer or settings['issuer'] != issuer:
+def mapped(row, addresses):
+    if not row.get('identities_until') or row['identities_until'] <= now():
         return {}
-    platform = policy['platform']
-    candidates, ambiguous = {}, set()
-    for binding in db.onboarding.find({'org': cfg.org_id, 'issuer': issuer,
-                                        'verified_until': {'$gt': now()}}, session=session):
+    snapshot = decrypt(row['identities'])
+    return {peer: item for peer, item in snapshot['peers'].items()
+            if addresses.get(item['uid']) == item['email']}
+
+
+def eligible(policy, session=None, row=None, addresses=None):
+    if not policy['receive'] or policy['issuer'] != cfg.oidc_issuer:
+        return {}
+    if row is None:
+        row = db.channel_routes.find_one({'_id': service_key(policy['platform'])}, session=session)
+        if not row or decrypt(row['policy']) != policy:
+            return {}
+    identities = mapped(row, directory(session) if addresses is None else addresses)
+    by_uid = {item['uid']: (peer, item['since']) for peer, item in identities.items()}
+    result = {}
+    for binding in db.onboarding.find({'org': cfg.org_id, 'issuer': policy['issuer'],
+                                       'verified_until': {'$gt': now()}}, session=session):
         uid = binding['uid']
-        if binding['_id'] != uid:
-            continue
-        if policy['claim']:
-            login = db.memberships.find_one({'_id': uid, 'org': cfg.org_id, 'issuer': issuer,
-                'revision': settings['revision'], 'expires': {'$gt': now()}}, session=session)
-            if not login or not login.get('identities'):
-                continue
-            attr = decrypt(login['identities']).get(policy['claim'], {})
-            ids = [attr.get('id')] if attr.get('instance') == policy['instance'] else []
-            since = login.get('verified_at')
-        else:
-            ims = decrypt(binding['ims']) if binding.get('ims') else []
-            ids = [v['value'] for v in ims if v['type'] == platform and v['instance'] == policy['instance']]
-            since = binding.get('since')
-        for sender in ids:
-            if not isinstance(sender, str) or len(sender) > 512 or not since:
-                continue
-            if platform == 'jabber':
-                sender = sender.lower()
-            if sender == policy['account'] or not re.fullmatch(PATTERNS[platform], sender):
-                continue
-            if sender in candidates or len(ids) != 1:
-                ambiguous.add(sender)
-            candidates[sender] = dict(uid=uid, owner=binding['owner'],
-                cid=binding['url'].rsplit('/', 1)[-1], verified=since)
-    return {sender: route for sender, route in candidates.items() if sender not in ambiguous}
+        if binding['_id'] == uid and uid in by_uid:
+            peer, since = by_uid[uid]
+            result[peer] = dict(uid=uid, owner=binding['owner'],
+                                cid=binding['url'].rsplit('/', 1)[-1], verified=since)
+    return result
 
 
-def refresh(platform, session):
+def refresh(platform, session, addresses=None):
     key = {'_id': service_key(platform)}
     row = db.channel_routes.find_one(key, session=session)
     if not row:
@@ -370,9 +360,9 @@ def refresh(platform, session):
     routes = {}
     # Outbound eligibility is independent of receiving. Intake and delivery
     # still require the live receive policy.
-    for sender, identity in eligible(dict(policy, receive=True), session).items():
+    for sender, identity in eligible(dict(policy, receive=True), session, row, addresses).items():
         prior = previous.get(sender)
-        if prior and all(prior[k] == identity[k] for k in ('uid', 'owner', 'cid')):
+        if prior and all(prior.get(k) == identity[k] for k in ('uid', 'owner', 'cid', 'verified')):
             prior.pop('group', None)
             routes[sender] = prior
         else:
@@ -391,17 +381,66 @@ def service(platform: Platform, bearer: HTTPAuthorizationCredentials = Depends(H
     return platform
 
 
-@router.get('/internal/{platform}')
-def internal(platform=Depends(service)):
+class Identity(Strict):
+    uid: str
+    member_id: str = Field(min_length=1, max_length=512)
+
+
+class IdentitySnapshot(Strict):
+    revision: str
+    instance: str
+    account: str
+    identities: list[Identity]
+
+
+def configuration(platform, update=None):
     def read(session):
-        entry = db.channel_services.find_one({'_id': service_key(platform)}, session=session)
+        key = {'_id': service_key(platform)}
+        entry = db.channel_services.find_one(key, session=session)
         settings = decrypt(entry['settings']) if entry else {}
         if not settings.get('enabled') or not trusted(platform, settings):
             raise HTTPException(403, 'Service disabled')
-        row, policy, routes = refresh(platform, session)
-        settings.pop('include_private_pairs', None)
-        settings.pop('group_id', None)
+        row = db.channel_routes.find_one(key, session=session)
+        if not row:
+            raise HTTPException(403, 'Missing service policy')
+        policy = decrypt(row['policy'])
+        if (policy['issuer'] != cfg.oidc_issuer or policy['platform'] != platform
+                or scope(platform, settings) != (policy['instance'], policy['account'])):
+            raise HTTPException(403, 'Service scope changed')
+        addresses = directory(session)
+        fingerprint = digest(cfg.org_id, cfg.oidc_issuer, addresses)
+        stored = decrypt(row['identities']) if row.get('identities') else {}
+        changed = stored.get('directory') != fingerprint
+        previous = mapped(row, addresses)
+        peers = previous
+        if update is not None:
+            if (changed or update.revision != row['revision'] or update.instance != policy['instance']
+                    or update.account != policy['account']):
+                raise HTTPException(409, 'Refresh service configuration')
+            peers, seen = {}, set()
+            stamp = now().isoformat()
+            for item in update.identities:
+                uid, peer = item.uid, item.member_id
+                if (uid not in addresses or uid in seen or peer in peers or peer == policy['account']
+                        or not re.fullmatch(PATTERNS[platform], peer)
+                        or (platform == 'jabber' and peer.split('@')[-1] in policy.get('muc_domains', []))):
+                    raise HTTPException(422, 'Invalid or ambiguous connector identity')
+                seen.add(uid)
+                old = previous.get(peer)
+                peers[peer] = dict(uid=uid, email=addresses[uid],
+                                   since=old['since'] if old and old['uid'] == uid else stamp)
+            row['identities_until'] = now() + timedelta(seconds=180)
+        if changed or update is not None:
+            if changed or peers != stored.get('peers'):
+                row['revision'] = uuid4().hex
+            row['identities'] = encrypt(dict(directory=fingerprint, peers=peers))
+            row.pop('claim', None)
+            db.channel_routes.replace_one(key, row, session=session)
+        row, policy, routes = refresh(platform, session, addresses)
+        for field in ('include_private_pairs', 'group_id', 'identity_claim'):
+            settings.pop(field, None)
         settings['instance'] = policy['instance']
+        settings['directory'] = [dict(uid=uid, email=email) for uid, email in sorted(addresses.items())]
         settings['group_channels'] = invited.known(policy, session)
         if platform == 'jabber':
             settings['muc_domains'] = policy.get('muc_domains', [])
@@ -412,6 +451,16 @@ def internal(platform=Depends(service)):
 
     with mongo.start_session() as session:
         return session.with_transaction(read)
+
+
+@router.get('/internal/{platform}')
+def internal(platform=Depends(service)):
+    return configuration(platform)
+
+
+@router.post('/internal/{platform}/identities')
+def identities(data: IdentitySnapshot, platform=Depends(service)):
+    return configuration(platform, data)
 
 
 class Channel(Strict):
@@ -478,7 +527,7 @@ def bind(policy, channel, sender, route, session, onboarding=False, channel_type
         return link['cid'], link.get('awaiting_first', False)
     cid = route['cid'] if onboarding else str(uuid5(
         NAMESPACE_URL, 'jarvis:channel:' + digest(key, route['epoch'], route['owner'])))
-    db.dm_channels.replace_one({'_id': key}, dict(sender=digest(sender), epoch=route['epoch'], channel_type=channel_type,
+    db.dm_channels.replace_one({'_id': key}, DMChannel(_id=key, sender=digest(sender), epoch=route['epoch'], channel_type=channel_type,
         cid=cid, target=encrypt(route), awaiting_first=not onboarding), upsert=True, session=session)
     return cid, not onboarding
 
@@ -582,6 +631,8 @@ def inbound(data: Inbound, platform=Depends(service)):
     def accept(session, row, policy, routes):
         channel = channel_key(policy, data.channel_id)
         if data.channel_type == 'group':
+            if data.sender not in mapped(row, directory(session)):
+                raise HTTPException(403, 'Unverified group sender')
             result = invited.accept(data, row, policy, routes, channel, session)
             if result['status'] != 'duplicate' and data.sender in routes:
                 activity(routes[data.sender]['uid'], session, datetime.fromisoformat(data.occurred_at))
@@ -598,7 +649,7 @@ def inbound(data: Inbound, platform=Depends(service)):
         sequence = db.dm_sequences.find_one_and_update({'_id': cid}, {'$inc': {'seq': 1}},
             upsert=True, return_document=ReturnDocument.AFTER, session=session)
         body = dict(text=data.text, sender=data.sender, thread=data.thread, message_id=data.message_id)
-        db.channel_inbox.insert_one(dict(_id=key, org=cfg.org_id, platform=platform,
+        db.channel_inbox.insert_one(ChannelInbox(_id=key, org=cfg.org_id, platform=platform,
             channel=channel, epoch=route['epoch'], cid=cid, first=first, sequence=sequence['seq'],
             created=now(), due=now(), pending=True, payload=encrypt(body)), session=session)
         return {'status': 'accepted'}
@@ -679,6 +730,7 @@ class OnboardingMessage(Strict):
 
 
 class Grant(Strict):
+    recipient: str | None = Field(default=None, min_length=1, max_length=512)
     revision: str
     channel_id: str = Field(min_length=1, max_length=512)
 
@@ -708,8 +760,9 @@ def onboard(platform: Platform, data: OnboardingMessage, user=Depends(admin)):
         route = routes.get(data.recipient)
         if not route or platform not in cfg.worker_tokens:
             raise HTTPException(403, 'No verified onboarding recipient')
-        db.onboarding_outbox.insert_one(dict(
+        db.onboarding_outbox.insert_one(Invitation(
             _id=uuid4().hex, service=service_key(platform), revision=row['revision'],
+            org=cfg.org_id, issuer=cfg.oidc_issuer, uid=route['uid'],
             created=now(), expires=now() + timedelta(minutes=10), state='queued',
             recipient=encrypt(data.recipient), body=encrypt(data.text), epoch=route['epoch']),
             session=session)
@@ -725,21 +778,23 @@ def claim_outbound(revision: str, platform=Depends(service)):
         raise HTTPException(404, 'Use the dedicated Jabber sender')
 
     def claim(session):
-        _, _, routes = outbound_routes(platform, session, revision)
+        row, _, routes = outbound_routes(platform, session, revision)
+        verified = [item['uid'] for item in mapped(row, directory(session)).values()]
         job = db.onboarding_outbox.find_one_and_update(
             {'service': service_key(platform),
              '$or': [{'revision': revision}, {'org': cfg.org_id, 'issuer': cfg.oidc_issuer,
-                                              'configuration': {'$exists': True}}],
+                                              'uid': {'$in': verified}, 'configuration': {'$exists': True}}],
              'state': 'queued', 'expires': {'$gt': now()}},
             {'$set': {'state': 'claimed', 'revision': revision}, '$unset': {'body': ''}},
             sort=[('created', 1)], session=session)
         if not job:
             return None
-        recipient = decrypt(job['recipient'])
         if 'configuration' in job:
             if not invitations.valid(job, platform, session):
                 return None
-        elif routes.get(recipient, {}).get('epoch') != job['epoch']:
+            return dict(id=job['_id'], email=decrypt(job['email']), text=decrypt(job['body']))
+        recipient = decrypt(job['recipient'])
+        if routes.get(recipient, {}).get('epoch') != job['epoch']:
             return None
         return dict(id=job['_id'], recipient=recipient, text=decrypt(job['body']))
 
@@ -750,19 +805,19 @@ def claim_outbound(revision: str, platform=Depends(service)):
 @router.post('/internal/{platform}/outbound/{job_id}', status_code=204)
 def grant_outbound(job_id: str, data: Grant, platform=Depends(service)):
     def grant(session):
-        _, policy, routes = outbound_routes(platform, session, data.revision)
+        row, policy, routes = outbound_routes(platform, session, data.revision)
         job = db.onboarding_outbox.find_one_and_delete(
             {'_id': job_id, 'service': service_key(platform), 'revision': data.revision,
              'state': 'claimed', 'expires': {'$gt': now()}}, session=session)
         if not job:
             raise HTTPException(409, 'Expired or consumed send grant')
         if 'configuration' in job:
-            if not invitations.prepare(job, platform, policy, routes, data.channel_id, session):
+            if not invitations.prepare(job, platform, row, policy, routes, data, session):
                 raise HTTPException(403, 'Recipient no longer eligible')
             return
         peer = decrypt(job['recipient'])
         route = routes.get(peer)
-        if not route or route['epoch'] != job['epoch']:
+        if data.recipient not in (None, peer) or not route or route['epoch'] != job['epoch']:
             raise HTTPException(403, 'Recipient no longer eligible')
         bind(policy, data.channel_id, peer, route, session, onboarding=True)
 

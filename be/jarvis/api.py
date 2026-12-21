@@ -8,7 +8,9 @@ from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from fastapi_offline import FastAPIOffline
 from pydantic import BaseModel, Field
 
-from . import invitations, auth, channels, credentials, integrations, invited, jabber, mcp, mining, onboarding, resources
+from jarvis_common.indexes import api_indexes, credential_indexes
+
+from . import deletion, invitations, auth, channels, credentials, integrations, invited, jabber, mcp, mining, onboarding, resources
 from .core import cfg, db, events, tracer
 from .ingestion import Record, accept, search
 
@@ -28,28 +30,14 @@ async def lifespan(app):
             or (cfg.litellm_master_key and cfg.litellm_master_key.get_secret_value() in tokens + services)
             or len(set(tokens + services)) != len(tokens + services)):
         raise RuntimeError('Use distinct, strong service tokens')
-    db.resource_catalog.create_index([('org', 1), ('issuer', 1), ('enabled', 1), ('groups', 1)])
-    db.resource_copies.create_index([('org', 1), ('issuer', 1), ('owner', 1)])
-    db.invited_rooms.create_index([('scope', 1), ('joined', 1)])
-    db.chat_choices.create_index([('room', 1), ('present', 1), ('active', 1)])
-    db.chat_choices.create_index([('org', 1), ('uid', 1), ('present', 1)])
-    db.onboarding_outbox.create_index('expires', expireAfterSeconds=0)
-    db.alfred.create_index('token_hash', unique=True)
-    db.mining.create_index([('org', 1), ('platform', 1), ('status', 1), ('due', 1)])
-    db.memberships.create_index('expires', expireAfterSeconds=0)
-    for collection in (db.sessions, db.logins):
-        collection.create_index('expires', expireAfterSeconds=0)
-    db.onboarding_outbox.create_index([('service', 1), ('state', 1), ('created', 1)])
-    db.enrollments.create_index([('org', 1), ('issuer', 1)],
-                                partialFilterExpression={'pending_invitation': {'$exists': True}},
-                                name='pending_invitations')
+    api_indexes(db)
     stop = Event()
     Thread(target=invitations.fanout_loop, args=(stop,), daemon=True, name='invitation-fanout').start()
     if cfg.jabber_mcp_url and cfg.jabber_mcp_token and cfg.jabber_config_token:
         Thread(target=invitations.jabber_loop, args=(stop,), daemon=True, name='jabber-invites').start()
     if cfg.jibre_url:
-        db.credential_sync.create_index([('org', 1), ('due', 1)])
-        db.onboarding.create_index([('org', 1), ('sync_pending', 1)])
+        credential_indexes(db)
+        Thread(target=deletion.run, args=(stop,), daemon=True, name='user-deletion').start()
         Thread(target=credentials.run, args=(stop,), daemon=True, name='jibre-sync').start()
     try:
         yield
@@ -57,8 +45,9 @@ async def lifespan(app):
         stop.set()
 
 
-app = FastAPIOffline(title='Jarvis', docs_url='/api/docs', openapi_url='/api/openapi.json',
+app = FastAPIOffline(title='Service API', docs_url='/api/docs', openapi_url='/api/openapi.json',
                      static_url='/api/static', redoc_url=None, lifespan=lifespan)
+app.include_router(deletion.router, prefix='/api/v1')
 app.include_router(jabber.router, prefix='/api/v1')
 app.include_router(mcp.router)
 app.include_router(mining.router, prefix='/api/v1')

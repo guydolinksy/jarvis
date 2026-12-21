@@ -7,7 +7,7 @@ from uuid import uuid4
 import httpx
 from pymongo import ReturnDocument
 
-from .core import cfg, db, decrypt, digest, encrypt, events, now, http_url, tracer
+from .core import cfg, db, deleted, decrypt, digest, encrypt, events, now, http_url, tracer
 
 FIRST = ('https://graph.microsoft.com/v1.0/me/mailFolders/inbox/messages/delta'
          '?$select=id,subject,bodyPreview,webLink,lastModifiedDateTime')
@@ -61,11 +61,15 @@ def page(client, source, state, owner):
 def sync(client, ingest, source):
     key = digest(cfg.org_id, source.source_id)
     identity = digest(source.tenant, source.client_id, source.user_id)
-    db.scrapers.update_one({'_id': key}, {'$setOnInsert': {'due': now(), 'binding': identity}}, upsert=True)
+    if deleted(source.user_id):
+        db.scrapers.delete_one({'_id': key, 'binding': identity})
+        return
+    db.scrapers.update_one({'_id': key}, {'$setOnInsert': {
+        'due': now(), 'binding': identity, 'uid': source.user_id}}, upsert=True)
     owner = {'_id': key, 'lease': uuid4().hex}
     state = db.scrapers.find_one_and_update(
         {'_id': key, 'due': {'$lte': now()}, 'binding': identity},
-        {'$set': {'lease': owner['lease'], 'due': now() + timedelta(minutes=3)}},
+        {'$set': {'lease': owner['lease'], 'due': now() + timedelta(minutes=3), 'uid': source.user_id}},
         return_document=ReturnDocument.AFTER)
     if not state:
         return

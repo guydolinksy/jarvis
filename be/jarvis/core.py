@@ -1,11 +1,13 @@
-import hashlib
+from functools import partial
 from ipaddress import IPv6Address
-import json
 import re
 from datetime import datetime, timezone
+from typing import cast
 from urllib.parse import urlsplit
 
 from cryptography.fernet import Fernet
+from jarvis_common.codec import decrypt as decode, digest, encrypt as encode
+from jarvis_common.mongo import JarvisDatabase
 from opentelemetry import metrics, trace
 from pydantic import BaseModel, Field, SecretStr, field_validator
 from pydantic_settings import BaseSettings
@@ -85,7 +87,7 @@ class Settings(BaseSettings):
     oidc_client_secret: SecretStr | None = None
     oidc_admin_group: str = ''
     oidc_groups_claim: str = Field(default='groups', pattern=r'\S')
-    scim_managed: bool = False
+    gs_enabled: bool = False
     org_id: str = 'default'
     producers: list[Producer] = []
     graph_sources: list[Graph] = []
@@ -102,16 +104,14 @@ class Settings(BaseSettings):
     jabber_mcp_url: str | None = None
     jabber_hosts: list[str] = []
     mattermost_url: str | None = None
-    directory_url: str | None = None
-    directory_token: SecretStr | None = None
-    directory_interval: int = Field(default=60, ge=10, le=3600)
+    onboarding_interval: int = Field(default=60, ge=10, le=3600)
     librechat_mongo_url: SecretStr | None = None
     librechat_endpoint: str | None = None
     librechat_model: str | None = None
     skill_clients: dict[str, Machine] = {}
     litellm_url: str | None = None
     litellm_master_key: SecretStr | None = None
-    missing_key_message: str = 'Add your personal LiteLLM key in Jarvis Settings, then retry.'
+    missing_key_message: str = 'Add your personal LiteLLM key in Settings, then retry.'
     otel_exporter_otlp_endpoint: str | None = None
 
     @field_validator('librechat_api_url', 'jibre_url', 'jabber_mcp_url',
@@ -150,7 +150,7 @@ class Settings(BaseSettings):
         public = info.data.get('public_url', '')
         if info.data.get('jarvis_local_http') and public.startswith('http://'):
             if url != public + '/chat':
-                raise ValueError('Local LibreChat must use PUBLIC_URL followed by /chat')
+                raise ValueError('Local chat must use PUBLIC_URL followed by /chat')
             return url
         return http_url(url)
 
@@ -159,7 +159,7 @@ class Settings(BaseSettings):
         return (self.jarvis_local_http and self.public_url.startswith('http://')
                 and self.librechat_url == self.public_url + '/chat')
 
-    @field_validator('oidc_issuer', 'directory_url', 'mattermost_url')
+    @field_validator('oidc_issuer', 'mattermost_url')
     @classmethod
     def validate_url(cls, url):
         return http_url(url) if url else url
@@ -168,28 +168,23 @@ class Settings(BaseSettings):
 try:
     cfg = Settings()
 except Exception:
-    raise SystemExit('Invalid Jarvis environment settings. See be/README.md.') from None
+    raise SystemExit('Invalid backend environment settings. See be/README.md.') from None
 cipher = Fernet(cfg.encryption_key.get_secret_value().encode())
 mongo = MongoClient(cfg.mongo_url.get_secret_value(), tz_aware=True, connect=False,
                     serverSelectionTimeoutMS=8000)
-db = mongo.get_database('jarvis', write_concern=WriteConcern('majority'))
+db = cast(JarvisDatabase, mongo.get_database('jarvis', write_concern=WriteConcern('majority')))
 
 
 def now():
     return datetime.now(timezone.utc)
 
 
-def digest(*parts):
-    return hashlib.sha256(json.dumps(parts, sort_keys=True, separators=(',', ':'),
-                                     allow_nan=False).encode()).hexdigest()
+encrypt = partial(encode, cipher)
+decrypt = partial(decode, cipher)
 
 
-def encrypt(value):
-    return cipher.encrypt(json.dumps(value).encode())
-
-
-def decrypt(value):
-    return json.loads(cipher.decrypt(value))
+def deleted(uid, session=None):
+    return db.user_deletions.find_one({'_id': uid}, {'_id': 1}, session=session) is not None
 
 
 def count(name, session=None):

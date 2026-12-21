@@ -7,6 +7,8 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 from pymongo import ReturnDocument
 from pymongo.errors import DuplicateKeyError
 
+from jarvis_common.mongo import Resource as ResourceDocument
+
 from .auth import admin, current, resource_groups
 from .core import cfg, db, decrypt, digest, encrypt
 from .enrollment import scope
@@ -43,8 +45,8 @@ def missing():
     raise HTTPException(404, 'Resource unavailable')
 
 
-def record(data):
-    return {**scope(), 'groups': data.groups, 'enabled': data.enabled,
+def record(data, rid: str) -> ResourceDocument:
+    return {'_id': rid, **scope(), 'groups': data.groups, 'enabled': data.enabled,
             'content': encrypt(data.model_dump(exclude={'groups', 'enabled'}))}
 
 
@@ -65,7 +67,7 @@ def catalog_admin(user=Depends(admin)):
 
 @router.post('/admin/resources')
 def publish(data: Resource, user=Depends(admin)):
-    row = dict(_id=uuid4().hex, **record(data))
+    row = record(data, uuid4().hex)
     db.resource_catalog.insert_one(row)
     return managed(row)
 
@@ -73,7 +75,7 @@ def publish(data: Resource, user=Depends(admin)):
 @router.put('/admin/resources/{rid}')
 def revise(rid: str, data: Resource, user=Depends(admin)):
     return managed(db.resource_catalog.find_one_and_replace(
-        {**scope(), '_id': rid}, record(data), return_document=ReturnDocument.AFTER))
+        {**scope(), '_id': rid}, record(data, rid), return_document=ReturnDocument.AFTER))
 
 
 @router.delete('/admin/resources/{rid}', status_code=204)

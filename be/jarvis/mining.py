@@ -12,6 +12,8 @@ from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import BaseModel, ConfigDict, Field
 from pymongo import ReturnDocument
 
+from jarvis_common.mongo import Page as PageDocument, Record
+
 from .auth import current
 from .enrollment import active
 from .core import cfg, count, db, decrypt, digest, encrypt, mongo, now, http_url
@@ -242,10 +244,10 @@ def page(job_id: str, data: Page, platform=Depends(worker)):
             users = [row['uid']] if item.operation == 'upsert' else []
             body = dict(item.model_dump(), source_id=source, source_version=version,
                         access={'resolved': True, 'users': users})
-            db.records.replace_one({'_id': key}, dict(_id=key, version=version, org=cfg.org_id,
+            db.records.replace_one({'_id': key}, Record(_id=key, version=version, org=cfg.org_id,
                 users=users, body=encrypt(body), pending=True, due=now()), upsert=True, session=session)
             count('accepted', session)
-        db.pages.insert_one({'_id': pid, 'hash': fingerprint}, session=session)
+        db.pages.insert_one(PageDocument(_id=pid, uid=row['uid'], hash=fingerprint), session=session)
         update(query, {'checkpoint': encrypt(data.checkpoint), 'due': now() + LEASE}, session)
 
     with mongo.start_session() as session:

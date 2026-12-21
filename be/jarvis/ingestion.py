@@ -10,6 +10,9 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 from pymongo import ReturnDocument
 from pymongo.errors import DuplicateKeyError
 
+from jarvis_common.indexes import ingestion_indexes
+from jarvis_common.mongo import Receipt, Record as RecordDocument
+
 from .core import cfg, count, db, decrypt, digest, encrypt, events, mongo, now, tracer
 
 
@@ -55,18 +58,33 @@ def accept(record, token):
                 raise HTTPException(409, 'Conflicting source version')
             count('duplicates', session)
             return {'status': 'duplicate'}
-        current = db.records.find_one({'_id': key}, {'version': 1}, session=session)
-        db.receipts.insert_one({'_id': identity, 'hash': fingerprint}, session=session)
+        current = db.records.find_one({'_id': key}, {'version': 1, 'purging': 1}, session=session)
+        db.receipts.insert_one(Receipt(_id=identity, hash=fingerprint), session=session)
         if not current or current['version'] < version:
-            users = record.access.users if record.access and record.access.resolved else []
+            # A producer can replay an older directory snapshot after removal.
+            # Keep its version receipt, but never restore a removed owner's data.
+            retained = record.model_dump()
+            requested = record.access.users if record.access else []
+            removed = {row['_id'] for row in db.user_deletions.find(
+                {'_id': {'$in': requested}}, {'_id': 1}, session=session)} if requested else set()
+            remaining = [uid for uid in requested if uid not in removed]
+            if removed:
+                if remaining:
+                    retained['access']['users'] = remaining
+                else:
+                    retained = {}
+            users = remaining if record.access and record.access.resolved else []
             # Only known identities are searchable. Never partially grant an unresolved ACL.
             if users and db.users.count_documents({'_id': {'$in': users}, 'org_id': cfg.org_id},
                                                  session=session) != len(set(users)):
                 users = []
-            db.records.replace_one({'_id': key}, {
+            document: RecordDocument = {
                 '_id': key, 'version': version, 'org': cfg.org_id, 'users': users,
-                'body': encrypt(body), 'pending': True, 'due': now()
-            }, upsert=True, session=session)
+                'body': encrypt(retained), 'pending': True, 'due': now()
+            }
+            if current and current.get('purging'):
+                document['purging'] = current['purging']
+            db.records.replace_one({'_id': key}, document, upsert=True, session=session)
         count('accepted', session)
         return {'status': 'accepted'}
 
@@ -102,16 +120,18 @@ def index_one(client):
     if row['users']:
         document.update(content=body['content'], provenance=body['provenance'],
                         source_id=body['source_id'], record_id=body['record_id'])
-    response = client.put('_doc/' + row['_id'], json=document,
-                          params={'version': row['version'], 'version_type': 'external_gte'})
+    params = {'version': row['version'], 'version_type': 'external_gte'}
+    if row.get('purging'):
+        params['refresh'] = 'wait_for'
+    response = client.put('_doc/' + row['_id'], json=document, params=params)
     response.raise_for_status()
     db.records.update_one({'_id': row['_id'], 'lease': lease},
-                          {'$set': {'pending': False}, '$unset': {'lease': '', 'due': ''}})
+                          {'$set': {'pending': False}, '$unset': {'lease': '', 'due': '', 'purging': ''}})
     return True
 
 
 def index_loop():
-    db.records.create_index([('org', 1), ('pending', 1), ('due', 1)])
+    ingestion_indexes(db)
     with elastic() as client:
         while True:
             try:

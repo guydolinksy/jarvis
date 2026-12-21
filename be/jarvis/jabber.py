@@ -8,6 +8,8 @@ from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import BaseModel, ConfigDict, Field
 from pymongo.errors import DuplicateKeyError
 
+from jarvis_common.mongo import Alfred, Record
+
 from .auth import current, is_admin, issuer_settings
 from .core import cfg, count, db, decrypt, digest, encrypt, mongo, now
 from .mining import authorize
@@ -26,7 +28,7 @@ def status(user=Depends(current)):
 def issue(user=Depends(current)):
     authorize(user['id'], 'jabber')
     token = secrets.token_urlsafe(48)
-    db.alfred.replace_one({'_id': user['id']}, {'org': cfg.org_id, 'token_hash': digest(token)},
+    db.alfred.replace_one({'_id': user['id']}, Alfred(_id=user['id'], org=cfg.org_id, token_hash=digest(token)),
                           upsert=True)
     return {'token': token}
 
@@ -63,7 +65,7 @@ def upload(data: Upload, bearer: HTTPAuthorizationCredentials = Depends(HTTPBear
                 raise HTTPException(409, 'Conflicting record')
             count('duplicates', session)
             return {'status': 'duplicate'}
-        db.records.insert_one(dict(_id=key, org=cfg.org_id, version=1, users=[uid],
+        db.records.insert_one(Record(_id=key, org=cfg.org_id, version=1, users=[uid],
                                    body=encrypt(body), pending=True, due=now()), session=session)
         count('accepted', session)
         return {'status': 'accepted'}
@@ -92,7 +94,7 @@ def send(uid, args):
     return submit(args)
 
 
-def submit(args, *, prepared=False):
+def submit(args):
     if not (cfg.jabber_mcp_url and cfg.jabber_mcp_token and cfg.jabber_config_token):
         raise HTTPException(503, 'Jabber sender unavailable')
     if (not isinstance(args, dict) or set(args) not in ({'recipient', 'text'}, {'recipient', 'text', 'thread'})
@@ -101,8 +103,12 @@ def submit(args, *, prepared=False):
             or not isinstance(args['text'], str) or not args['text'].strip()
             or len(args['text']) > 4000 or args['recipient'].lower() not in {j.lower() for j in enabled_sender()['allowed_recipients']}):
         raise HTTPException(422, 'Invalid or unauthorized message')
-    if not prepared and args.get('thread') == 'onboarding':
+    if args.get('thread') == 'onboarding':
         premap_onboarding(args['recipient'].lower())
+    return call_sender('send_jabber_message', args)
+
+
+def call_sender(tool, args):
     request_id = uuid4().hex
     try:
         response = httpx.post(cfg.jabber_mcp_url, timeout=30, trust_env=False, follow_redirects=False, headers={
@@ -110,7 +116,7 @@ def submit(args, *, prepared=False):
             'Accept': 'application/json, text/event-stream',
             'MCP-Protocol-Version': '2025-06-18'},
             json={'jsonrpc': '2.0', 'id': request_id, 'method': 'tools/call',
-                  'params': {'name': 'send_jabber_message', 'arguments': args}})
+                  'params': {'name': tool, 'arguments': args}})
         reply = response.raise_for_status().json()
         if reply['id'] != request_id or reply['result'].get('isError') or not reply['result']['content']:
             raise ValueError

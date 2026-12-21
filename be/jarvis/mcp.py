@@ -7,7 +7,7 @@ from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 
 from . import jabber
-from .core import cfg, db, now
+from .core import deleted, cfg, db, now
 from .mining import authorize, enqueue, platforms
 
 router = APIRouter()
@@ -17,7 +17,7 @@ TOOLS = {
     'connect_platform': 'Return a secure setup link. Never ask for credentials in chat.',
     'mining_status': 'List permitted platforms, connection state and mining status.',
     'enqueue_mining': 'Start Slack or Mattermost mining for this user.',
-    'send_jabber_message': 'Send one explicitly requested message from the Jarvis service account. Never retry.',
+    'send_jabber_message': 'Send one explicitly requested message from the dedicated service account. Never retry.',
 }
 
 
@@ -28,11 +28,11 @@ def principal(request: Request, auth: HTTPAuthorizationCredentials = Depends(HTT
             or len(request.headers.getlist('x-jarvis-user')) != 1 or not secret or len(secret.get_secret_value()) < 32
             or not hmac.compare_digest(secret.get_secret_value().encode(), auth.credentials.encode())
             or request.headers.get('origin') not in (None, cfg.librechat_url)):
-        raise HTTPException(403, 'Untrusted LibreChat caller')
+        raise HTTPException(403, 'Untrusted chat caller')
     matches = {r['uid'] for r in db.onboarding.find({
         'org': cfg.org_id, 'issuer': cfg.oidc_issuer, 'owner': owner,
         'verified_until': {'$gt': now()}}, {'uid': 1}) if r['_id'] == r['uid']}
-    if len(matches) != 1:
+    if len(matches) != 1 or deleted(next(iter(matches))):
         raise HTTPException(403, 'No unique active user')
     return matches.pop()
 
@@ -72,13 +72,13 @@ def call(uid, name, args):
 
 @router.post('/api/mcp')
 def rpc(message: dict, uid=Depends(principal)):
-    return handle(message, uid, tuple(TOOLS), 'jarvis')
+    return handle(message, uid, tuple(TOOLS), 'workspace')
 
 
 @router.post('/api/mcp/inbound')
 def inbound_rpc(message: dict, uid=Depends(principal)):
     # Untrusted channel text must never initiate a send or a personal import.
-    return handle(message, uid, ('connect_platform', 'mining_status'), 'jarvis-inbound')
+    return handle(message, uid, ('connect_platform', 'mining_status'), 'workspace-inbound')
 
 
 def handle(message, uid, allowed, server):
@@ -97,7 +97,8 @@ def handle(message, uid, allowed, server):
         version = params.get('protocolVersion')
         result = dict(protocolVersion=version if version in VERSIONS else VERSIONS[0],
                       capabilities={'tools': {'listChanged': False}},
-                      serverInfo={'name': server, 'version': '1.0.0'})
+                      serverInfo={'name': server, 'version': '1.0.0',
+                                  'title': 'Messaging tools' if server == 'workspace' else 'Inbound messaging tools'})
     elif method == 'ping':
         result = {}
     elif method == 'tools/list':

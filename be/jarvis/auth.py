@@ -11,7 +11,9 @@ import jwt
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from fastapi.responses import RedirectResponse
 
-from .core import cfg, db, decrypt, digest, encrypt, now, http_url
+from jarvis_common.mongo import Login, Membership, Session
+
+from .core import cfg, db, deleted, mongo, decrypt, digest, encrypt, now, http_url
 
 router = APIRouter()
 RESOURCE_COOKIE = '__Secure-jarvis-userinfo'
@@ -48,7 +50,7 @@ def current(request: Request):
     session = db.sessions.find_one({'_id': digest(request.cookies.get('jarvis', '')),
                                     'expires': {'$gt': now()}, 'org': cfg.org_id})
     settings = issuer_settings()
-    if not session or session['revision'] != settings['session_revision']:
+    if not session or session['revision'] != settings['session_revision'] or deleted(session['user']):
         raise HTTPException(401, 'Sign in required')
     row = db.users.find_one({'_id': session['user'], 'org_id': cfg.org_id})
     if not row:
@@ -75,7 +77,7 @@ def login(platform: Literal['slack', 'jabber', 'mattermost'] | None = None):
     oidc = discover(settings['issuer'])
     state, nonce, verifier = [secrets.token_urlsafe(48) for _ in range(3)]
     challenge = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest()).decode().rstrip('=')
-    db.logins.insert_one(dict(_id=digest(state), nonce=nonce, platform=platform, verifier=encrypt(verifier),
+    db.logins.insert_one(Login(_id=digest(state), nonce=nonce, platform=platform, verifier=encrypt(verifier),
                               revision=settings['session_revision'], expires=now() + timedelta(minutes=5)))
     scope = 'openid profile email'
     if settings['issuer'] != 'https://oidcmock.dev':
@@ -144,40 +146,40 @@ def callback(request: Request, state: str, code: str):
             or claims.get('azp', settings['client_id']) != settings['client_id']):
         raise HTTPException(401, 'Unverified identity')
     uid = digest(cfg.org_id, settings['issuer'], claims['sub'])
-    db.users.update_one({'_id': uid}, {'$set': {
-        'org_id': cfg.org_id, 'profile': encrypt(dict(email=claims['email'],
-                                                      email_verified=claims.get('email_verified') is True,
-                                                      name=claims.get('name') or claims['email']))}},
-        upsert=True)
-    administrator = False
-    if settings['issuer'] == cfg.oidc_issuer:
-        # Retain only the configured, instance-scoped identity attributes.
-        identities = {}
-        for entry in db.channel_routes.find({'org': cfg.org_id}, {'claim': 1}):
-            name = entry.get('claim')
-            value = claims.get(name) if name else None
-            if (isinstance(value, dict) and isinstance(value.get('instance'), str)
-                    and isinstance(value.get('id'), str)):
-                identities[name] = {'instance': value['instance'], 'id': value['id']}
-        groups = claims.get(cfg.oidc_groups_claim)
-        if not isinstance(groups, list) or not all(isinstance(g, str) and g.strip() and len(g) <= 512 for g in groups):
-            groups = []
-        expires = min(now() + timedelta(hours=8), datetime.fromtimestamp(claims['exp'], timezone.utc))
-        administrator = cfg.oidc_admin_group in groups
-        db.memberships.replace_one({'_id': uid}, dict(
-            org=cfg.org_id, issuer=settings['issuer'], revision=settings['revision'],
-            verified_at=now().isoformat(), identities=encrypt(identities),
-            administrator=administrator,
-            expires=expires), upsert=True)
-        from .enrollment import login_discovery
-        label = claims.get('name')
-        if not isinstance(label, str) or not label.strip():
-            label = claims['email']
-        login_discovery(claims['sub'], label, groups, expires)
     sid = secrets.token_urlsafe(48)
-    db.sessions.insert_one(dict(_id=digest(sid), user=uid, org=cfg.org_id,
-                                administrator=administrator,
-                                revision=settings['session_revision'], expires=now() + timedelta(hours=8)))
+
+    def sign_in(session):
+        if deleted(uid, session):
+            raise HTTPException(403, 'Account removed')
+        db.users.update_one({'_id': uid}, {'$set': {
+            'org_id': cfg.org_id, 'profile': encrypt(dict(email=claims['email'],
+                                                          email_verified=claims.get('email_verified') is True,
+                                                          name=claims.get('name') or claims['email']))}},
+            upsert=True, session=session)
+        administrator = False
+        if settings['issuer'] == cfg.oidc_issuer:
+            groups = claims.get(cfg.oidc_groups_claim)
+            if not isinstance(groups, list) or not all(isinstance(g, str) and g.strip() and len(g) <= 512 for g in groups):
+                groups = []
+            expires = min(now() + timedelta(hours=8), datetime.fromtimestamp(claims['exp'], timezone.utc))
+            administrator = cfg.oidc_admin_group in groups
+            db.memberships.replace_one({'_id': uid}, Membership(_id=uid,
+                org=cfg.org_id, issuer=settings['issuer'], revision=settings['revision'],
+                verified_at=now().isoformat(),
+                administrator=administrator,
+                expires=expires), upsert=True, session=session)
+            from .enrollment import login_discovery
+            label = claims.get('name')
+            if not isinstance(label, str) or not label.strip():
+                label = claims['email']
+            email = claims['email'] if claims.get('email_verified') is True else None
+            login_discovery(claims['sub'], label, groups, expires, email, session)
+        db.sessions.insert_one(Session(_id=digest(sid), user=uid, org=cfg.org_id,
+                                    administrator=administrator,
+                                    revision=settings['session_revision'], expires=now() + timedelta(hours=8)), session=session)
+
+    with mongo.start_session() as session:
+        session.with_transaction(sign_in)
     suffix = '?' + urlencode({'platform': flow['platform']}) if flow.get('platform') else ''
     result = RedirectResponse(cfg.public_url + '/' + suffix, status_code=303)
     result.delete_cookie('jarvis_login', path=LOGIN_PATH, secure=True, httponly=True)

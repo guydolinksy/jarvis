@@ -1,6 +1,13 @@
 # Jarvis backend
 
-Build context is `be/`. The image runs `python -m jarvis api` on port 8000.
+Build from the repository root with `docker buildx build --build-context common=./common -f be/Dockerfile ./be`.
+The named context supplies `jarvis-common`. For local development install
+`./common` alongside `-r be/requirements.txt` in the same environment.
+The shared package owns Jarvis MongoDB document types, BSON encryption
+helpers and indexes. The backend owns connections, encryption keys, queries
+and HTTP schemas. LibreChat collections follow LibreChat's native schema.
+
+The image runs `python -m jarvis api` on port 8000.
 Use the same image with `indexer` and `scraper` instead of `api`. Each role
 can have multiple replicas. Terminate HTTPS at the trusted ingress and route
 `/api` unchanged. Disable request body, authorization, cookie and query string
@@ -90,7 +97,7 @@ networks for cleartext traffic.
 
 Set JIBRE_URL, LIBRECHAT_API_URL, INGEST_URL and LIBRECHAT_INTERNAL_URL
 to bare origins. JABBER_MCP_URL requires exactly /mcp. OIDC discovery,
-UserInfo, SCIM, LiteLLM, Mattermost and skill authentication use their
+UserInfo, LiteLLM, Mattermost and skill authentication use their
 configured URLs. Providers may enforce their own TLS requirements.
 Microsoft Graph, its authorization endpoints and Graph continuation URLs
 remain fixed to HTTPS. The connectors own Slack and XMPP transport.
@@ -170,25 +177,33 @@ on onboarding. Give it read access to LibreChat users and write/read access to
 conversations and messages. The API alone needs the OIDC client secret.
 
 See [one-time onboarding](../docs/onboarding.md). Presets are copied once.
-For SCIM discovery set SCIM_MANAGED=true on both roles and DIRECTORY_URL
-and DIRECTORY_TOKEN on the worker. Otherwise authenticate to discover users
-and use signed groups claims for automatic enrollment. The API accepts
+For standalone LDAP or Keycloak synchronization set `GS_ENABLED=true` on
+both the API and onboarding worker. GS owns directory access and writes
+encrypted `people` snapshots directly to MongoDB with source `gs`. Use the
+same organization, OIDC issuer, database and encryption key across roles.
+BE needs no GS token or directory credentials. The onboarding worker reads
+fresh snapshots every `ONBOARDING_INTERVAL` seconds (default 60), selects
+the first enabled matching preset, and queues invitations once per new
+enrollment. Set the GS expiry longer than the scan and reconciliation cycles.
+
+When GS is disabled,
+authenticate to discover users and use signed group claims for enrollment. The API accepts
 POST /api/v1/onboarding/direct with uid and preset_id for explicit enrollment.
 
 Use a single OpenID provider with the same subject across both clients.
 Seeding waits for a unique existing LibreChat openidId matching that subject.
 Email matching is disabled. The worker writes a deterministic welcome turn,
-promptPrefix and jarvis MCP selection. Check the direct Mongo schema and tool
+promptPrefix and `workspace` MCP selection. Check the direct Mongo schema and tool
 activation against the pinned LibreChat release before production use.
 
 Set JARVIS_MCP_TOKEN (at least 32 characters) on API and LibreChat only.
-For automated channel turns, configure only `jarvis-inbound` at
+For automated channel turns, configure only `workspace-inbound` at
 POST /api/mcp/inbound with the same authentication and owner header as
 the interactive endpoint. Its explicit allowlist exposes connect_platform
 and mining_status. It rejects send and mining enqueue calls even if requested
 directly. The runtime must override stored interactive tool selections.
 
-Configure POST /api/mcp with bearer authentication and X-Jarvis-User from
+Configure `workspace` at POST /api/mcp with bearer authentication and X-Jarvis-User from
 LibreChat's authenticated user ID. Keep these headers under server control.
 connect_platform returns a signed-in browser setup link. Only the Jarvis form
 accepts credentials. mining_status and enqueue_mining operate on that user's
@@ -243,8 +258,7 @@ delivery. Never retry an unconfirmed send automatically.
 
 Administrators connect services under Settings. Personal Slack and Mattermost
 mining and Alfred uploads are separate. Receiving defaults to off. Use
-GET, PUT or DELETE /api/v1/settings/{platform}. Common fields are enabled,
-receive_enabled and identity_claim. An empty identity_claim selects the SCIM source.
+GET, PUT or DELETE /api/v1/settings/{platform}. Common fields are enabled and receive_enabled.
 The API stores credentials encrypted, omits secrets on GET and retains an
 omitted secret only for the unchanged service identity.
 
@@ -255,17 +269,20 @@ omitted secret only for the unchanged service identity.
 | mattermost | base_url, user_id, token | exact configured MATTERMOST_URL | WORKER_TOKENS.mattermost |
 
 Use the same trusted OIDC issuer and stable subject for Jarvis and LibreChat.
-Each active SCIM user must have externalId equal to sub. Publish a trusted
-ims entry such as `{"type":"slack","instance":"T123","value":"U123"}`.
-The instance field is a required site-supplied extension. Alternatively,
-configure the name of a signed ID token claim whose value is an object such
-as `{"instance":"T123","id":"U123"}`. Sign in again after changing claims.
-Use a bare JID, Slack member ID or Mattermost user ID. Restrict these attributes
-to the identity administrator. User-editable profile attributes are unsafe.
-Signed identity data expires with the verified login, at most eight hours.
-Group membership and a unique existing LibreChat OpenID account must be
-current. Duplicate subjects for a sender, mismatched sites
-and missing identities prevent routing. No per-user admin mapping is required.
+GS supplies authoritative directory mail and group membership. It never
+selects platform IDs. Login-only deployments require a signed email_verified=true
+for connector identity. Missing, expired and duplicate addresses are excluded.
+
+Each connector resolves native IDs through its own service. GET
+`/api/v1/internal/{platform}` supplies a directory array of uid and email
+pairs to the authenticated connector. Refresh every 60 seconds by posting
+a complete snapshot to `/api/v1/internal/{platform}/identities` with
+revision, instance, account and identities (uid and member_id pairs).
+Use the returned configuration and revision for subsequent requests.
+A changed directory or service requires refreshing the configuration.
+The backend rejects duplicate IDs, mismatched accounts and stale revisions.
+Encrypted mappings expire after 180 seconds. They cover senders and group
+members. Inbound routing still requires a current owner-bound conversation.
 
 Keep /api/v1/internal on the isolated service network. GET /api/v1/internal/{platform}
 returns the enabled service configuration, revision, verified peers and
@@ -308,15 +325,15 @@ read access to invited_rooms, credential_sync and user_prompts, write access to 
 chat_choices, group_events and dm_channels, and transaction access to
 LibreChat users (read), conversations and messages (read/write). Keep
 channel_services credentials restricted to the API. Both databases require
-replica sets. New LibreChat conversations inherit the owner’s effective prompt and Jarvis MCP
+replica sets. New LibreChat conversations inherit the owner’s effective prompt and `workspace` MCP
 configuration. The worker creates an empty mapped conversation when needed.
 For each direct message and eligible group recipient it verifies the unique
 OIDC owner, selects the sole history leaf (all-zero UUID for an empty chat)
 and checks current credential readiness. It requests a single-use chat
 token and rechecks eligibility before committing the expected parent, a
 deterministic message ID and request digest to the delivery receipt.
-It then calls native POST /api/agents/chat/JarvisLiteLLM once with only
-jarvis-inbound tools. LibreChat owns both turn inserts and runtime execution.
+It then calls native POST /api/agents/chat/LiteLLM once with only
+workspace-inbound tools. LibreChat owns both turn inserts and runtime execution.
 
 The worker checks the persisted tenant and owner-scoped user message and
 completed assistant reply every five seconds. It never resubmits an uncertain
@@ -362,7 +379,7 @@ A transaction records one channel/message receipt and a frozen set of
 per-user deliveries. Replays cannot add recipients. Delivery checks membership,
 account binding and choice version again before writing a turn. A user's
 conversation is isolated by the actual service channel and verified owner.
-Only that user's effective prompt, Jarvis MCP and personal JarvisLiteLLM
+Only that user's effective prompt, `workspace` MCP and personal LiteLLM
 credential apply. Group messages never create an onboarding mapping.
 The encrypted shared payload is removed once all deliveries finish or are
 revoked. New membership or re-enabling a chat does not import older turns.
@@ -395,8 +412,8 @@ activity, and invited means no recorded activity. Walk-in overlaps active
 or inactive when the last observed memberships match no enabled preset.
 Historical activity predating collection is unavailable.
 
-SCIM records every active user's full set of direct group IDs in encrypted
-form before selecting presets. Without SCIM, sign-in refreshes that snapshot
+GS records direct group IDs in encrypted form before preset
+selection. Without a directory source, sign-in refreshes that snapshot
 from the signed group claim. These snapshots are for onboarding and reporting
 only. Administrator and resource authorization use their own evidence.
 
@@ -416,11 +433,50 @@ each dedicated service in administrator settings. The preset's platform list
 suggests connections and does not restrict delivery. Receiving, previous
 contact and a LibreChat account are unnecessary for invitations.
 
-A recipient needs a unique current instance-specific SCIM IM or configured
-signed identity claim. Jabber also requires an allowed bare JID. The API
-rechecks the service configuration and identity before the single send
-attempt. Invitations go only to direct channels. Preserve existing DM
-bindings and never retry an uncertain platform write.
+For automatic and repeat invitations, the API queues encrypted email
+addresses for enabled services. Slack and Mattermost claim id, email and
+text, resolve the email independently, verify the direct channel and include
+the native recipient ID in their single-use grant. The API checks that ID
+against the connector snapshot and current directory. Jabber receives
+`send_onboarding_email` over private MCP with email, text, instance and
+account after its snapshot includes the recipient. Configure JABBER_SEARCH_JID
+on the Jabber connector for trusted XEP-0055 lookup. Its allowlist still applies.
+No prior DM, Jarvis session or LibreChat account is required. Existing DM
+bindings are preserved. An uncertain platform write is never retried.
+
+### Permanent user removal
+
+An administrator can remove one other user from Overview. The API requires
+`DELETE /api/v1/overview/users/{uid}` with JSON `{"confirm":"<same uid>"}`.
+An invalid confirmation returns 422, self-removal 403, an unknown user 404
+and conflicting identity evidence 409. Missing private cleanup configuration
+returns 503. A 202 response means cleanup is pending. Disappearance from
+Overview does not confirm completion.
+
+The first transaction revokes application sessions and removes the person,
+membership, enrollment, bindings, credentials, prompts, copies, invitations
+and personal jobs. A permanent `user_deletions` entry blocks sign-in and
+directory reimport for that organization, issuer and subject. Do not expire
+these markers. Grant GS, onboarding and scraper roles read access and the
+API read/write access. The API needs cleanup privileges on the affected
+collections, including scraper checkpoints and channel queues.
+
+The API worker retries pending jobs, removes owner-specific routing and
+delivery records and strips the user from search ACLs. Shared records keep
+their other recipients. A versioned empty document replaces private search
+content. Keep the indexer running to refresh Elastic and clear `purging`.
+After a three-minute drain window, the API requests private Jibre cleanup
+of the verified Chat owner and local files. Existing Chat sessions can
+remain active until that step. Identity conflicts or unavailable dependencies
+leave the job pending. Inspect `user_deletions.status` for completion.
+Completed markers keep the scoped digest, organization, issuer, creation
+time and status. Temporary subject and owner fields are removed.
+
+This does not delete LDAP, messaging or LiteLLM accounts, shared content,
+provider-side keys, backups, external storage or already exported telemetry.
+Remove any deployment-supplied Graph source credentials separately. Legacy
+unattributed hash-only receipts are retained. A write already admitted by
+an external service cannot be recalled.
 
 ### Explicit onboarding sends
 
@@ -450,10 +506,26 @@ always uses the copied onboarding default.
 ## Direct LibreChat inference and Jibre
 
 LibreChat connects directly to the approved LiteLLM base using custom
-endpoint JarvisLiteLLM with apiKey set to user_provided. Set the chart's
+endpoint LiteLLM with apiKey set to user_provided. Set the chart's
 ownerLLM.baseURL and ownerLLM.models accordingly. Use LIBRECHAT_ENDPOINT
-JarvisLiteLLM and a matching LIBRECHAT_MODEL on onboarding. Jarvis does
+LiteLLM and a matching LIBRECHAT_MODEL on onboarding. Jarvis does
 not relay inference traffic. The independent MCP bearer is for tools only.
+
+### Existing conversations and credentials
+
+Update LibreChat, Jibre and backend settings together. Use `LiteLLM` for
+the custom endpoint, `workspace` for interactive tools and `workspace-inbound`
+for restricted automated turns. Keep the internal X-Jarvis-User header.
+Existing chats and keys are not renamed or deleted. In older chats select
+the new endpoint and tool server, or start a new chat. Automated turns stay
+on hold for conversations still pinned to the old endpoint. Review those
+bindings before resuming delivery.
+
+The worker checks the new endpoint with fresh owner authorization. An old
+confirmation cannot mark it ready. Stored personal keys follow normal sync.
+If the only copy is stored under the previous LibreChat endpoint, configure
+the new endpoint separately. Review and retire stale keys at the provider
+after the transition. Removal through Settings targets the new endpoint only.
 
 Configure JIBRE_URL, JIBRE_TOKEN and LIBRECHAT_API_URL together for
 the API and onboarding processes. Set both private origins according to
@@ -479,7 +551,7 @@ without rewriting user conversations. The API validates issuer, subject,
 unique owner and fresh account verification. Jibre independently checks the
 OpenID owner and tenant. Each owner has one key.
 
-The API checks GET /api/keys?name=JarvisLiteLLM before writing. Existing LibreChat
+The API checks GET /api/keys?name=LiteLLM before writing. Existing LibreChat
 credentials are preserved when there is no explicit Jarvis key revision.
 If LibreChat lacks a credential, the API first uses the owner's encrypted
 Jarvis key. With neither key available, configure the API-only
@@ -493,7 +565,7 @@ The default in-cluster HTTP connections to Jibre, LibreChat and Elastic need no 
   encrypted replacement and schedules synchronization. LibreChat PUT /api/keys
   is followed by a status check. No inference key is stored in a conversation.
 * DELETE /api/v1/settings/litellm clears the Jarvis key, suppresses automatic
-  generation and schedules LibreChat DELETE /api/keys/JarvisLiteLLM with owner verification.
+  generation and schedules LibreChat DELETE /api/keys/LiteLLM with owner verification.
   A later PUT restores synchronization. Loss of all active bindings schedules
   removal of Jarvis-managed LibreChat credentials. This does not invalidate
   the underlying key at LiteLLM. Revoke that key separately at its issuer.
@@ -535,7 +607,7 @@ It expires logically with the bearer or after eight hours, whichever is
 sooner. A missing, expired or oversized credential (over 3800 encrypted
 cookie bytes) leaves the catalog unavailable. No catalog bearer or UserInfo membership list
 is saved in Mongo. Group lookup failures do not fall back to login claims,
-onboarding, SCIM, administrator privileges or client-supplied data.
+onboarding, administrator privileges or client-supplied data.
 An inaccessible or disabled catalog ID returns 404.
 
 Pulling creates one encrypted personal snapshot. Repeated pulls return

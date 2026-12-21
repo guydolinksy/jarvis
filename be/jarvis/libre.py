@@ -12,7 +12,7 @@ class Denied(Exception):
 
 def authorization(owner_id, subject, purpose):
     if not cfg.librechat_api_url or not cfg.jibre_url or not cfg.jibre_token:
-        raise RuntimeError('Missing private LibreChat configuration')
+        raise RuntimeError('Missing private chat configuration')
     response = httpx.post(cfg.jibre_url + '/v1/token',
         headers={'Authorization': 'Bearer ' + cfg.jibre_token.get_secret_value()},
         json=dict(owner_id=owner_id, subject=subject, purpose=purpose),

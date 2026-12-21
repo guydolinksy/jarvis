@@ -8,7 +8,7 @@ import httpx
 from fastapi import HTTPException
 from pymongo import ReturnDocument
 
-from .core import cfg, db, decrypt, digest, encrypt, events, mongo, now
+from .core import deleted, cfg, db, decrypt, digest, encrypt, events, mongo, now
 from .enrollment import scope
 from . import libre
 
@@ -32,6 +32,8 @@ def validate_key(value):
 
 
 def schedule(uid, session):
+    if deleted(uid, session):
+        return
     # Keep an existing lease until the old writer exits. A stale result may
     # never mark a replacement ready or cancel its pending reconciliation.
     db.credential_sync.update_one({'_id': uid, 'org': cfg.org_id}, {
@@ -63,6 +65,8 @@ def change_key(uid, value):
 
 def identity(uid):
     """Resolve the verified owner independently of onboarding presets."""
+    if deleted(uid):
+        raise Blocked
     owners = set()
     for row in db.onboarding.find({**scope(), '_id': uid, 'verified_until': {'$gt': now()}}):
         if not row.get('subject'):
@@ -81,7 +85,7 @@ def identity(uid):
     if db.onboarding.find_one({'org': cfg.org_id, 'owner': owner, 'uid': {'$ne': uid},
                                'verified_until': {'$gt': now()}}, {'_id': 1}):
         raise Blocked
-    return {'owner_id': owner, 'subject': subject}
+    return {'owner_id': owner, 'subject': subject, 'endpoint': 'LiteLLM'}
 
 
 def credential_status(uid):
@@ -104,7 +108,7 @@ def credential_status(uid):
 
 
 def native_key(method, target, check, key=None):
-    endpoint = 'JarvisLiteLLM'
+    endpoint = 'LiteLLM'
     path = '/api/keys'
     options = {}
     if method == 'GET':
@@ -118,7 +122,7 @@ def native_key(method, target, check, key=None):
         raise Blocked
     check()
     try:
-        headers = libre.authorization(**target, purpose='keys')
+        headers = libre.authorization(target['owner_id'], target['subject'], purpose='keys')
     except libre.Denied:
         raise Blocked from None
     check()
@@ -142,6 +146,8 @@ def generate(uid, owner):
     # Only a missing credential permits generation. Never fall back to the master
     # for inference or pass it to the adapter. Keep the lease on ambiguous failures.
     lease = uuid4().hex
+    if deleted(uid):
+        raise Blocked
     db.users.update_one(owner, {'$setOnInsert': {'org_id': cfg.org_id}}, upsert=True)
     selector = {**owner, 'litellm': {'$exists': False}, 'litellm_revoked': {'$ne': True},
                 'generating': {'$exists': False}}
@@ -177,9 +183,13 @@ def reconcile(job, selector):
     previous = decrypt(job['target']) if job.get('target') else None
     if previous and digest(cfg.org_id, cfg.oidc_issuer, previous['subject']) != uid:
         raise Blocked
-    if target and previous and previous != target and job.get('managed'):
-        # The adapter cannot authorize deleting the former owner's key by guess.
+    if (target and previous and job.get('managed')
+            and any(previous.get(k) != target[k] for k in ('owner_id', 'subject'))):
         raise Blocked
+    if previous and previous.get('endpoint') != 'LiteLLM':
+        # A legacy receipt proves neither ownership nor readiness of the new key.
+        previous = None
+        job = dict(job, managed=False, applied=None)
     revoked = user.get('litellm_revoked', False)
     if revoked and job.get('status') == 'revoked' and (not target or target == previous):
         return 'revoked', {}

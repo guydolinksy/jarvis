@@ -8,6 +8,8 @@ from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, ConfigDict, Field
 from pymongo import UpdateOne
 
+from jarvis_common.mongo import ChannelInbox, GroupEvent
+
 from .auth import current
 from .core import cfg, db, decrypt, digest, encrypt, mongo, now
 
@@ -127,7 +129,7 @@ def members(data, policy):
     if len(ids) != len(data.members) or any(not v or len(v) > 512 or not v.isprintable() or v.strip() != v for v in ids):
         raise HTTPException(422, 'Invalid membership')
     if ids and policy['account'] not in ids:
-        raise HTTPException(403, 'Jarvis is not a member')
+        raise HTTPException(403, 'The service account is not a member')
     return ids
 
 
@@ -209,10 +211,10 @@ def accept(data, row, policy, routes, key, session):
             continue
         cid = choice.get('created_cid') or str(uuid5(NAMESPACE_URL, 'jarvis:group-channel:' + digest(
             choice['_id'], route['owner'], route['uid'])))
-        deliveries.append(dict(_id=digest(event, choice['uid']), org=cfg.org_id, platform=policy['platform'],
+        deliveries.append(ChannelInbox(_id=digest(event, choice['uid']), org=cfg.org_id, platform=policy['platform'],
             channel=key, choice=choice['_id'], version=choice['version'], event=event, epoch=route['epoch'],
             cid=cid, sequence=sequence, created=now(), due=now(), pending=True))
-    receipt = {'_id': event, 'remaining': len(deliveries)}
+    receipt = GroupEvent(_id=event, remaining=len(deliveries))
     if deliveries:
         receipt['payload'] = encrypt(dict(text=data.text, sender=data.sender, thread=data.thread,
                                           message_id=data.message_id))
