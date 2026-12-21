@@ -196,6 +196,78 @@ async def pages(slack, method, key, **params):
         seen.add(cursor)
 
 
+def mailbox(value):
+    if not isinstance(value, str) or len(value) > 254 or not value.isascii():
+        return None
+    if not re.fullmatch(r"[^@\s<>]+@[^@\s<>]+", value) or not value.isprintable():
+        return None
+    return value.lower()
+
+
+async def directory(slack, cfg):
+    """Build a one-pass workspace snapshot, excluding ambiguous mailboxes in both directions."""
+    seen = set()
+    owners = {}
+    verified = {}
+    async for user in pages(slack, "users.list", "members", team_id=cfg["team_id"]):
+        member = user["id"]
+        if member in seen:
+            raise InvalidJob
+        seen.add(member)
+        email = mailbox((user.get("profile") or {}).get("email"))
+        if not email or user.get("deleted") is True:
+            continue
+        owners[email] = member if email not in owners else None
+        if (user.get("team_id") == cfg["team_id"] and member != cfg["user_id"]
+                and re.fullmatch(r"[UW][A-Z0-9]{1,63}", member)
+                and user.get("deleted") is False and user.get("is_bot") is False
+                and not user.get("is_app_user") and not user.get("is_stranger")
+                and not user.get("is_invited_user") and user.get("is_email_confirmed") is True):
+            verified[member] = email
+    return {member: email for member, email in verified.items() if owners[email] == member}
+
+
+class Directory:
+    def __init__(self):
+        self.lock = asyncio.Lock()
+        self.scope = None
+        self.expires = 0
+        self.members = {}
+
+    async def resolve(self, be, slack, cfg):
+        async with self.lock:
+            scope = (cfg["instance"], cfg["user_id"], cfg["revision"], digest(cfg["directory"]))
+            if self.scope == scope and time.monotonic() < self.expires:
+                return cfg, self.members
+            members = await directory(slack, cfg)
+            by_email = {email: member for member, email in members.items()}
+            identities = []
+            seen = set()
+            matched = set()
+            for person in cfg["directory"]:
+                member = by_email.get(mailbox(person["email"]))
+                uid = person["uid"]
+                if member:
+                    if member in matched or uid in seen:
+                        raise InvalidJob
+                    matched.add(member)
+                    seen.add(uid)
+                    identities.append(dict(uid=uid, member_id=member))
+            response = await be.post("slack/identities", json=dict(
+                revision=cfg["revision"], instance=cfg["instance"], account=cfg["user_id"],
+                identities=identities))
+            response.raise_for_status()
+            updated = response.json()
+            if (updated["instance"] != cfg["instance"] or updated["team_id"] != cfg["team_id"]
+                    or updated["user_id"] != cfg["user_id"] or updated["token"] != cfg["token"]
+                    or updated["enabled"] is not True or updated["directory"] != cfg["directory"]):
+                raise InvalidJob
+            self.scope = (*scope[:2], updated["revision"], scope[3])
+            self.members = members
+            self.expires = time.monotonic() + 60
+            return updated, members
+
+
 async def membership(slack, channel, service):
     started = time.monotonic()
     members = set()
@@ -237,7 +309,8 @@ async def sync_channel(be, slack, cfg, route, binding):
             return
         sender = msg.get("user")
         if (msg.get("type") == "message" and sender != cfg["user_id"]
-                and sender in route["members"] and not msg.get("bot_id") and not msg.get("app_id")
+                and sender in route["members"] and sender in cfg["_verified"]
+                and not msg.get("bot_id") and not msg.get("app_id")
                 and msg.get("subtype") in (None, "file_share", "me_message", "thread_broadcast")
                 and msg.get("team", cfg["team_id"]) == cfg["team_id"]
                 and msg.get("text", "").strip()):
@@ -276,7 +349,7 @@ async def sync_channel(be, slack, cfg, route, binding):
 
 
 async def direct_messages(be, slack, cfg):
-    allowed = set(cfg["allowed_senders"])
+    allowed = set(cfg["allowed_senders"]).intersection(cfg["_verified"])
     service = cfg["user_id"]
     async for dm in pages(slack, "conversations.list", "channels", types="im", exclude_archived=True):
         sender, channel = dm.get("user"), dm["id"]
@@ -334,7 +407,17 @@ async def onboarding(be, slack, cfg):
     if response.status_code != 200:
         raise InvalidJob
     job = response.json()
-    recipient = job["recipient"]
+    if job.get("email") is not None:
+        email = mailbox(job["email"])
+        recipient = next((member for member, address in cfg["_verified"].items()
+                          if address == email), None)
+        if (not recipient or job.get("recipient") not in (None, recipient)
+                or sum(mailbox(person["email"]) == email for person in cfg["directory"]) != 1):
+            raise InvalidJob
+    else:
+        recipient = job["recipient"]
+        if recipient not in cfg["_verified"]:
+            raise InvalidJob
     if (not re.fullmatch(r"[UW][A-Z0-9]{1,63}", recipient) or recipient == cfg["user_id"]
             or not job["text"].strip() or not re.fullmatch(r"[A-Za-z0-9_-]+", job["id"])):
         raise InvalidJob
@@ -345,7 +428,8 @@ async def onboarding(be, slack, cfg):
     if (not result.get("ok") or dm.get("is_im") is not True or dm.get("user") != recipient
             or dm.get("is_ext_shared") or not re.fullmatch(r"D[A-Z0-9]+", dm["id"])):
         raise InvalidJob
-    mapped = await be.post(f"slack/outbound/{job['id']}", json=dict(revision=revision, channel_id=dm["id"]))
+    mapped = await be.post(f"slack/outbound/{job['id']}",
+                           json=dict(revision=revision, channel_id=dm["id"], recipient=recipient))
     if mapped.status_code != 204:
         raise InvalidJob
     # One attempt only. An ambiguous transport failure must never replay the send.
@@ -356,13 +440,13 @@ async def onboarding(be, slack, cfg):
         raise InvalidJob
 
 
-async def service_sync(be, mode, cache):
+async def service_sync(be, mode, cache, resolver):
     response = await be.get("slack")
     if response.status_code == 403:
         return
     response.raise_for_status()
     cfg = response.json()
-    if cfg["enabled"] is not True or (mode != "outbound" and cfg["receive_enabled"] is not True):
+    if cfg["enabled"] is not True or (mode not in ("outbound", "identities") and cfg["receive_enabled"] is not True):
         return
     team, service, token = cfg["team_id"], cfg["user_id"], cfg["token"]
     if not (team == cfg["instance"] and re.fullmatch(r"T[A-Z0-9]+", team)
@@ -374,6 +458,10 @@ async def service_sync(be, mode, cache):
         identity = await slack_get(slack, "auth.test")
         if identity["team_id"] != team or identity["user_id"] != service:
             raise InvalidJob
+        cfg, verified = await resolver.resolve(be, slack, cfg)
+        cfg["_verified"] = verified
+        if mode == "identities" or (mode != "outbound" and cfg["receive_enabled"] is not True):
+            return
         if mode == "outbound":
             await onboarding(be, slack, cfg)
         elif mode == "direct":
@@ -384,14 +472,14 @@ async def service_sync(be, mode, cache):
             await groups(be, slack, cfg, known, mode == "history")
 
 
-async def service_loop(be, mode):
+async def service_loop(be, mode, resolver):
     cache = {}
     while True:
         try:
-            await service_sync(be, mode, cache)
+            await service_sync(be, mode, cache, resolver)
         except Exception:
             print(f"Slack {mode} synchronization deferred", flush=True)
-        await asyncio.sleep(90 if mode == "membership" else 30)
+        await asyncio.sleep({"membership": 90, "identities": 60}.get(mode, 30))
 
 
 def backend_origin():
@@ -426,8 +514,9 @@ async def main():
                                      headers=be.headers, follow_redirects=False,
                                      verify=ssl.create_default_context(),
                                      trust_env=False) as routing:
-            modes = ("direct", "membership", "history", "outbound")
-            await asyncio.gather(mining_loop(be), *(service_loop(routing, mode) for mode in modes))
+            resolver = Directory()
+            modes = ("identities", "direct", "membership", "history", "outbound")
+            await asyncio.gather(mining_loop(be), *(service_loop(routing, mode, resolver) for mode in modes))
 
 
 async def mining_loop(be):
