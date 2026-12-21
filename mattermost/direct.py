@@ -1,5 +1,7 @@
 """Dedicated service account routing and explicitly queued onboarding DMs."""
+from collections import Counter
 from datetime import datetime, timezone
+import re
 from threading import Lock, Thread
 import time
 from urllib.error import HTTPError
@@ -10,6 +12,99 @@ from transport import identifier, origin, posts, request
 
 # Serialize discovery writes from the periodic refresh and the delivery loop.
 discovery_lock = Lock()
+identity_lock = Lock()
+identity_cache = None
+
+
+class UnverifiedAccount(ValueError):
+    pass
+
+
+def address(value):
+    if (not isinstance(value, str) or len(value) > 254
+            or not re.fullmatch(r"[^@\s/\\\x00-\x1f\x7f]+@[^@\s/\\\x00-\x1f\x7f]+", value)):
+        raise ValueError("Invalid directory address")
+    return value.lower()
+
+
+def profile(config, path):
+    row = request(config["base_url"] + "/api/v4/users/" + path, config["token"])
+    try:
+        user = identifier(row["id"])
+        email = address(row["email"])
+    except (KeyError, ValueError) as error:
+        raise UnverifiedAccount("Missing profile evidence") from error
+    if (user == config["user_id"] or row.get("email_verified") is not True
+            or row.get("delete_at") != 0 or row.get("is_bot") or row.get("remote_id")):
+        raise UnverifiedAccount("Unverified Mattermost account")
+    return user, email
+
+
+def resolve(config, email):
+    """Require the site's unique email lookup and immutable ID lookup to agree."""
+    email = address(email)
+    user, actual = profile(config, "email/" + quote(email, safe=""))
+    if actual != email or profile(config, user) != (user, email):
+        raise UnverifiedAccount("Inconsistent Mattermost account")
+    return user
+
+
+def directory(config):
+    rows = []
+    for row in config["directory"]:
+        uid = row["uid"]
+        if not isinstance(uid, str) or not uid.strip():
+            raise ValueError("Invalid directory UID")
+        rows.append((uid, address(row["email"])))
+    return tuple(sorted(rows))
+
+
+def mappings(config, rows):
+    uids = Counter(uid for uid, _ in rows)
+    emails = Counter(email for _, email in rows)
+    matches = []
+    for uid, email in rows:
+        if uids[uid] != 1 or emails[email] != 1:
+            continue
+        try:
+            member = resolve(config, email)
+        except HTTPError as error:
+            if error.code != 404:
+                raise
+            continue
+        except UnverifiedAccount:
+            continue
+        matches.append((member, uid, email))
+    counts = Counter(member for member, _, _ in matches)
+    return {member: (uid, email) for member, uid, email in matches if counts[member] == 1}
+
+
+def synchronize(api, config):
+    """Share one scoped snapshot across onboarding, discovery and delivery."""
+    global identity_cache
+    with identity_lock:
+        rows = directory(config)
+        scope = (config["instance"], config["user_id"], rows)
+        if (identity_cache and identity_cache[0] == (scope, config["revision"])
+                and time.monotonic() < identity_cache[1]):
+            return dict(config, verified=identity_cache[2])
+        verified = mappings(config, rows)
+        updated = api("/identities", dict(
+            revision=config["revision"], instance=config["instance"], account=config["user_id"],
+            identities=[dict(uid=uid, member_id=member) for member, (uid, _) in verified.items()]))
+        if (not updated["enabled"] or updated["base_url"] != config["base_url"]
+                or updated["token"] != config["token"]
+                or (updated["instance"], updated["user_id"], directory(updated)) != scope):
+            raise ValueError("Directory or service changed during resolution")
+        identity_cache = (scope, updated["revision"]), time.monotonic() + 60, verified
+        return dict(updated, verified=verified)
+
+
+def verify_member(config, member):
+    _, email = config["verified"][identifier(member)]
+    if resolve(config, email) != member:
+        raise ValueError("Mattermost identity changed")
+    return email
 
 
 def cutoff(value):
@@ -109,7 +204,7 @@ def discover(api, config, info):
         return
     if kind == "D":
         sender = next(user for user in users if user != config["user_id"])
-        if sender not in config["allowed_senders"]:
+        if sender not in config["verified"] or sender not in config["allowed_senders"]:
             return
         key = dict(revision=config["revision"], channel_id=channel)
         routing = dict(key, sender=sender, channel_type="D", instance=config["instance"],
@@ -146,6 +241,9 @@ def deliver(api, config, work):
                 or post.get("type") or post.get("delete_at")
                 or post.get("props", {}).get("from_webhook") or not post["message"].strip()):
             continue
+        if sender not in config["verified"]:
+            continue
+        verify_member(config, sender)
         if snapshot(config, channel, kind) != routing["members"]:
             # Discovery must persist the changed membership before any more deliveries.
             return
@@ -203,7 +301,14 @@ def onboard(api, config):
     job = api("/outbound?" + urlencode({"revision": revision}))
     if job is None:
         return
-    recipient = identifier(job["recipient"])
+    if "email" in job:
+        email = address(job["email"])
+        recipient = resolve(config, email)
+        if config["verified"][recipient][1] != email:
+            raise ValueError("Onboarding identity changed")
+    else:
+        recipient = identifier(job["recipient"])
+        verify_member(config, recipient)
     service = config["user_id"]
     if recipient == service:
         raise ValueError("Invalid onboarding recipient")
@@ -213,9 +318,10 @@ def onboard(api, config):
     channel = identifier(dm["id"])
     if dm["type"] != "D" or snapshot(config, channel, "D") != sorted([service, recipient]):
         raise ValueError("Unverified onboarding DM")
+    verify_member(config, recipient)
     # The grant is single-use. Never retry an ambiguous platform write.
     api("/outbound/" + quote(job["id"], safe=""),
-        dict(revision=revision, channel_id=channel), expected_status=204)
+        dict(revision=revision, channel_id=channel, recipient=recipient), expected_status=204)
     request(base + "/posts", token, dict(channel_id=channel, message=job["text"]))
 
 
@@ -231,7 +337,7 @@ def loop(api, action, interval):
                 account = request(base + "/api/v4/users/me", config["token"])
                 if account["id"] != identifier(config["user_id"]) or account.get("delete_at"):
                     raise ValueError("Wrong service account")
-                action(api, config)
+                action(api, synchronize(api, config))
         except HTTPError as error:
             if error.code != 403:
                 print("Service HTTP", error.code)
