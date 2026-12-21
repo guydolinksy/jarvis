@@ -8,10 +8,15 @@ import os
 import re
 import ssl
 import time
+from collections import Counter
 from datetime import datetime, timezone
+from functools import cache
 from urllib.parse import quote, urlsplit
 
 import httpx
+from jarvis_common.codec import normalize_email
+from jarvis_common.connector_credentials import open_credential
+from pymongo import AsyncMongoClient
 
 logging.disable(logging.CRITICAL)
 
@@ -39,6 +44,15 @@ async def post(be, path, body):
     if response.status_code in (400, 401, 403, 404, 422):
         raise InvalidJob
     raise RuntimeError("Worker API unavailable")
+
+
+@cache
+def tls_context():
+    context = ssl.create_default_context()
+    ca_file = os.getenv("JARVIS_CA_FILE")
+    if ca_file is not None:
+        context.load_verify_locations(cafile=ca_file)
+    return context
 
 
 async def slack_get(client, method, *, replay=True, **params):
@@ -92,7 +106,7 @@ async def mine(job, update):
         state = {"scope": scope, "index": 0}
     async with httpx.AsyncClient(base_url="https://slack.com/api/", timeout=30,
                                  headers={"Authorization": "Bearer " + token},
-                                 trust_env=False) as slack:
+                                 verify=tls_context(), trust_env=False) as slack:
         identity = await slack_get(slack, "auth.test")
         if identity.get("team_id") != team or identity.get("user_id") != user or identity.get("bot_id"):
             raise InvalidJob
@@ -197,18 +211,19 @@ async def pages(slack, method, key, **params):
 
 
 def mailbox(value):
-    if not isinstance(value, str) or len(value) > 254 or not value.isascii():
+    value = normalize_email(value)
+    if len(value) > 254:
         return None
     if not re.fullmatch(r"[^@\s<>]+@[^@\s<>]+", value) or not value.isprintable():
         return None
-    return value.lower()
+    return value
 
 
 async def directory(slack, cfg):
     """Build a one-pass workspace snapshot, excluding ambiguous mailboxes in both directions."""
     seen = set()
     owners = {}
-    verified = {}
+    eligible = {}
     async for user in pages(slack, "users.list", "members", team_id=cfg["team_id"]):
         member = user["id"]
         if member in seen:
@@ -222,50 +237,60 @@ async def directory(slack, cfg):
                 and re.fullmatch(r"[UW][A-Z0-9]{1,63}", member)
                 and user.get("deleted") is False and user.get("is_bot") is False
                 and not user.get("is_app_user") and not user.get("is_stranger")
-                and not user.get("is_invited_user") and user.get("is_email_confirmed") is True):
-            verified[member] = email
-    return {member: email for member, email in verified.items() if owners[email] == member}
+                and not user.get("is_invited_user")):
+            eligible[member] = email
+    return {member: email for member, email in eligible.items() if owners[email] == member}
 
 
 class Directory:
-    def __init__(self):
+    def __init__(self, credentials, bearer):
+        self.credentials = credentials
+        self.bearer = bearer
         self.lock = asyncio.Lock()
         self.scope = None
         self.expires = 0
         self.members = {}
+        self.matched = {}
 
-    async def resolve(self, be, slack, cfg):
+    async def service_token(self, cfg):
+        credential_id = cfg["credential_id"]
+        if not isinstance(credential_id, str) or not credential_id.strip() or "token" in cfg:
+            raise InvalidJob
+        document = await self.credentials.find_one({"_id": credential_id})
+        if document is None:
+            raise InvalidJob
+        return open_credential("slack", credential_id, self.bearer, document)
+
+    async def resolve(self, be, slack, cfg, token):
         async with self.lock:
             scope = (cfg["instance"], cfg["user_id"], cfg["revision"], digest(cfg["directory"]))
             if self.scope == scope and time.monotonic() < self.expires:
-                return cfg, self.members
+                return cfg, self.members, self.matched
             members = await directory(slack, cfg)
             by_email = {email: member for member, email in members.items()}
             identities = []
-            seen = set()
-            matched = set()
-            for person in cfg["directory"]:
-                member = by_email.get(mailbox(person["email"]))
-                uid = person["uid"]
-                if member:
-                    if member in matched or uid in seen:
-                        raise InvalidJob
-                    matched.add(member)
-                    seen.add(uid)
+            people = [(person["uid"], mailbox(person["email"])) for person in cfg["directory"]]
+            addresses = Counter(email for _, email in people)
+            uids = Counter(uid for uid, _ in people)
+            for uid, email in people:
+                member = by_email.get(email)
+                if member and addresses[email] == 1 and uids[uid] == 1:
                     identities.append(dict(uid=uid, member_id=member))
             response = await be.post("slack/identities", json=dict(
                 revision=cfg["revision"], instance=cfg["instance"], account=cfg["user_id"],
                 identities=identities))
             response.raise_for_status()
             updated = response.json()
+            refreshed_token = await self.service_token(updated)
             if (updated["instance"] != cfg["instance"] or updated["team_id"] != cfg["team_id"]
-                    or updated["user_id"] != cfg["user_id"] or updated["token"] != cfg["token"]
-                    or updated["enabled"] is not True or updated["directory"] != cfg["directory"]):
+                    or updated["user_id"] != cfg["user_id"] or refreshed_token != token
+                    or updated["directory"] != cfg["directory"]):
                 raise InvalidJob
             self.scope = (*scope[:2], updated["revision"], scope[3])
             self.members = members
             self.expires = time.monotonic() + 60
-            return updated, members
+            self.matched = {item["member_id"]: members[item["member_id"]] for item in identities}
+            return updated, members, self.matched
 
 
 async def membership(slack, channel, service):
@@ -282,7 +307,19 @@ async def membership(slack, channel, service):
     return sorted(members) if service in members else []
 
 
+@cache
+def opt_in_channels():
+    channels = json.loads(os.getenv("REQUIRE_OPT_IN_CHANNELS", "[]"))
+    if not isinstance(channels, list) or not all(
+            isinstance(channel, str) and re.fullmatch(r"[CG][A-Z0-9]{1,63}", channel)
+            for channel in channels):
+        raise SystemExit("REQUIRE_OPT_IN_CHANNELS must be a JSON array of Slack channel IDs")
+    return frozenset(channels)
+
+
 async def discover(be, route):
+    if route["channel_type"] == "group":
+        route = dict(route, require_opt_in=route["channel_id"] in opt_in_channels())
     response = await be.post("slack/channels", json=route)
     if response.status_code != 200:
         raise InvalidJob
@@ -294,7 +331,7 @@ async def sync_channel(be, slack, cfg, route, binding):
     group = route["channel_type"] == "group"
     previous = binding["cursor"]
     since = max(slack_time(cfg["receive_since"]), slack_time(binding["since"]))
-    if not group:
+    if not group and route["sender"] in cfg["sender_since"]:
         since = max(since, slack_time(cfg["sender_since"][route["sender"]]))
     oldest = max(since, timestamp(previous)) if previous is not None else since
     latest = f"{time.time() - 2:.6f}"
@@ -309,7 +346,7 @@ async def sync_channel(be, slack, cfg, route, binding):
             return
         sender = msg.get("user")
         if (msg.get("type") == "message" and sender != cfg["user_id"]
-                and sender in route["members"] and sender in cfg["_verified"]
+                and sender in route["members"] and sender in cfg["_eligible"]
                 and not msg.get("bot_id") and not msg.get("app_id")
                 and msg.get("subtype") in (None, "file_share", "me_message", "thread_broadcast")
                 and msg.get("team", cfg["team_id"]) == cfg["team_id"]
@@ -333,12 +370,29 @@ async def sync_channel(be, slack, cfg, route, binding):
                 await discover(be, dict(route, members=current))
                 return
         payload = dict(route, sender=sender, message_id=f"{channel}:{ts}", text=text)
-        if group:
-            payload["occurred_at"] = datetime.fromtimestamp(int(ts[:10]), timezone.utc).replace(
-                microsecond=int(ts[11:])).isoformat()
+        payload["occurred_at"] = datetime.fromtimestamp(int(ts[:10]), timezone.utc).replace(
+            microsecond=int(ts[11:])).isoformat()
         response = await be.post("slack/inbound", json=payload)
-        if response.status_code != 200 or response.json()["status"] not in ("accepted", "duplicate"):
+        if response.status_code != 200:
             raise InvalidJob
+        result = response.json()
+        if result["status"] not in ("accepted", "duplicate"):
+            raise InvalidJob
+        error = result.get("walk_in_error")
+        if (route["channel_type"] == "D" and result["status"] == "accepted"
+                and sender == route["sender"] and isinstance(error, str)
+                and error.strip() and len(error) <= 4000):
+            # The accepted event owns the only send attempt, even if the cursor write fails.
+            try:
+                sent = await slack.post("chat.postMessage", json=dict(
+                    channel=channel, text=error, mrkdwn=False, parse="none",
+                    unfurl_links=False, unfurl_media=False))
+                sent.raise_for_status()
+                receipt = sent.json()
+                if receipt.get("ok") is not True or receipt.get("channel") != channel:
+                    raise InvalidJob
+            except (httpx.HTTPError, ValueError, AttributeError, InvalidJob):
+                print("Slack walk-in reply unconfirmed", flush=True)
         offset = dict(revision=route["revision"], channel_id=channel, previous=previous, cursor=ts)
         if group:
             offset.update(channel_type="group", instance=cfg["instance"])
@@ -349,17 +403,17 @@ async def sync_channel(be, slack, cfg, route, binding):
 
 
 async def direct_messages(be, slack, cfg):
-    allowed = set(cfg["allowed_senders"]).intersection(cfg["_verified"])
     service = cfg["user_id"]
     async for dm in pages(slack, "conversations.list", "channels", types="im", exclude_archived=True):
         sender, channel = dm.get("user"), dm["id"]
         if (dm.get("is_im") is not True or dm.get("is_mpim") or dm.get("is_ext_shared")
-                or sender not in allowed or sender == service
+                or sender not in cfg["_eligible"] or sender == service or dm.get("is_archived")
                 or not re.fullmatch(r"[UW][A-Z0-9]+", sender)
                 or not re.fullmatch(r"D[A-Z0-9]+", channel)):
             continue
         route = dict(revision=cfg["revision"], instance=cfg["instance"], channel_type="D",
-                     channel_id=channel, sender=sender, members=[service, sender])
+                     channel_id=channel, sender=sender, members=[service, sender],
+                     verified_email=cfg["_eligible"][sender])
         try:
             await sync_channel(be, slack, cfg, route, await discover(be, route))
         except Exception:
@@ -399,6 +453,24 @@ async def groups(be, slack, cfg, known, read_history):
             known.discard(channel)
 
 
+def invitation_text(job):
+    text, skills = job["text"], job["skills"]
+    if not isinstance(text, str) or not isinstance(skills, list):
+        raise InvalidJob
+    lines = [text] if text.strip() else []
+    for skill in skills:
+        if not isinstance(skill, dict):
+            raise InvalidJob
+        name, message = skill["name"], skill["message"]
+        if not all(isinstance(part, str) and part.strip() for part in (name, message)):
+            raise InvalidJob
+        name, message = (" ".join(part.strip().splitlines()) for part in (name, message))
+        lines.append(f"{name} - {message}")
+    if not lines:
+        raise InvalidJob
+    return "\n".join(lines)
+
+
 async def onboarding(be, slack, cfg):
     revision = cfg["revision"]
     response = await be.get("slack/outbound", params={"revision": revision})
@@ -407,37 +479,74 @@ async def onboarding(be, slack, cfg):
     if response.status_code != 200:
         raise InvalidJob
     job = response.json()
-    if job.get("email") is not None:
+    if not re.fullmatch(r"[A-Za-z0-9_-]+", job["id"]):
+        raise InvalidJob
+    try:
+        text = invitation_text(job)
+        channel = await prepare_invitation(be, slack, cfg, job)
+    except httpx.TimeoutException:
+        raise
+    except (InvalidJob, KeyError, TypeError, ValueError, AttributeError, httpx.HTTPError):
+        # No message submission was attempted.
+        if "email" in job:
+            await report_invitation(be, job["id"], revision, "failure")
+        raise
+
+    # Never replay a submission or infer its outcome from a transport error.
+    sent = await slack.post("chat.postMessage", json=dict(channel=channel, text=text,
+                            mrkdwn=False, parse="none", unfurl_links=False, unfurl_media=False))
+    if 400 <= sent.status_code < 500 and sent.status_code != 408:
+        accepted = False
+    else:
+        sent.raise_for_status()
+        receipt = sent.json()
+        accepted = receipt["ok"]
+        if accepted is True:
+            if receipt.get("channel") != channel:
+                raise InvalidJob
+            timestamp(receipt["ts"])
+        elif (accepted is not False or not isinstance(receipt.get("error"), str)
+              or receipt["error"] in ("", "request_timeout", "internal_error", "fatal_error")):
+            raise InvalidJob
+    if "email" in job:
+        await report_invitation(be, job["id"], revision, "success" if accepted else "failure")
+    if not accepted:
+        raise InvalidJob
+
+
+async def report_invitation(be, job_id, revision, status):
+    response = await be.post(f"slack/outbound/{job_id}/result",
+                             json=dict(revision=revision, status=status))
+    response.raise_for_status()
+
+
+async def prepare_invitation(be, slack, cfg, job):
+    if "email" in job:
         email = mailbox(job["email"])
-        recipient = next((member for member, address in cfg["_verified"].items()
-                          if address == email), None)
-        if (not recipient or job.get("recipient") not in (None, recipient)
-                or sum(mailbox(person["email"]) == email for person in cfg["directory"]) != 1):
+        matches = [member for member, address in cfg["_matched"].items() if address == email]
+        if len(matches) != 1:
+            raise InvalidJob
+        recipient = matches[0]
+        if job.get("recipient") not in (None, recipient):
             raise InvalidJob
     else:
         recipient = job["recipient"]
-        if recipient not in cfg["_verified"]:
+        if recipient not in cfg["_matched"]:
             raise InvalidJob
-    if (not re.fullmatch(r"[UW][A-Z0-9]{1,63}", recipient) or recipient == cfg["user_id"]
-            or not job["text"].strip() or not re.fullmatch(r"[A-Za-z0-9_-]+", job["id"])):
+    if not re.fullmatch(r"[UW][A-Z0-9]{1,63}", recipient) or recipient == cfg["user_id"]:
         raise InvalidJob
     opened = await slack.post("conversations.open", json={"users": recipient, "return_im": True})
     opened.raise_for_status()
     result = opened.json()
     dm = result["channel"]
-    if (not result.get("ok") or dm.get("is_im") is not True or dm.get("user") != recipient
+    if (result.get("ok") is not True or dm.get("is_im") is not True or dm.get("user") != recipient
             or dm.get("is_ext_shared") or not re.fullmatch(r"D[A-Z0-9]+", dm["id"])):
         raise InvalidJob
     mapped = await be.post(f"slack/outbound/{job['id']}",
-                           json=dict(revision=revision, channel_id=dm["id"], recipient=recipient))
+                           json=dict(revision=cfg["revision"], channel_id=dm["id"], recipient=recipient))
     if mapped.status_code != 204:
         raise InvalidJob
-    # One attempt only. An ambiguous transport failure must never replay the send.
-    sent = await slack.post("chat.postMessage", json=dict(channel=dm["id"], text=job["text"],
-                            mrkdwn=False, unfurl_links=False, unfurl_media=False))
-    sent.raise_for_status()
-    if not sent.json().get("ok"):
-        raise InvalidJob
+    return dm["id"]
 
 
 async def service_sync(be, mode, cache, resolver):
@@ -446,21 +555,20 @@ async def service_sync(be, mode, cache, resolver):
         return
     response.raise_for_status()
     cfg = response.json()
-    if cfg["enabled"] is not True or (mode not in ("outbound", "identities") and cfg["receive_enabled"] is not True):
-        return
-    team, service, token = cfg["team_id"], cfg["user_id"], cfg["token"]
+    team, service, token = cfg["team_id"], cfg["user_id"], await resolver.service_token(cfg)
     if not (team == cfg["instance"] and re.fullmatch(r"T[A-Z0-9]+", team)
             and re.fullmatch(r"[UW][A-Z0-9]+", service) and re.fullmatch(r"xox[bp]-[!-~]+", token)):
         raise InvalidJob
     async with httpx.AsyncClient(base_url="https://slack.com/api/", timeout=30,
                                  headers={"Authorization": "Bearer " + token},
-                                 verify=ssl.create_default_context(), trust_env=False) as slack:
+                                 verify=tls_context(), trust_env=False) as slack:
         identity = await slack_get(slack, "auth.test")
         if identity["team_id"] != team or identity["user_id"] != service:
             raise InvalidJob
-        cfg, verified = await resolver.resolve(be, slack, cfg)
-        cfg["_verified"] = verified
-        if mode == "identities" or (mode != "outbound" and cfg["receive_enabled"] is not True):
+        cfg, eligible, matched = await resolver.resolve(be, slack, cfg, token)
+        cfg["_eligible"] = eligible
+        cfg["_matched"] = matched
+        if mode == "identities":
             return
         if mode == "outbound":
             await onboarding(be, slack, cfg)
@@ -501,22 +609,84 @@ def backend_origin():
     return parsed.scheme + "://" + parsed.netloc
 
 
+def backend_client(base_url, token, config_id=None):
+    headers = {"Authorization": "Bearer " + token}
+    if config_id is not None:
+        headers["X-Jarvis-Config-Id"] = config_id
+    return httpx.AsyncClient(base_url=base_url, timeout=30, headers=headers,
+                             follow_redirects=False, verify=tls_context(), trust_env=False)
+
+
+async def run_account(base_url, token, credentials, config_id):
+    resolver = Directory(credentials, token)
+    async with backend_client(base_url, token, config_id) as routing:
+        async with asyncio.TaskGroup() as tasks:
+            for mode in ("identities", "direct", "membership", "history", "outbound"):
+                tasks.create_task(service_loop(routing, mode, resolver))
+
+
+async def list_configs(index):
+    response = await index.get("slack/configs")
+    response.raise_for_status()
+    rows = response.json()["configs"]
+    if not isinstance(rows, list):
+        raise InvalidJob
+    configs = {}
+    for row in rows:
+        if not isinstance(row, dict):
+            raise InvalidJob
+        key, revision = row.get("config_id"), row.get("revision")
+        if not isinstance(key, str) or not re.fullmatch(r"[!-~]+", key) or "," in key:
+            continue
+        # A repeated ID cannot safely select a single account.
+        if key in configs or not isinstance(revision, str) or not revision.strip():
+            configs[key] = None
+        else:
+            configs[key] = revision
+    return {key: revision for key, revision in configs.items() if revision is not None}
+
+
+async def supervise_accounts(base_url, token, credentials):
+    running = {}
+    async with backend_client(base_url, token) as index:
+        try:
+            while True:
+                try:
+                    desired = await list_configs(index)
+                except (httpx.HTTPError, InvalidJob, ValueError, KeyError, TypeError):
+                    # Existing loops reauthorize with BE on every pass.
+                    print("Slack configuration refresh deferred", flush=True)
+                    await asyncio.sleep(10)
+                    continue
+                retired = []
+                for key, (revision, task) in list(running.items()):
+                    if task.done() or desired.get(key) != revision:
+                        task.cancel()
+                        retired.append(task)
+                        del running[key]
+                # Close old sessions before another worker can claim for the same ID.
+                await asyncio.gather(*retired, return_exceptions=True)
+                for key, revision in desired.items():
+                    if key not in running:
+                        task = asyncio.create_task(run_account(base_url, token, credentials, key))
+                        running[key] = revision, task
+                await asyncio.sleep(10)
+        finally:
+            for _, task in running.values():
+                task.cancel()
+            await asyncio.gather(*(task for _, task in running.values()), return_exceptions=True)
+
+
 async def main():
+    opt_in_channels()
     origin = backend_origin()
     token = os.environ["JARVIS_WORKER_TOKEN"]
     if not token.strip():
         raise SystemExit("Invalid worker configuration")
-    async with httpx.AsyncClient(base_url=origin + "/api/v1/workers/slack/", timeout=30,
-                                 headers={"Authorization": "Bearer " + token},
-                                 follow_redirects=False, verify=ssl.create_default_context(),
-                                 trust_env=False) as be:
-        async with httpx.AsyncClient(base_url=origin + "/api/v1/internal/", timeout=30,
-                                     headers=be.headers, follow_redirects=False,
-                                     verify=ssl.create_default_context(),
-                                     trust_env=False) as routing:
-            resolver = Directory()
-            modes = ("identities", "direct", "membership", "history", "outbound")
-            await asyncio.gather(mining_loop(be), *(service_loop(routing, mode, resolver) for mode in modes))
+    async with backend_client(origin + "/api/v1/workers/slack/", token) as be:
+        async with AsyncMongoClient(os.environ["MONGO_URL"], timeoutMS=10000) as mongo:
+            await asyncio.gather(mining_loop(be), supervise_accounts(
+                origin + "/api/v1/internal/", token, mongo["jarvis"]["connector_credentials"]))
 
 
 async def mining_loop(be):
