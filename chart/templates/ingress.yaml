@@ -20,9 +20,23 @@ spec:
     - host: {{ required "ingress.host is required" .Values.ingress.host | quote }}
       http:
         paths:
+          {{- $action := include "jarvis.mattermostActionPath" . }}
+          {{- $mattermost := get (default dict .Values.mattermost) "enabled" }}
+          {{- if $mattermost }}
+          - path: {{ $action | quote }}
+            pathType: Exact
+            backend:
+              service:
+                name: {{ .Release.Name }}-mattermost
+                port:
+                  number: {{ .Values.workloads.mattermost.port }}
+          {{- end }}
           {{- range .Values.ingress.paths }}
-          {{- if has .component (list "jabber" "jibre" "librechat-api" "librechat-internal") }}
-          {{- fail "Jabber MCP, Jibre and delegated Chat access are internal only" }}
+          {{- if or (eq .component "mattermost") (and $mattermost (eq .path $action)) }}
+          {{- fail "The chart manages the exact Mattermost action route automatically" }}
+          {{- end }}
+          {{- if has .component (list "jabber" "teams" "jibre" "librechat-internal") }}
+          {{- fail "Jabber MCP, Teams MCP, Jibre and the internal Chat Service are internal only" }}
           {{- end }}
           {{- $w := index $.Values.workloads .component }}
           - path: {{ .path | quote }}

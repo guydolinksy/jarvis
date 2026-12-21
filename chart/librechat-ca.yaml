@@ -1,0 +1,23 @@
+# Optional parent values overlay for stock LibreChat. Apply before site overrides.
+# With trust.librechat.pem set, Jarvis creates the ConfigMap named below.
+# Otherwise provide an existing ConfigMap in the release namespace and set
+# name and key below to match. Keep path: ca.pem. Helm replaces lists, so
+# include any custom uploads claim and other site mounts in the final lists.
+# Node adds these roots for all outbound TLS and continues checking hostnames.
+librechat:
+  librechat:
+    configEnv:
+      NODE_EXTRA_CA_CERTS: /etc/oidc-trust/ca.pem
+  volumes:
+    - name: uploads
+      persistentVolumeClaim: {claimName: jarvis-chat-uploads}
+    - name: oidc-trust
+      configMap:
+        name: jarvis-librechat-trust
+        items: [{key: ca.pem, path: ca.pem}]
+  volumeMounts:
+    - name: uploads
+      mountPath: /app/uploads
+    - name: oidc-trust
+      mountPath: /etc/oidc-trust
+      readOnly: true

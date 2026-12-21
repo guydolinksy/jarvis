@@ -29,6 +29,9 @@ dependencies:
   - name: mattermost
     version: "0.1.0"
     condition: mattermost.enabled
+  - name: teams
+    version: "0.1.0"
+    condition: teams.enabled
   - name: gs
     version: "0.1.0"
     condition: gs.enabled

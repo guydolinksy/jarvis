@@ -1,3 +1,5 @@
+{{- define "jarvis.mattermostActionPath" -}}/api/mattermost/action{{- end -}}
+
 {{/* Build the origin from the same Service name and port used by workloads.yaml. */}}
 {{- define "jarvis.beOrigin" -}}
 {{- $be := .Values.workloads.be -}}

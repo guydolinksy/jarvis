@@ -1,26 +1,22 @@
 {{- define "jarvis.gs.cronjob" -}}
 {{- $g := .Values.gs -}}
-{{- if not (has $g.provider (list "ldap" "keycloak")) }}{{ fail "Set gs.provider to ldap or keycloak" }}{{ end -}}
 {{- if lt (int $g.ttlSeconds) 60 }}{{ fail "gs.ttlSeconds must be at least 60" }}{{ end -}}
 {{- $image := $g.image -}}
 {{- $prefix := .Values.global.imagePrefix -}}
 {{- if hasKey $image "prefix" }}{{ $prefix = $image.prefix }}{{ end -}}
 {{- if and $prefix (not (hasSuffix "/" $prefix)) }}{{ fail "Image prefixes must end with /" }}{{ end -}}
-{{- $env := dict "ORG_ID" (required "Set gs.orgId" $g.orgId) "GS_TTL" $g.ttlSeconds "GS_PROVIDER" $g.provider "GS_GROUP_MAP" (mustToJson $g.groupMap) -}}
-{{- $keys := list "KC_CLIENT_SECRET" -}}
-{{- if eq $g.provider "keycloak" -}}
-{{- $_ := set $env "KC_URL" (required "Set gs.keycloak.url" $g.keycloak.url) -}}
-{{- $_ := set $env "KC_REALM" (required "Set gs.keycloak.realm" $g.keycloak.realm) -}}
-{{- $_ := set $env "KC_CLIENT_ID" (required "Set gs.keycloak.clientId" $g.keycloak.clientId) -}}
-{{- else -}}
-{{- $keys = list "LDAP_BIND_DN" "LDAP_BIND_PASSWORD" -}}
+{{- $env := dict "ORG_ID" (required "Set gs.orgId" $g.orgId) "GS_TTL" $g.ttlSeconds -}}
+{{- $keys := list "LDAP_BIND_DN" "LDAP_BIND_PASSWORD" -}}
 {{- $_ := set $env "LDAP_URL" (required "Set gs.ldap.url" $g.ldap.url) -}}
 {{- $_ := set $env "LDAP_BASE_DN" (required "Set gs.ldap.baseDN" $g.ldap.baseDN) -}}
-{{- $_ := set $env "LDAP_USER_FILTER" (required "Set gs.ldap.userFilter" $g.ldap.userFilter) -}}
-{{- $_ := set $env "LDAP_SUBJECT_ATTR" (required "Set gs.ldap.subjectAttribute" $g.ldap.subjectAttribute) -}}
+{{- $_ := set $env "LDAP_GROUP_BASE_DN" (default $g.ldap.baseDN $g.ldap.groupBaseDN) -}}
+{{- $_ := set $env "LDAP_GROUP_FILTER" (required "Set gs.ldap.groupFilter" $g.ldap.groupFilter) -}}
+{{- $_ := set $env "LDAP_GROUP_ID_ATTR" (required "Set gs.ldap.groupIdAttribute" $g.ldap.groupIdAttribute) -}}
+{{- $_ := set $env "LDAP_GROUP_NAME_ATTR" (required "Set gs.ldap.groupNameAttribute" $g.ldap.groupNameAttribute) -}}
+{{- if not (contains "{group}" (required "Set gs.ldap.userFilter" $g.ldap.userFilter)) }}{{ fail "gs.ldap.userFilter must include {group}" }}{{ end -}}
+{{- $_ := set $env "LDAP_USER_FILTER" $g.ldap.userFilter -}}
 {{- $_ := set $env "LDAP_NAME_ATTR" (required "Set gs.ldap.nameAttribute" $g.ldap.nameAttribute) -}}
-{{- $_ := set $env "DEX_CONNECTOR_ID" $g.ldap.dexConnectorId -}}
-{{- end -}}
+{{- $_ := set $env "LDAP_EMAIL_ATTR" (required "Set gs.ldap.emailAttribute" $g.ldap.emailAttribute) -}}
 {{- if $g.caSecret }}{{ $_ := set $env "GS_CA_FILE" "/etc/gs/ca.crt" }}{{ end -}}
 apiVersion: batch/v1
 kind: CronJob
@@ -60,11 +56,6 @@ spec:
                 - name: {{ $name }}
                   value: {{ $value | quote }}
                 {{- end }}
-                - name: OIDC_ISSUER
-                  valueFrom:
-                    secretKeyRef:
-                      name: {{ required "Set global.librechat.existingSecretName" .Values.global.librechat.existingSecretName | quote }}
-                      key: {{ required "Set oidc.issuerKey" .Values.oidc.issuerKey | quote }}
                 {{- range $key := list "MONGO_URL" "ENCRYPTION_KEY" }}
                 - name: {{ $key }}
                   valueFrom:

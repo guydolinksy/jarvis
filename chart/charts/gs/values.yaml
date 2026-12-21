@@ -5,24 +5,22 @@ enabled: false
 schedule: "*/5 * * * *"
 ttlSeconds: 900
 activeDeadlineSeconds: 600
-provider: ""
 orgId: "default"
 # Only MONGO_URL and ENCRYPTION_KEY are read from this Secret.
 databaseSecret: jarvis-gs-db
+# Existing Secret with LDAP_BIND_DN and LDAP_BIND_PASSWORD.
 directorySecret: jarvis-gs
 # Optional NetworkPolicy peers. Empty lists allow the corresponding port to any peer.
 mongoTo: []
 directoryTo: []
 caSecret: ""
-groupMap: {}
-keycloak:
-  url: ""
-  realm: ""
-  clientId: ""
 ldap:
   url: ""
   baseDN: ""
+  groupBaseDN: "" # Defaults to baseDN.
+  groupFilter: "(|(objectClass=group)(objectClass=groupOfNames)(objectClass=groupOfUniqueNames)(objectClass=posixGroup))"
+  groupIdAttribute: dn
+  groupNameAttribute: cn
   userFilter: "(&(objectClass=person)(memberOf={group}))"
-  subjectAttribute: uid
   nameAttribute: displayName
-  dexConnectorId: ""
+  emailAttribute: mail

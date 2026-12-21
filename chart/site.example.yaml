@@ -2,17 +2,24 @@
 # Replace all hosts, peer selectors and Secret names with site values.
 global:
   imagePrefix: mirror.site.invalid/apps/
+  librechat:
+    existingSecretName: site-chat-sso  # Replace with the existing shared Chat Secret.
 imagePullSecrets: [{name: mirror-auth}]
-# Set the issuer, client ID and client secret in global.librechat.existingSecretName.
+# In that Secret set OPENID_ISSUER to the exact issuer URL accessible to
+# browsers and pods. Supply OPENID_CLIENT_ID and OPENID_CLIENT_SECRET alongside
+# the other Chat keys. Request openid, profile, email and groups.
+# When changing providers, register the callbacks and rotate issuer and client
+# credentials together. Restart the API and Chat after in-place Secret updates.
+# Onboarding uses organization and normalized email. Keep sign-in settings
+# out of the dedicated worker Secret and environment. GS uses no sign-in Secret.
+# Retain actual protocol identifiers and review conflicting account bindings.
 # Change SSO through deployment settings only. There is no settings UI or API.
 oidc:
-  # Use the literal top-level claim name in the ID token and UserInfo.
-  # Configure an array of strings. Keycloak scope stays "groups" even if
-  # the claim is renamed. Missing or invalid claims deny admin access.
-  groupsClaim: groups
-  # For oidcmock.dev set librechat.librechat.configEnv.OPENID_SCOPE to
-  # "openid profile email" and include this group in admin users' tokens.
-  adminGroup: jarvis-admins  # Exact membership only. Email is for profile use.
+  # Emit email for sign-in and groups as an array for authorization.
+  # Sign-in redirects to the external identity provider configured by OPENID_ISSUER.
+  # Self-assigned email can allow impersonation. Self-assigned groups can grant
+  # admin access. Only trust providers that control both for production.
+  adminGroup: jarvis-admins  # Exact membership only.
 ownerLLM:
   baseURL: https://litellm.site.invalid/v1
   models: [gpt-4o-mini]  # Replace with approved LiteLLM aliases.
@@ -27,9 +34,10 @@ branding:
   name: Assistant
   title: Management
 ingress:
-  # Site gateways must forward /api to the API, preserving the method and
+  # When Mattermost is enabled, route exactly /api/mattermost/action to
+  # <release>-mattermost:8080 before the general /api rule. Preserve POST and body.
+  # Forward remaining /api traffic to the API, preserving the method and
   # JSON confirmation body for DELETE /api/v1/overview/users/{uid}.
-  # Keep the Jibre cleanup endpoint private to the cluster.
   enabled: false
 network:
   ingressFrom:
@@ -45,10 +53,17 @@ externalElasticUrl: https://search.site.invalid:9200
 elasticCA:
   secret: search-ca
   key: ca.crt
-# Chat performs owner-scoped cleanup with its existing filesystem permissions.
+# Allow BE and onboarding to reach private Jibre on TCP 8000 and stock
+# LibreChat on TCP 3080 (or librechat.service.containerPort).
+# POST /v1/token at JIBRE_URL accepts only {"email":"user@example.org"}.
+# Verify owner_id before using access_token as a bearer at LIBRECHAT_INTERNAL_URL
+# (override with internalOrigins.librechat). The JWT is reusable for 60 seconds
+# (expires_in: 60). Jibre needs MongoDB access and makes no Chat HTTP calls.
+# Jibre reads MONGO_URI and the access-signing JWT_SECRET from the existing
+# Chat Secret, plus JIBRE_TOKEN from the API Secret. Keep refresh and
+# credential encryption keys exclusive to LibreChat.
 # All Chat replicas must share writable ReadWriteMany storage for /app/uploads
 # and /app/client/public/images. Keep both mounts exclusive to Chat.
-# Allow Jibre to reach the private Chat service on TCP 3091 in custom policies.
 librechat:
   image:
     registry: mirror.site.invalid
@@ -62,6 +77,22 @@ librechat:
       DOMAIN_CLIENT: https://management.site.invalid/chat
       DOMAIN_SERVER: https://management.site.invalid/chat
 
+# Optional additional public roots per service. Use the same settings at
+# either site with its own PEM files or release-namespace ConfigMaps.
+# For inline PEM use --set-file trust.slack.pem=slack-ca.pem or a YAML
+# literal block. Choose one source per service. Connector mounts set
+# JARVIS_CA_FILE. Only the API receives OIDC_CA_FILE for issuer trust.
+# trust:
+#   be: {existingConfigMap: oidc-trust, key: ca.pem}
+#   slack: {existingConfigMap: slack-trust, key: roots.crt}
+#   teams: {existingConfigMap: teams-trust}
+#   jabber: {existingConfigMap: xmpp-trust}
+#   mattermost: {existingConfigMap: mattermost-trust}
+# For Chat add -f librechat-ca.yaml and optionally supply
+# --set-file trust.librechat.pem=oidc-ca.pem. See that overlay for existing
+# ConfigMaps. Never include private keys. Restart consumers after rotating
+# existing ConfigMaps and restart Chat after changing its bundle.
+
 # Upgrade the backend, onboarding worker and LibreChat configuration together.
 # Remove former managed endpoint and MCP entries from custom site overlays.
 # The endpoint is now LiteLLM. MCP selectors are workspace and workspace-inbound.
@@ -69,3 +100,35 @@ librechat:
 # each owner's key under LiteLLM through the normal credential flow and reselect
 # the new tools for affected agents. Start a new conversation if the old one
 # retains a retired selector. Keep history and credentials intact for rollback.
+
+# Before enabling slack, jabber, teams or mattermost, create a separate MongoDB
+# user per connector. Grant only the find action on database jarvis,
+# collection connector_credentials. Use TLS and a dedicated custom role.
+# Store that user's connection URI under MONGO_URL in the existing release
+# namespace Secret named by workloads.<connector>.secret. Override the key
+# with workloads.<connector>.mongoUrlKey. Preserve existing bearer keys.
+# For Mattermost, also set MONGODB_URI in jarvis-mattermost-worker for
+# the same MongoDB cluster as BE. Use separate credentials scoped to
+# jarvis.actions so BE can remove actions during user deletion.
+# Match workloads.mattermost.orgId to the BE organization.
+# Do not supply the BE database account, encryption key or messaging secrets.
+# Configure messaging accounts through BE. Connectors use the BE credential
+# ID to read the encrypted record and their existing bearer to decrypt it.
+# Restart affected connector Deployments after rotating Secret data.
+# Under network above, set connectorMongoTo to the MongoDB peers, e.g.
+#   connectorMongoTo:
+#     - ipBlock: {cidr: 192.0.2.10/32}
+# Empty peers allow any destination on network.ports.mongo (default 27017).
+# Per-component egressByComponent replacements must include MongoDB access.
+
+# Teams is optional. Set teams.enabled to true after creating the release
+# namespace Secret jarvis-teams-mcp (override workloads.teams.secret).
+# Store distinct TEAMS_MCP_TOKEN and TEAMS_CONFIG_TOKEN values plus the
+# read-only MONGO_URL described above. BE reads only the two tokens.
+# BE calls TEAMS_MCP_URL on the private Teams Service at port 8000, path /mcp.
+# The connector calls JARVIS_URL and needs HTTPS access to Microsoft sign-in
+# and Teams Web. Account for these destinations in network.httpsTo.teams.
+# Configure the dedicated work account username and password in Jarvis Admin.
+# Interactive sign-in is unsupported. No bot, app registration, browser
+# automation or personal ingestion is involved. Mirror jarvis-teams for
+# isolated registries. Teams still needs Microsoft cloud connectivity.

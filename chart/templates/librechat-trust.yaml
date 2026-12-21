@@ -1,0 +1,16 @@
+{{- with (trim (default "" .Values.trust.librechat.pem)) }}
+{{- $pem := . }}
+{{- $source := dict }}
+{{- range $.Values.librechat.volumes }}
+{{- if eq .name "oidc-trust" }}{{ $source = .configMap }}{{ end }}
+{{- end }}
+{{- if not $source }}{{ fail "Apply librechat-ca.yaml when setting trust.librechat.pem" }}{{ end }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  namespace: {{ $.Release.Namespace | quote }}
+  name: {{ required "Set the oidc-trust ConfigMap name" $source.name | quote }}
+data:
+  {{ (first $source.items).key | quote }}: |
+    {{- $pem | nindent 4 }}
+{{- end }}

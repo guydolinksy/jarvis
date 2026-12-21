@@ -3,11 +3,9 @@
 {{- if eq (include "jarvis.backendTarget" (dict "origin" $beOrigin "url" .Values.internalOrigins.mcp)) $beOrigin }}
 {{- $beClients = append $beClients "librechat" }}
 {{- end }}
-{{- if eq (include "jarvis.backendTarget" (dict "origin" $beOrigin "url" .Values.workerUrl)) $beOrigin }}
-{{- range $platform := list "slack" "jabber" "mattermost" }}
-{{- if (index $.Values $platform).enabled }}
+{{- range $platform := list "slack" "jabber" "mattermost" "teams" }}
+{{- if get (default dict (index $.Values $platform)) "enabled" }}
 {{- $beClients = append $beClients $platform }}
-{{- end }}
 {{- end }}
 {{- end }}
 {{- $ports := .Values.network.ports }}
@@ -22,7 +20,7 @@
 {{- end }}
 {{- end }}
 {{- range $component, $w := $workloads }}
-{{- if or (not (has $component (list "slack" "jabber" "mattermost"))) (get (default dict (index $.Values $component)) "enabled") }}
+{{- if or (not (has $component (list "slack" "jabber" "mattermost" "teams"))) (get (default dict (index $.Values $component)) "enabled") }}
 ---
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
@@ -43,7 +41,7 @@ spec:
             matchLabels:
               app.kubernetes.io/instance: {{ $.Release.Name }}
               jarvis.io/component: fe
-    {{- else if has $component (list "jabber" "jibre") }}
+    {{- else if has $component (list "jabber" "teams" "jibre") }}
     - from:
         - podSelector:
             matchLabels:
@@ -74,15 +72,9 @@ spec:
         - podSelector:
             matchLabels:
               app.kubernetes.io/instance: {{ $.Release.Name }}
-              jarvis.io/component: be
-      ports: [{protocol: TCP, port: {{ $w.port }}}]
-    - from:
-        - podSelector:
-            matchLabels:
-              app.kubernetes.io/instance: {{ $.Release.Name }}
             matchExpressions:
-              - {key: jarvis.io/component, operator: In, values: [be, onboarding, jibre]}
-      ports: [{protocol: TCP, port: 3091}]
+              - {key: jarvis.io/component, operator: In, values: [be, onboarding]}
+      ports: [{protocol: TCP, port: {{ $w.port }}}]
     {{- end }}
   {{- else }}
   ingress: []
@@ -110,7 +102,7 @@ spec:
       {{- with $.Values.gs.mongoTo }}
       to: {{ toJson . }}
       {{- end }}
-    - ports: [{protocol: TCP, port: {{ ternary $ports.ldaps $ports.https (eq $.Values.gs.provider "ldap") }}}]
+    - ports: [{protocol: TCP, port: {{ $ports.ldaps }}}]
       {{- with $.Values.gs.directoryTo }}
       to: {{ toJson . }}
       {{- end }}
@@ -119,6 +111,12 @@ spec:
         - {protocol: TCP, port: {{ $ports.http }}}
         - {protocol: TCP, port: {{ $ports.https }}}
       {{- with index $.Values.network.httpsTo $component }}
+      to: {{ toJson . }}
+      {{- end }}
+    {{- end }}
+    {{- if has $component (list "slack" "jabber" "mattermost" "teams") }}
+    - ports: [{protocol: TCP, port: {{ $ports.mongo }}}]
+      {{- with $.Values.network.connectorMongoTo }}
       to: {{ toJson . }}
       {{- end }}
     {{- end }}
@@ -153,19 +151,14 @@ spec:
               jarvis.io/component: be
       ports: [{protocol: TCP, port: {{ $.Values.workloads.be.port }}}]
     {{- end }}
-    {{- if has $component (list "be" "onboarding" "jibre") }}
+    {{- if has $component (list "be" "onboarding") }}
     - to:
         - podSelector:
             matchLabels:
               app.kubernetes.io/instance: {{ $.Release.Name }}
               jarvis.io/component: librechat
       ports:
-        - {protocol: TCP, port: 3091}
-        {{- if eq $component "be" }}
         - {protocol: TCP, port: {{ $.Values.librechat.service.containerPort }}}
-        {{- end }}
-    {{- end }}
-    {{- if has $component (list "be" "onboarding") }}
     - to:
         - podSelector:
             matchLabels:
@@ -173,13 +166,15 @@ spec:
               jarvis.io/component: jibre
       ports: [{protocol: TCP, port: {{ $.Values.workloads.jibre.port }}}]
     {{- end }}
-    {{- if and $.Values.jabber.enabled (eq $component "be") }}
+    {{- range $platform := list "jabber" "teams" }}
+    {{- if and (get (default dict (index $.Values $platform)) "enabled") (eq $component "be") }}
     - to:
         - podSelector:
             matchLabels:
               app.kubernetes.io/instance: {{ $.Release.Name }}
-              jarvis.io/component: jabber
+              jarvis.io/component: {{ $platform }}
       ports: [{protocol: TCP, port: 8000}]
+    {{- end }}
     {{- end }}
     {{- if not (has $component (list "jibre" "gs")) }}
     {{- with $.Values.network.additionalEgress }}
