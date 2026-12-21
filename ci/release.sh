@@ -72,7 +72,8 @@ prefix=${IMAGE_PREFIX:-$(yq -er '.global.imagePrefix' "$base/values.yaml")}
     die "Set IMAGE_PREFIX to a real registry path ending in /"
 [[ $(yq -er '.name' "$base/Chart.yaml") == jarvis ]] || die "Expected Jarvis chart"
 release=$(next_patch "$(yq -er '.version' "$base/Chart.yaml")")
-components=(be fe jibre slack jabber mattermost)
+components=(be fe jibre gs slack jabber mattermost)
+[[ -d common ]] || die "Missing common build context"
 images=()
 tags=()
 files=(Chart.yaml)
@@ -101,7 +102,12 @@ for component in "${components[@]}"; do
 done
 
 for i in "${!components[@]}"; do
-    docker build --tag "${images[i]}" "${components[i]}"
+    component=${components[i]}
+    case "$component" in
+        be|jibre) docker build --tag "${images[i]}" --build-context common=./common "$component" ;;
+        gs) docker build --tag "${images[i]}" --file gs/Dockerfile . ;;
+        *) docker build --tag "${images[i]}" "$component" ;;
+    esac
 done
 if ! "$test_run"; then
     for image in "${images[@]}"; do
