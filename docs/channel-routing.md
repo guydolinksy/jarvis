@@ -1,31 +1,39 @@
 # Direct messages and invited groups
 
-Enable the desired connectors via `slack.enabled`, `mattermost.enabled` and `jabber.enabled`. All default off. Keep the onboarding worker running for directory refresh and queued delivery. Receiving invited chats, sending an admin-requested onboarding DM and importing personal history are independent capabilities. See the connector guides for available channel types and permissions. Slack DM scopes alone are insufficient for groups.
+Local Compose starts all four connectors by default. Configure each platform in **Overview → Connectors** before use.
 
-Use the same OIDC issuer for Jarvis, LibreChat and the connected platforms. Configure the shared registration once in the LibreChat Secret. Configure integrations in Jarvis via `/api/v1/settings/{platform}`. Set `enabled` and opt into `receive_enabled` separately. Administrators configure the service account once. No per-user mapping is required.
+In Helm, enable the desired connectors via `slack.enabled`, `mattermost.enabled`, `jabber.enabled` and `teams.enabled`. All default off. Keep the onboarding worker running for directory refresh and queued delivery. Receiving invited chats, sending an admin-requested onboarding DM and importing personal history are independent capabilities. See the connector guides for available channel types and permissions. Slack DM scopes alone are insufficient for groups.
+
+Use the same OIDC issuer for Jarvis and LibreChat. Configure the shared registration once in the LibreChat Secret. Configure integrations in Jarvis via `/api/v1/settings/{platform}`. Saving each account activates sending and receiving immediately, subject to authorization. Remove it via `DELETE /api/v1/settings/{platform}/{config_id}` to stop both. Each account has its own credentials, routes and cursors. No per-user mapping is required.
 
 | Platform | Dedicated service settings | Trusted instance and sender ID |
 | --- | --- | --- |
 | slack | team_id, user_id, token with `im:read`, `im:history`, `users:read` and `users:read.email` | Workspace team_id and stable Slack user ID |
-| mattermost | base_url matching MATTERMOST_URL, user_id, token | HTTP or HTTPS base_url and stable Mattermost user ID |
-| jabber | host, jid, password, JABBER_SEARCH_JID for directory lookup, allowed_recipients for outbound sends | Lowercase Cisco host and bare sender JID |
+| mattermost | Public site URL including any path prefix and dedicated account token in Overview → Connectors. Verify the returned account before saving. | Verified HTTPS site URL and stable Mattermost user ID. Local development permits its exact loopback URL. |
+| teams | In the Teams admin UI, enter the dedicated work account username, password and allowed outbound email addresses. Select the Teams Web region here only (`emea` by default, `amer` or `apac`). See the [Teams guide](../teams/README.md). | Service account email and native Teams user ID |
+| jabber | Enter the host, account JID, password, directory search JID and allowed outbound recipients in the admin UI. | Lowercase Cisco host and bare sender JID |
 
-GS discovers directory users and their monitored memberships. It does not
+GS queries members of explicitly configured groups. It does not
 resolve or publish platform account IDs. Each connector checks its own
 instance for an unambiguous, trusted identity match in both directions.
-BE supplies unique trusted directory email addresses over the internal API.
+BE supplies unambiguous normalized email addresses over the internal API.
 Each connector posts a short-lived snapshot of verified native IDs to
 `/api/v1/internal/{platform}/identities` for its instance and service account.
 Resolve incoming senders and group members before forwarding the event.
 For an invitation, resolve the intended user to a platform account and
 open a direct channel even if the person has never contacted Jarvis.
-Reject ambiguous or stale matches. Display names and message text are
-insufficient evidence. BE enforces organization, issuer, enrollment and
-conversation access independently of platform lookup.
+Trim and casefold email addresses. Reject ambiguous or stale matches and any attempt to move a bound native ID to another LDAP user. Display names and message text are
+insufficient evidence. A verified direct message records activity before LibreChat provisioning
+finishes. A new sender starts onboarding with the winning cohort. A cohort with
+Default selected also matches senders without directory groups. When no
+cohort matches an unenrolled sender, the custom or default walk-in error goes back
+through the receiving service. A message handled this way stays out of
+LibreChat. The backend separately enforces account
+bindings, organization scope and conversation access.
 
 ## Discovery and settings
 
-OIDC groups select one-time defaults during automatic enrollment. A messaging group is a real channel that Jarvis has joined. For every eligible member, persist the initial routing choice once when discovering that channel.
+Configured LDAP groups select one-time defaults during automatic enrollment. A messaging group is a real channel that Jarvis has joined. For every eligible member, persist the initial routing choice once when discovering that channel.
 
 | Personal policy | Newly discovered group | Previously discovered group |
 | --- | --- | --- |
@@ -47,12 +55,12 @@ For example, if two members enable a room and a third disables it, a message fro
 
 The onboarding worker verifies each recipient’s active identity, membership, chat setting and conversation ownership. It reserves a conversation when needed and freezes the parent message ID and deterministic user message ID. An empty chat uses the all-zero parent UUID. Group text retains the original sender.
 
-For each authorized request the worker obtains a short-lived, single-use token from Jibre’s private `POST /v1/token` endpoint with purpose `chat`. It sends the turn to LibreChat’s private `POST /api/agents/chat/LiteLLM` handler. LibreChat writes both turns using the owner’s history, prompt, personal credential and restricted `workspace-inbound` MCP tools. Keep responses in LibreChat.
+The worker sends the owner’s email to Jibre’s private `POST /v1/token` endpoint. It verifies the returned owner ID and uses the native 60-second bearer token to submit the turn directly to LibreChat at `POST /api/agents/chat/LiteLLM`. LibreChat writes both turns using the owner’s history, prompt, personal credential and restricted `workspace-inbound` MCP tools. Keep responses in LibreChat.
 
 Reconcile uncertain execution against the persisted user turn and its assistant reply. A token receipt alone does not prove delivery. Hold conflicting histories for review and never silently rebase a turn or repeat uncertain tool calls.
 
 ## Direct messages
 
-Slack and Mattermost use native DM IDs. Jabber uses the peer’s bare JID within the service account. A linked onboarding DM continues its seeded conversation. Other DMs create a conversation on the first eligible message. Automatic and repeat onboarding target administrator-enabled services independently of previous user chats. An administrator can also request a direct onboarding message via `POST /api/v1/settings/{platform}/onboard`. HTTP 202 confirms acceptance only. Map the DM before sending and never blindly retry an uncertain send. Group routing does not authorize sending replies or [importing personal history](onboarding.md).
+Slack, Teams and Mattermost use native DM IDs. Jabber uses the peer’s bare JID within the service account. A linked onboarding DM continues its seeded conversation. Other DMs create a conversation on the first eligible message. Automatic and repeat onboarding target each configured account on deployed platforms independently of previous user chats. An administrator can also request a direct onboarding message via `POST /api/v1/settings/{platform}/{config_id}/onboard`. HTTP 202 confirms acceptance only. Map the DM before sending and never blindly retry an uncertain send. Group routing does not authorize sending replies or [importing personal history](onboarding.md).
 
 [Back to the deployment overview](../README.md#deployment)

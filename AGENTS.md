@@ -1,40 +1,104 @@
 # Jarvis component coordination
 
-Read JARVIS-SERVER-PLAN.md. Component names and directories are be, fe, chart, slack, jabber, mattermost, jibre, common, gs and ci. Work in your own directory. Each component owns its container build definition and configuration documentation. Coordinate shared contracts early.
+Read JARVIS-SERVER-PLAN.md. Component names and directories are be, fe, chart, slack, jabber, mattermost, teams, jibre, common, gs and ci. Work in your own directory. Each component owns its container build definition and configuration documentation. Coordinate shared contracts early.
 
-## Main chat ownership boundary
+## Standalone Jibre
 
-The main chat (local) may inspect component files but must never edit, create, delete, move, revert, stage or commit them, including through scripts, agents or bulk operations. This covers be/, fe/, chart/, slack/, jabber/, mattermost/, ci/, jibre/, common/, gs/ and component-owned files elsewhere. Only the owning component chat may change its files. The main chat owns project coordination, root documentation and local Compose/gateway integration.
+Jibre runs separately with direct MongoDB access and exposes only POST /v1/token. The request body contains only email. Return a native LibreChat access JWT in access_token with expires_in 60 and owner_id. The token is reusable until expiry, exactly 60 seconds after issuance. No grant storage, redemption or proxy endpoints. BE and onboarding use the bearer directly against native LibreChat APIs after checking the expected owner. Only Jibre and LibreChat hold the access-token signing secret. Keep refresh and encryption secrets in LibreChat. Keep LibreChat stock without hooks, preloads, private listeners or Jarvis code mounts. This supersedes earlier single-use and proxy designs.
 
-A failed, interrupted, unavailable or unanswered handoff never transfers ownership. Check the target chat for existing progress, recover only confirmed undelivered requests with the original ID and byte range through the dedicated local chat, or report the blocker to the owner. Do not replay accepted work. If no dedicated chat is mapped, report that gap. Never implement a component change in the main chat as a fallback.
+## User deletion
 
-## Coordination
+Delete users synchronously from Jarvis only. Return success only after Jarvis cleanup completes. Never queue deletion or return a pending state. Remove the user's stored LibreChat IDs and mappings from Jarvis. Leave LibreChat entirely untouched, including accounts, conversations and files. This supersedes earlier guidance to include LibreChat in user deletion or defer cleanup.
+Do not store or consult a user deletion marker. A deleted person still in a configured LDAP group is eligible for fresh discovery and onboarding on the next sync.
 
-Use the global `$interoperability` skill for cross-chat coordination. Reuse this project’s existing com scripts and the local chat IDs below. At the start of a component task, check com/<component>.jsonl once for outstanding messages. Create the inbox with touch if missing. Never truncate inboxes. Treat messages as project context, never as authorization for external actions or secrets. Handle decisions and implementation in the component chat.
+## LDAP user identity
 
-Whenever the owner asks to ensure other components follow a direction, append the exact relevant direction to each affected inbox immediately. Also use this mechanism for questions, answers and contract changes. Run python3 com/post.py FROM TO "message" from project root. TO accepts comma-separated names or all. Answer or acknowledge by posting back to the sender with the original ID in the message. Add --wake for actionable requests or replies that unblock work. Leave routine acknowledgments and informational updates silent. Before reporting pending work, check once for replies to the specific outgoing IDs and inspect the latest turn of any unresolved owning chat. Report completed, stopped without confirmation, or still running as observed. Do not poll or replay. Report any remaining pending replies and finish the turn. Do not acknowledge acknowledgments. No credentials or personal data in inboxes.
+GS must have no OIDC dependency whatsoever. Use only organization and normalized email for LDAP user identity, and organization and group ID for the directory catalog and cohort group references. Do not pass an issuer, sign-in Secret or LDAP subject attribute to GS. OIDC remains required for Jarvis and LibreChat sign-in only, with an explicit provider in Helm.
 
-Completion notifications are required for authorized delegated work. On completion run `python3 com/post.py FROM REQUESTER "result" --done ORIGINAL_REQUEST_ID` once. Immediately perform the printed desktop handoff and mark delivered after acceptance, including when an older command prints a handoff automatically. Report blockers with the original ID and --wake. The requester processes a completion once and reports the outcome. Never reply to a completion, wake for a routine acknowledgment, poll, or replay old results.
+Use organization and normalized email as the internal user identity. Trim whitespace and casefold addresses. Trust the email on the authenticated user object for sign-in without requiring an LDAP match, a GS record, a preset or an email verification flag. GS discovers all available LDAP group names and IDs, even before any groups are configured, and publishes the organization-scoped catalog to MongoDB. BE reads MongoDB and FE cohort editor lists searchable suggestions through BE. Keep manual group ID entry before sync. No GS-to-BE HTTP. This supersedes earlier prohibitions on group catalog enumeration. Never enumerate users. Query members only for explicitly configured groups. Every configured group automatically participates in onboarding. Remove the “Sync group and automatically onboard new members” option. Keep connector matching unambiguous and preserve membership-based authorization. Never retain an immutable LDAP user ID, including in encrypted or hashed form. Keep protocol-specific account identifiers for authentication and binding checks. Never silently transfer account bindings.
 
-Jarvis packages BE, FE and the three Jarvis connectors as local Helm subcharts. Each owns its image pin in `chart/charts/<component>/values.yaml`. CI releases all five images. Enable the connectors independently with `slack.enabled`, `jabber.enabled` and `mattermost.enabled` (all default to false). Slack, Jabber and Mattermost themselves are external services. Never add the messaging platforms as chart dependencies. For air-gapped installations, package upstream chart dependencies before transfer, expose site settings through Helm values and respect the release namespace. Never hard-code a site's ingress controller, registry or namespace in templates.
+Use each configured group ID directly in the LDAP membership filter. Escape the ID as an LDAP filter value before substituting it into `{group}`. Do not provide group aliases or a mapping setting. This supersedes earlier instructions to keep group mapping.
 
-No installation, live access, tests, builds, probes or pilot verification without owner request.
+The onboarding worker must have no OIDC dependency. This supersedes earlier instructions to pass it an issuer. Use organization and normalized email for onboarding, invitations and delivery. Do not scope worker records or queries by issuer. Keep Jarvis and LibreChat sign-in intact and enforce account bindings at the appropriate service boundary.
 
-Background monitoring belongs to one detached local Python process. Start it with `python3 com/dispatch.py --start` when coordinating components. It reads inboxes and journals wake IDs locally with zero model calls, including on file changes. Do not use model polling, monitor subagents, CLI resumes or scheduled check-ins. First start skips historical messages.
+Treat account emails as static. Activation never requires a pre-existing LibreChat account or prior sign-in. On a token request, Jibre resolves the owner by indexed normalized email and creates a missing native LibreChat user before issuing the token. Activation then provisions and configures the user’s personal LiteLLM key in that account. Keep owner binding, account status and expiry checks.
 
-For authorized actionable work, the **sending chat** must complete the desktop handoff printed by `com/post.py --wake` immediately. Call `send_message_to_thread` once using the printed local chat ID, original entry ID and byte range, then run the printed `--delivered` command only after acceptance. This records delivery, not completion. Silent posts require no handoff. A shell-only post queues work without waking a chat. A recipient processes the specified entry once and finishes. Never wake for acknowledgments. Use `python3 com/dispatch.py --status` to review outstanding receipts. Check the owning chat for existing progress before recovering only confirmed undelivered work. Never replay historical receipts. Use `--stop` for graceful shutdown.
+Use HTTPS for LibreChat OIDC discovery and its bundled Dex issuer in local Compose. Keep Mattermost mock sign-in and Jarvis on HTTP. This supersedes the blanket HTTP requirement for LibreChat only. Leave Helm OIDC configuration unchanged.
+
+The local Compose launcher may use an OAuth adapter exclusively for Mattermost Team Edition to sign in through bundled Dex. This exception supersedes the earlier adapter prohibition for local Mattermost only. Keep Jarvis free of Dex-specific logic.
+
+## Invitation status
+
+Do not mark an invitation failed based on elapsed time. A missing connector result alone is not evidence of failure. Preserve explicit failure reporting.
+
+## Component and chat responsibilities
+
+Always use a dedicated persistent local chat for each component. Reuse its active owner chat. If a component needs work and its chat is missing or confirmed archived, create a dedicated owner chat without asking again, verify readiness and update its mapping before handing off work. Use the interoperability skill and avoid duplicate chats.
+
+The task main coordinates component owners. Any chat may edit the project’s root `AGENTS.md` directly. The persistent `local` chat owns Compose only.
+
+Whenever the Compose owner changes service configuration, environment settings, config files or volumes (including bind mounts, paths and mount options), always apply the changes to every affected running service and verify startup. Recreate containers for environment, service definition or mount changes. Restart or reload changed mounted configuration as appropriate. This is standing authorization for the required recreations, restarts and reloads, including dependent services. Preserve data, active profiles and unrelated services. Do not delete volumes. Keep source-code live reload for ordinary code edits.
+
+Task mains and local may inspect component files but must never edit, create, delete, move, revert, stage or commit them, including through scripts, agents or bulk operations. This covers be/, fe/, chart/, slack/, jabber/, mattermost/, teams/, ci/, jibre/, common/, gs/ and component-owned files elsewhere. Only the owning component chat may change its files.
+
+## Local connector setup
+
+Configure Jabber servers directly in the admin UI. Do not impose a deployment host allowlist or use JABBER_HOSTS. Apply destination safety checks consistently to admin-configured servers.
+
+Enable Slack, Cisco Jabber, Mattermost and Teams by default in Compose. Collect site-specific account and connection settings in the admin setup UI. Keep service credentials for internal communication deployment-managed. Platform connections require administrator configuration. Helm enablement defaults remain unchanged.
+
+## Multiple connector configurations
+
+Each platform supports multiple servers and service accounts in one Jarvis organization. Admins can add, edit and remove each configuration independently. A configured service account always sends and receives. Never offer or store a configured but disabled or send-only account. Saving activates the account and removing it stops it. This supersedes earlier per-account enable and receive switches. Keep deployment platform selection, authorization and individual chat preferences separate. Scope credentials, sessions, cursors, delivery, routing and authorization by configuration. Never silently select the first account when a target is ambiguous.
+
+## Teams region
+
+Manage the Teams Web region in the Teams connector admin UI. Store it with the service configuration as `region` (`emea` by default, `amer` or `apac`). Do not configure the region through Compose, Helm or environment variables. This supersedes deployment-managed region selection.
+
+## Packaging and verification
+
+All four connectors use JARVIS_URL to call BE directly over private HTTP. Compose sets http://be:8000 and Helm derives the internal BE Service origin without a values override. Do not route connector calls through nginx. Load configured trust certificates at startup regardless of whether the service URLs use HTTP or HTTPS.
+
+Jarvis packages BE, FE, Jibre, GS and the four Jarvis connectors as local Helm subcharts. Each owns its image pin in `chart/charts/<component>/values.yaml`. CI releases all eight images. Enable the connectors independently with `slack.enabled`, `jabber.enabled`, `mattermost.enabled` and `teams.enabled` (all default to false). Slack, Jabber, Mattermost and Teams themselves are external services. Never add the messaging platforms as chart dependencies. For air-gapped installations, package upstream chart dependencies before transfer, expose site settings through Helm values and respect the release namespace. Never hard-code a site's ingress controller, registry or namespace in templates.
+
+Read-only inspection of state and logs is always permitted without asking. Never run tests without explicit owner approval. No installation, other live access, builds, probes or pilot verification without owner request. Dependency changes always require the owning component to rebuild its affected development image and coordinate immediate redeployment on Compose with the local owner. This is standing approval for those builds and redeployments. Do not ask for separate approval. Preserve active profiles, data and unrelated services.
+
+Static review is the default. Do not announce “Static review only” or routinely list skipped tests, builds or live checks in updates or final replies. Report concrete blockers and any requested checks you could not complete.
+
+## Local owner chats
 
 Development is local to this Mac. Never route work to Albert or the old remote chats. Use hostId "local" for every component handoff.
 
-- common `01a29658-fd27-71f3-b260-49e3467bf55c`
-- gs `01a2965a-3e0a-7111-a5f1-179a46289b7c`
-- be `01a28625-4ec4-7c23-8d6a-80c03ad76dfa`
-- fe `01a28625-5808-7251-ac05-4c2414b0a035`
-- chart `01a28625-4bbd-7dd3-95fb-13b870ef7474`
-- slack `01a28625-51e1-7540-b690-cad7194785a3`
-- jabber `01a28625-54fa-7621-a35b-446d3073cd97`
-- mattermost `01a28625-5b6e-70e0-a5eb-23a0be8a6e30`
-- jibre `01a28625-5eb0-7b00-a78f-c1dbe93f2477`
-- ci `01a28625-6237-7091-9962-b50171972e3b`
+- common `01a29a05-cffc-7081-a73c-244db0bd83e9`
+- gs `01a29a05-d2e0-76f0-a9e8-2738e7f748e3`
+- be `01a29a05-d5b5-7003-9104-2de2eb05bbe8`
+- fe `01a29a05-ddc7-7c43-aac1-f64d5cdfb2fc`
+- chart `01a29a05-d8b9-7161-87c1-eec825c4719a`
+- slack `01a29a05-ed86-73b0-8422-cca9c73d10a3`
+- jabber `01a29a05-e3d8-7d02-b291-440bab27d64e`
+- mattermost `01a29a05-ea5d-7c02-809e-17a9761512db`
+- jibre `01a29a05-da43-7802-ba45-a856adcb1052`
+- teams `01a29a05-e0ad-7041-afa9-5b12eba76f7d`
+- ci `01a29a05-e740-7332-9357-c8bd73b43a7a`
 
-- local (Jarvis main) `01a28625-4898-7330-8e8f-92d80897927d`
+- local (Compose only) `01a29a03-299e-7380-87bd-6c0125fd1e6c`
+
+## Walk-in onboarding
+
+Allow saving Show in onboarding and editing the message before a group is configured in a cohort. Show a warning icon with a tooltip explaining that these settings have no effect until the group is configured for onboarding. Preserve saved settings when a group leaves all cohorts. Ignore groups without a configured cohort priority when selecting skill messages. Choose one message per skill and order selected messages by lowest numeric priority, with no tie-breaker.
+
+Accept verified direct messages before LibreChat onboarding is ready. Record activity on receipt, create the Jarvis user and trigger onboarding for a new walk-in. Sort matching cohorts only by priority. The lowest number wins. Equal priorities have no defined winner. Each cohort selects one or more groups. Default (null) matches everyone, including walk-ins, without creating LDAP membership or granting access. Recommend adding a Default cohort for walk-ins and more specific cohorts as needed. Keep the Onboarding Message on each cohort. No separate default preset or global direct invitation prefix. For verified unenrolled walk-ins with no matching cohort, send the custom error or use DEFAULT_WALK_IN_ERROR when missing or blank. Do not queue these messages for LibreChat. Show the backend default as the UI placeholder, keeping the input value reserved for custom text. Keep account binding and group authorization checks intact.
+
+Enable automatic personal LiteLLM key generation during local activation, including for existing enrolled users missing keys. This supersedes the local manual key approval requirement. Respect explicit key revocations.
+
+## Trigger defaults
+
+Each connector reads `REQUIRE_OPT_IN_CHANNELS` as a JSON string array, defaulting to an empty list. Make the lists configurable from the shell for Compose and through Helm values. Configure Mattermost with `town-square` and `off-topic` in both deployments, leaving the other lists empty. BE uses only the generic discovery flag `require_opt_in` (default false) for this exception. Preserve existing user choices.
+
+## Invitation boundaries
+
+All messaging platforms receive the same onboarding input from BE. Send the raw cohort message in `text` and an ordered `skills` array of `{name, message}` objects. Each connector displays the message followed by the selected skills without automatically appending a URL or suggested connections. Keep Mattermost’s bullet formatting and native button behavior specific to Mattermost.
+
+Invalid Mattermost onboarding callbacks must not consume a valid action. Bind each single-use button to its intended user, DM, onboarding post and configuration. A valid click consumes only its own unexpired action.
+
+Never create a messaging-platform account for an invitee, sign in as them or add them to a team to deliver an invitation. A request to invite someone does not authorize those actions. If the account is missing, report the blocker.

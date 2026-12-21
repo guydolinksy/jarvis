@@ -10,18 +10,28 @@ Set `ownerLLM.baseURL` to the trusted OpenAI-compatible HTTP or HTTPS base, incl
 
 ## Private Jibre token service
 
-Only the BE API and onboarding worker receive both private origins. `JIBRE_URL` points to the release’s Jibre Service on TCP 8000. `LIBRECHAT_API_URL` points to the release’s `-librechat-api` ClusterIP on TCP 3091. Neither port belongs on a public gateway or Ingress. Keep the regular LibreChat UI on its own port.
+Jibre exposes only `POST /v1/token` on the private `JIBRE_URL` origin. The API or onboarding worker authorizes the operation and authenticates to Jibre with `Authorization: Bearer <JIBRE_TOKEN>`. The JSON body contains only the owner's email.
 
-The backend authorizes each operation before requesting a credential from `POST /v1/token`. Jibre checks the unique OpenID subject and owner, then issues a single-use opaque token valid for 60 seconds for either key management or chat. Only the private LibreChat extension consumes it. This is a deployment-specific authorization mechanism. It does not grant a browser session or general access to LibreChat’s UI. Treat the API and onboarding worker as trusted callers and never log authorization headers, keys or request bodies.
+```json
+{"email":"engineer@example.test"}
+```
 
-Set a dedicated random `JIBRE_TOKEN` of at least 32 characters in the API Secret. Jibre reads the token from that API Secret and only the MongoDB URI from the existing LibreChat Secret. The URI must select the LibreChat database. Jibre needs to read users, insert hashed grants and maintain the TTL index on `jibre_grants`. LibreChat must be able to consume those grants atomically. Keep JWT signing keys and credential encryption keys exclusively in LibreChat. Secret names and key selectors are documented in [site configuration](helm-deployment.md).
+Jibre resolves one active owner by indexed email lookup in LibreChat MongoDB. If the account is missing, Jibre creates it before issuing the token. Activation can configure the personal LiteLLM key before first sign-in. It returns a native signed LibreChat access token, the account ID and its lifetime.
+
+```json
+{"access_token":"<native JWT>","owner_id":"<LibreChat user ID>","expires_in":60}
+```
+
+The caller checks the returned owner ID against the expected account before sending the token as a bearer directly to `LIBRECHAT_INTERNAL_URL`. The token can authorize multiple requests during its 60-second lifetime. Treat it as a user credential. Keep it out of logs and persistent storage. Each operation still requires authorization. Token reuse does not make it safe to retry an uncertain chat turn.
+
+Jibre needs MongoDB permissions to read users and insert missing accounts. It stores no grants and forwards no requests. LibreChat serves the native key and chat endpoints using its standard authentication.
 
 ## Deployment and upgrades
 
-The chart mounts the Jibre-owned `jibre/jibre-auth.cjs` read-only into the pinned LibreChat API process via `NODE_OPTIONS`. Preserve the `jibre-auth` volume and mount alongside the uploads volume when overriding subchart lists. Restart all LibreChat replicas after changing the module. Review the extension against each new LibreChat release. Compose mounts the source directly. CI bundles it in the staged Helm package. For an unpackaged chart, supply `--set-file jibreAuthSource=jibre/jibre-auth.cjs` from the project root.
+Give Jibre a random `JIBRE_TOKEN` of at least 32 characters, the LibreChat database URI and the same `JWT_SECRET` used by LibreChat for access tokens. Treat Jibre as a trusted signer. Compromise of that secret permits user impersonation. Rotate it together with LibreChat. Keep refresh and credential encryption secrets exclusively in LibreChat. Never log tokens, authorization headers, keys or request bodies.
 
-Use a NetworkPolicy-capable CNI. Allow only this release’s API and onboarding pods to reach ports 8000 on Jibre and 3091 on LibreChat. Preserve both destinations in custom egress rules. Jibre retains its own policy when `network.enabled` is false. With site-managed policies, restrict the private LibreChat listener before deploying. Ensure no other policy widens access. Use encrypted pod-to-pod transport for bearer tokens and key synchronization.
+Restrict Jibre to the API and onboarding worker. Allow Jibre to reach MongoDB. Allow the API and onboarding worker to reach LibreChat’s regular internal service. Use encrypted transport across hosts. Keep Jibre off public gateways and ingress. See [site configuration](helm-deployment.md).
 
-Before switching, reconcile any pending or uncertain turns from the old queue. Deploy compatible BE, Jibre and LibreChat components together. The backend manages per-owner credentials and sends channel messages through the private listener. Automated turns use the restricted `workspace-inbound` MCP server at `/api/mcp/inbound`. Keep interactive MCP credentials separate from delegation. See [channel delivery](channel-routing.md) for receipt handling.
+Deploy the matching API, onboarding worker and Jibre together. Reconcile uncertain turns against saved messages before attempting another operation. See [channel delivery](channel-routing.md).
 
 [Back to the deployment overview](../README.md#deployment)

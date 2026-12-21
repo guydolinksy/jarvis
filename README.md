@@ -2,7 +2,7 @@
 
 The application connects organization-managed data sources and messaging services to Chat. See the [server plan](JARVIS-SERVER-PLAN.md) for the architecture.
 
-The local mock includes [LiteLLM setup and account instructions](local/README.md#local-litellm).
+The local environment includes [LiteLLM setup and account instructions](local/README.md#local-litellm).
 
 ## Resource library
 
@@ -10,14 +10,16 @@ Browse [skills, agents and prompt templates](docs/resource-library.md) shared wi
 
 ## Messaging
 
+[Local Compose](local/README.md) starts Slack, Cisco Jabber, Mattermost and Teams connectors by default. In **Overview → Connectors**, enter the account and connection settings for each platform you want to use. Starting a connector alone does not connect it to a platform.
+
 Invite the assistant to a supported group chat to route messages to each eligible member’s own Chat conversation. Members manage their chats independently in Settings. New groups start active unless the member chooses opt-in. Changing this preference leaves previously discovered chats unchanged.
 
-Administrators can search the [Overview user table](docs/onboarding.md#overview-and-repeat-onboarding) and repeat onboarding for one or more users. Both automatic and repeat onboarding use services enabled by administrators. Personal history imports require their own authorization and credentials. Inviting the assistant grants no access to personal history.
+Administrators can search the [Overview user table](docs/onboarding.md#overview-and-repeat-onboarding) and repeat onboarding for one or more users. Both automatic and repeat onboarding use each configured service account with a verified recipient. Personal history imports require their own authorization and credentials. Inviting the assistant grants no access to personal history.
 
 ## Deployment
 
 For development on macOS, follow the [local Docker Desktop guide](local/README.md) and the
-[Dex login and mock LDAP accounts](local/README.md#try-automatic-onboarding-with-mock-ldap).
+[OIDC login and local LDAP accounts](local/README.md#try-automatic-onboarding-with-local-ldap).
 
 For Kubernetes, start with the [Helm chart](chart/Chart.yaml), [default values](chart/values.yaml) and [site example](chart/site.example.yaml).
 
@@ -29,9 +31,10 @@ Use one release per dedicated namespace. All Jarvis resources and bundled depend
 
 ## Application configuration
 
-- [Group onboarding and personal mining](docs/onboarding.md)
+- [Cohorts and personal mining](docs/onboarding.md)
 - [Personal prompts and owner inference](docs/owner-inference.md)
 - [Direct messages, invited groups and chat settings](docs/channel-routing.md)
+- [Microsoft Teams work account setup](teams/README.md)
 - [Separate Mattermost conversations](docs/mattermost.md)
 - [Alfred imports and two-way Jabber chats](docs/jabber.md)
 
