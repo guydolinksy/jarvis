@@ -79,7 +79,7 @@ class Teams(Session):
             raise ValueError
         return email
 
-    async def chats(self):
+    async def chats(self, *, checking=None, lookup_peer=None):
         reply = await self.request(ROSTER, self.roster, params=dict(
             isPrefetch=False, enableMembershipSummary=False, supportsSliceItems=False))
         body = reply.json()
@@ -90,12 +90,14 @@ class Teams(Session):
                 or not isinstance(body["chats"], list)):
             raise ValueError
         result = {}
+        seen = set()
         for chat in body["chats"]:
             key = chat["id"]
             if not CHAT.fullmatch(key):
                 continue
-            if key in result:
+            if key in seen:
                 raise ValueError
+            seen.add(key)
             if (not isinstance(chat.get("members"), list)
                     or any(not isinstance(m.get("mri"), str) for m in chat["members"])):
                 continue
@@ -113,6 +115,20 @@ class Teams(Session):
                 continue
             result[key] = ("D" if chat["isOneOnOne"] else "group", sorted(members),
                            (chat.get("title") or key)[:512])
+        # An excluded chat is not proof of absence, even in a complete roster.
+        if checking in seen and checking not in result:
+            raise ValueError
+        if lookup_peer is not None:
+            for chat in body["chats"]:
+                if chat["id"] not in seen or chat["id"] in result or chat.get("isOneOnOne") is False:
+                    continue
+                members = chat.get("members")
+                if (not isinstance(members, list) or len(members) != 2
+                        or chat.get("isPartialResponse") or chat.get("hasMoreMembers")
+                        or any(m.get("isIdentityMasked") or not isinstance(m.get("mri"), str)
+                               or not MEMBER.fullmatch(m["mri"].lower()) for m in members)
+                        or lookup_peer in {m["mri"].lower() for m in members}):
+                    raise ValueError
         return result
 
     async def direct(self, native):

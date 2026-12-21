@@ -1,4 +1,5 @@
 """GS snapshot reconciliation and idempotent LibreChat onboarding."""
+import logging
 import time
 from datetime import timedelta
 from threading import Thread
@@ -8,7 +9,7 @@ from uuid import NAMESPACE_URL, uuid4, uuid5
 from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel, Field
 from pymongo import MongoClient
-from pymongo.errors import PyMongoError
+from pymongo.errors import ConnectionFailure, PyMongoError
 
 from jarvis_common.indexes import onboarding_indexes
 from jarvis_common.mongo import Onboarding
@@ -312,18 +313,18 @@ def provision(chat, defaults, uid, account):
 
 
 def enroll_synced_people():
-    """Reconsider current directory users and verified walk-ins without an enrollment."""
+    """Only configured LDAP membership triggers background enrollment."""
     candidates = cohorts()
     if not candidates:
         return
     enrolled = set(db.enrollments.distinct('_id', {'org': cfg.org_id}))
-    for person in db.people.find({'org': cfg.org_id, 'source': {'$in': ['gs', 'walk_in']}, 'expires': {'$gt': now()}}):
+    for person in db.people.find({'org': cfg.org_id, 'source': 'gs', 'expires': {'$gt': now()}}):
         uid = person['_id']
         if uid in enrolled or not canonical(person):
             continue
         winner = choose(person, candidates=candidates)
         if winner:
-            enroll(uid, winner, manual=person['source'] == 'walk_in')
+            enroll(uid, winner)
 
 
 def reconcile(chat):
@@ -358,7 +359,8 @@ def delivery_loop(chat):
     while True:
         try:
             deliver(chat)
-        except Exception:
+        except Exception as exc:
+            logging.getLogger(__name__).error('Channel queue deferred exception=%s', type(exc).__name__)
             events.add(1, {'operation': 'channel_queue_deferred'})
         time.sleep(2)
 
@@ -371,7 +373,17 @@ def monitor():
         raise SystemExit('Jibre requires JIBRE_URL, JIBRE_TOKEN and LIBRECHAT_INTERNAL_URL')
     chat = MongoClient(cfg.librechat_mongo_url.get_secret_value(),
                        tz_aware=True, serverSelectionTimeoutMS=8000).get_default_database()
-    chat_email_index(chat)
+    # LibreChat builds its own indexes after MongoDB starts. Keep both
+    # provisioning and delivery gated on the same validated lookup.
+    delay = 2
+    while True:
+        try:
+            chat_email_index(chat)
+            break
+        except (RuntimeError, ConnectionFailure):
+            print(f'Waiting for LibreChat users email index. Retrying in {delay}s.', flush=True)
+            time.sleep(delay)
+            delay = min(delay * 2, 60)
     onboarding_indexes(db)
     Thread(target=delivery_loop, args=(chat,), daemon=True, name='channel-delivery').start()
     while True:

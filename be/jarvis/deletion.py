@@ -97,16 +97,25 @@ def channels(uid, session):
         key = {'_id': item['event']}
         db.group_events.update_one({**key, 'remaining': {'$gt': 0}}, {'$inc': {'remaining': -1}}, session=session)
         db.group_events.update_one({**key, 'remaining': 0}, {'$unset': {'payload': ''}}, session=session)
+    # Finished group receipts own their private answer and any outstanding
+    # destination claims, even if the original choice has since disappeared.
+    db.channel_inbox.delete_many({'org': cfg.org_id, 'private_uid': uid}, session=session)
     db.channel_inbox.delete_many(personal, session=session)
     db.chat_choices.delete_many(selector, session=session)
+    affected = set()
     for link in db.dm_channels.find({}, session=session):
         if decrypt(link['target'])['uid'] != uid:
             continue
         key = {'_id': link['_id']}
         direct = {'org': cfg.org_id, 'channel': link['_id'], 'choice': {'$exists': False}}
         conversations = db.channel_inbox.distinct('cid', direct, session=session)
+        affected.add(link['config_id'])
         db.channel_inbox.delete_many(direct, session=session)
-        db.dm_offsets.delete_one(key, session=session)
+        # Reset this service stream without retaining a user, native channel,
+        # conversation, message ID or previous archive cursor.
+        db.dm_offsets.replace_one(key, {**key, 'config_id': link['config_id'],
+                                        'read_start': now().isoformat(), 'cursor_hash': digest(None)},
+                                  upsert=True, session=session)
         db.dm_sequences.delete_many({'_id': {'$in': [link['cid'], *conversations]}}, session=session)
         db.dm_channels.delete_one(key, session=session)
     for row in db.channel_routes.find({'org': cfg.org_id}, session=session):
@@ -114,7 +123,7 @@ def channels(uid, session):
         snapshot = decrypt(row['identities']) if row.get('identities') else {'peers': {}}
         peers = snapshot['peers']
         removed = {k for mapping in (routes, peers) for k, v in mapping.items() if v['uid'] == uid}
-        if not removed:
+        if not removed and row['_id'] not in affected:
             continue
         for peer in removed:
             old = routes.pop(peer, None)

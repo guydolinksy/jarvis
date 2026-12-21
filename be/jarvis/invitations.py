@@ -39,6 +39,9 @@ def queue(uid, cohort, session):
     for entry in db.channel_services.find({**scope(), 'platform': {'$in': cfg.connectors_enabled}}, session=session):
         key, platform = entry['_id'], entry['platform']
         settings = decrypt(entry['settings'])
+        if settings.get('pending_edit'):
+            # A pending service identity cannot be used as a destination.
+            continue
         job_id = uuid4().hex
         created = now()
         instance, account = service_scope(platform, settings)
@@ -124,26 +127,28 @@ def prepare(job, platform, row, policy, routes, data, session):
 
 
 def fanout_loop(stop):
+    from . import primary
+
     def expand(session):
         row = db.enrollments.find_one_and_update(
             {'org': cfg.org_id, 'pending_invitation': {'$exists': True}},
             {'$unset': {'pending_invitation': ''}}, session=session)
         if not row:
             return False
-        person = db.people.find_one({'_id': row['_id'], 'org': cfg.org_id, 'source': 'gs', 'expires': {'$gt': now()}},
-                                    {'groups': 1}, session=session)
-        if person and directory_email(row['_id'], session):
+        if directory_email(row['_id'], session):
             queue(row['_id'], row['pending_invitation'], session)
         return True
 
     while not stop.is_set():
-        try:
-            with mongo.start_session() as session:
-                if session.with_transaction(expand):
-                    continue
-        except Exception:
-            events.add(1, {'operation': 'invitation_deferred'})
-        stop.wait(2)
+        progressed = False
+        for callback, operation in ((expand, 'invitation_deferred'), (primary.expand, 'private_reply_error')):
+            try:
+                with mongo.start_session() as session:
+                    progressed |= session.with_transaction(callback)
+            except Exception:
+                events.add(1, {'operation': operation})
+        if not progressed:
+            stop.wait(2)
 
 
 def sender_loop(stop, platform):

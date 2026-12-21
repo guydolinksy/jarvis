@@ -19,13 +19,16 @@ services:
     depends_on:
       mock-litellm-db: {condition: service_healthy}
     command: ["--config", "/app/mock.yaml", "--port", "4000"]
+    # LiteLLM rewrites UI configuration URLs on each startup. Start from pristine assets.
+    tmpfs:
+      - /var/lib/litellm/ui:uid=65532,gid=65532,mode=0755
     volumes: [./mock/litellm.yaml:/app/mock.yaml:ro]
     environment:
       DATABASE_URL: postgresql://litellm:${MOCK_PROXY_DB_PASSWORD}@mock-litellm-db:5432/litellm
       LITELLM_MASTER_KEY: sk-${MOCK_PROXY_SECRET:?Use local/start.sh}
       LITELLM_SALT_KEY: sk-${MOCK_PROXY_SALT:?Use local/start.sh}
-      SERVER_ROOT_PATH: /local/litellm
-      PROXY_BASE_URL: http://localhost:8080/local/litellm
+      SERVER_ROOT_PATH: /mock/litellm
+      PROXY_BASE_URL: http://localhost:8080/mock/litellm
       UI_USERNAME: admin
       UI_PASSWORD: admin
       MOCK_MODEL: ${LIBRECHAT_MODEL:-gpt-4o-mini}

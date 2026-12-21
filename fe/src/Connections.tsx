@@ -101,7 +101,6 @@ function ServiceForm({platform,config,reload}:{platform:Exclude<Platform,'matter
         <Form.Item name="muc_domains" label="Trusted room service domains" extra="One domain per line. Leave blank to skip room joins."><Input.TextArea rows={3}/></Form.Item>
         <Form.Item name="allowed_recipients" label="Allowed outbound recipients" extra="One bare Jabber ID per line. Exclude the service account."><Input.TextArea rows={4}/></Form.Item>
       </>}
-      {config.configured && <Typography.Paragraph type="secondary">Changing the server or account resets its routing.</Typography.Paragraph>}
       <IconAction label="Save" icon={<SaveOutlined/>} type="primary" htmlType="submit"/>
     </Form>
   </Flex>
@@ -312,6 +311,36 @@ function chatLink(value?:string) {
   if (['http:','https:'].includes(url.protocol) && !url.username && !url.password && /\/c\/[A-Za-z0-9_-]+$/.test(url.pathname)) return url.href
 }
 
+type PrimarySettings = {primary:string|null;connections:{config_id:string;platform:Platform;name:string}[]}
+
+function PrimaryConnection() {
+  const path='settings/primary-connection'
+  const {data,error,reload,updatedAt}=useData<PrimarySettings>(path)
+  const {busy,run}=useAction()
+  const connections=Array.from(new Map(data?.connections.map(c=>[c.config_id,c])).values())
+  const options=connections.map(c=>{
+    const duplicate=connections.some(other=>other.config_id!==c.config_id && other.platform===c.platform && other.name===c.name)
+    return {value:c.config_id,label:[platforms[c.platform]??c.platform,c.name,duplicate && c.config_id].filter(Boolean).join(' · ')}
+  })
+  function save(config_id:string) {
+    run(async signal=>{
+      const result=await api<PrimarySettings>(path,'PUT',{config_id},signal)
+      await queryClient.cancelQueries({queryKey:['console',path]})
+      if (!signal.aborted) queryClient.setQueryData(['console',path],result)
+    },'Primary connection saved.')
+  }
+  return <Card title="Primary Jarvis connection" extra={<LastUpdated at={updatedAt}/>} loading={!data&&!error}>
+    {error && <Retry reload={reload}/>}
+    {data && <Flex vertical gap={12}>
+      <Typography.Text>Jarvis sends you direct messages here with answers to posts in your enabled group chats, including your own posts.</Typography.Text>
+      {options.length ? <Select aria-label="Primary Jarvis connection" placeholder="Choose a connection"
+        value={data.primary} options={options} loading={busy} disabled={busy} onChange={save}/>
+        : <Typography.Text type="secondary">No Jarvis connections are available.</Typography.Text>}
+      {data.primary===null && <Typography.Text type="secondary">Without a primary, Jarvis sends group answers by direct message on all eligible connections. Your next verified direct message to Jarvis sets the primary.</Typography.Text>}
+    </Flex>}
+  </Card>
+}
+
 export function Connections() {
   const accounts=useData<Account[]>('platforms')
   const onboarding=useData<{status:string;conversation_url?:string}[]>('onboarding')
@@ -320,6 +349,7 @@ export function Connections() {
   return <Flex vertical gap={16}>
     <Alert message="Never paste passwords or tokens into a chat."
       action={<LastUpdated at={Math.min(accounts.updatedAt,onboarding.updatedAt)}/>}/>
+    <PrimaryConnection/>
     {(accounts.error||onboarding.error) && <Retry reload={reload}/>}
     {rows && !rows.length && 'No personal imports are enabled for your account.'}
     {requested && rows && !rows.some(a=>a.platform===requested) && <Alert message={platforms[requested]+' is unavailable for your account.'}/>}

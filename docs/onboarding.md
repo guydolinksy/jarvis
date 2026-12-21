@@ -12,6 +12,8 @@ Deletion does not exclude anyone from directory sync. If the person still
 belongs to a configured LDAP group, the next sync can rediscover them and
 start fresh onboarding. To prevent that, remove them from all configured
 groups in LDAP before deleting them in Jarvis.
+For walk-ins, only a new direct message can restart automatic onboarding.
+Previously processed messages do not count as new contact.
 
 ## Overview and repeat onboarding
 
@@ -51,9 +53,9 @@ confirm delivery.
 ## Cohorts
 
 In **Overview → Cohorts**, add a cohort with **Default** for walk-ins.
-Default matches everyone. Give it a high priority number such as 100.
-Add more cohorts as needed. For example, give Engineering priority 10
-so its members get the Engineering message.
+Default replies to walk-ins when they send a new verified direct message.
+Saving it sends nothing. For automatic LDAP onboarding, select a real
+group such as Engineering. Only matching LDAP groups compete by priority.
 
 Select at least one group. Search by name or ID, or enter an ID manually
 before sync. Any selected group can match. The lowest priority number
@@ -64,7 +66,8 @@ under **Overview → Cohorts**. Jarvis replies on the same service when a
 verified sender has no enrollment and matches no cohort. The placeholder shows the default reply from the backend’s
 `DEFAULT_WALK_IN_ERROR` constant. Keep the placeholder and constant identical.
 Clear the field and save to restore the default. A sender who receives the error
-can still onboard later. Adding Default hides the setting.
+receives it on each new DM until a cohort matches. Adding Default hides
+the setting. The next verified DM triggers the welcome.
 
 Set the system prompt, **Onboarding Message** and suggested connections.
 Messaging connectors show the cohort message followed by eligible skills

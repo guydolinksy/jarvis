@@ -119,8 +119,14 @@ remains eligible for later onboarding.
 Each document in `cohorts` has a generated string `_id`, organization
 `org`, a nonempty `group_ids` list, numeric `priority`, encrypted `prompt`,
 suggested `platforms` and encrypted `onboarding_message`. A concrete group
-matches current membership. Default (`null`) matches everyone, including
-walk-ins. It triggers no LDAP query and grants no membership or access.
+matches current membership. Automatic LDAP onboarding considers only
+matching concrete group IDs. Default (`null`) applies only to replies to
+new verified walk-in DMs. It triggers no LDAP query and grants no membership or access.
+
+On each new verified DM from an unenrolled walk-in, retry onboarding with
+the cohorts available at receipt. If Default is available, enroll the
+walk-in and send the welcome once. Adding Default alone leaves waiting
+walk-ins untouched. Replayed DMs after user deletion do not count as new contact.
 
 Sort matching cohorts only by priority. The lowest number wins. Equal
 priorities are allowed and have no defined winner. Defaults are copied
@@ -181,6 +187,124 @@ ChannelRoute stores the connector's encrypted identities snapshot and
 its BSON datetime expiry in identities_until. Require a fresh snapshot
 for inbound routing, scoped to service instance, account and revision.
 Only the connector resolves a directory email to a native member ID.
+
+## Interactive channel replies
+
+Relay only the completed answer or safe generation error (including HTTP
+429) from the exact turn submitted for a verified connector message.
+Never relay answers generated directly in the LibreChat UI.
+
+For a one-to-one DM, BE stores the result in encrypted `reply` with the
+original channel, thread, message, sender and owner binding. `reply_ready`
+is the BSON datetime used to order claims.
+
+Connectors claim once through `POST /internal/{platform}/replies/claim`
+with the current route revision. BE rechecks authorization and consumes
+both reply fields atomically. Send as Jarvis through the originating
+configuration, channel and thread. Do not repeat an uncertain send.
+
+BE's `direct_claim` records the receipt ID as a claimed job in
+`private_jobs`, with `private_uid` and `private_ready`. The encrypted
+`private_body` holds the owner and sender. Only a matching primary
+selection adds fallback text to the body and `primary_version` to the job.
+
+### Private group replies
+
+Each eligible member with the group active, including the original sender,
+gets a separate LibreChat conversation for that group. Deliver each result
+by DM through that member's primary Jarvis connection. Never post a result
+to the group. Group membership alone grants no access.
+
+Users can select a primary in My Connections. The verified connection that
+triggers activation becomes primary. If the primary is definitively
+unreachable, clear it. With no primary, use onboarding-style DMs across all
+eligible Mattermost, Teams, Jabber and Slack configurations. The user's
+next verified DM establishes the primary. An uncertain send does not
+justify fallback or another attempt.
+
+The user document stores the selected configuration ID in `primary_connection`
+and a fresh `primary_version` for each selection. The optional encrypted
+`primary_peer` pins the verified native recipient to that configuration.
+Clear all three fields together when removing the selection.
+An unreachable result can clear only the matching selection and version.
+
+On group receipts, `interactive` is true for the sender and false for
+other members. Both values allow private delivery. Legacy receipts
+without the field cannot stage a reply.
+
+The group receipt stores the member's `private_uid`, BSON datetime
+`private_ready` and encrypted `private_body` containing owner ID and text.
+BE rechecks group access and owner binding before scheduling and claiming.
+Each `private_jobs` entry pins a destination `config_id` and its route
+activation (`since`). Only a primary job carries `primary_version`.
+Changing the primary reschedules queued primary jobs and leaves claimed
+jobs and existing fallback destinations alone.
+
+A delivery claim marks the job `claimed` and records the route
+`revision`. Match results by job ID, configuration and revision. Remove
+the private fields when no jobs remain.
+
+### Pinned DMs and result callbacks
+
+When a `kind: private` claim includes `channel_id`, validate the exact
+existing DM and recipient. Do not open, create or substitute a chat.
+BE records the job ID as `pinned_claim` inside the encrypted body.
+
+Report direct, private and verification results to
+`POST /internal/{platform}/replies/{job_id}/result` with the claiming
+configuration, `revision` and `status`. BE consumes `reason` during routing.
+
+| Outcome | Callback fields in addition to `revision` |
+| --- | --- |
+| Confirmed send or verification | `"status":"success"`. Include the resolved `channel_id` for legacy verification. |
+| Definitively missing DM on a direct, pinned private or verification claim | `"status":"unreachable","reason":"chat_not_found"` |
+| Definitively missing or blocked peer | `"status":"unreachable"`. Omit `reason`. |
+| Ambiguous lookup, uncertain write or other inconclusive result | `"status":"unknown"`. Omit `reason`. |
+
+For a matching primary, a definitively missing chat allows default DM
+delivery through the same eligible configuration. Other unreachable
+results exclude that destination from fallback. An unknown result
+authorizes neither fallback nor retry.
+
+### Conversation mapping and failures
+
+Saving changed connection settings records `pending_edit` inside encrypted
+`ChannelService.settings`. The save changes only server configuration.
+It leaves the primary, mappings, queued work and chat progress untouched
+and triggers no check. Credential rotation keeps the existing DM.
+After a server or service account change, BE requests verification on
+demand when the next message needs the mapping. Verify the same chat and
+user before resuming delivery. A reused channel or peer ID alone is
+insufficient.
+
+`DMChannel.origin` encrypts the last proven policy, channel ID, recipient
+and message ID when known. The optional `verification` document starts
+in `dormant` state with the user ID, service activation and any primary
+version. A verified inbound DM can establish continuity. If an outbound
+primary job needs verification, BE marks it `claimed` with a separate
+`v`-prefixed ID and route revision. This read-only claim carries no answer.
+Success queues delivery with a fresh job ID. Once continuity is proven, BE clears
+`verification` and stores the current channel digest in `source_scope`,
+preserving the mapping's original `_id` and conversation history.
+
+For a legacy verification request with `channel_id: null`, look up a
+unique existing DM by recipient and verified email. Do not open or
+create a DM. On success, return `channel_id` in the result body so BE
+can compare its digest with the stored mapping. Return `unknown` when
+the lookup cannot prove continuity and `unreachable` for definitive absence.
+If the chat is definitively unavailable, clear the matching primary and
+use the default DMs. Uncertain evidence cannot authorize a binding
+transfer, resend or fallback.
+
+`ChannelInbox.cid` orders the queue even when LibreChat replaces a
+conversation. BE records the reserved or submitted destination in
+`native_cid`. On `DMChannel` and `ChatChoice`, `native_cid` overrides the
+original destination, `native_scope` binds the replacement to the user,
+owner, tenant and queue, and `native_empty` tracks first-turn eligibility.
+
+`deferred_since` records when deferral began. Terminal failures set
+`pending` to false and record `failed` and `failure_reason`. Fail legacy
+`held` receipts without replay so later turns can proceed.
 
 ## Invitation text and onboarding skills
 

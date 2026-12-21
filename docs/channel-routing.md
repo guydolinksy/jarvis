@@ -53,14 +53,26 @@ For example, if two members enable a room and a third disables it, a message fro
 
 ## Agent execution
 
+If a user deletes a mapped LibreChat conversation, the next eligible message starts a fresh conversation with a new ID. Later messages use that replacement. This applies independently to each recipient and channel. Leave deleted history behind and do not replay earlier messages. An archived chat, an ownership mismatch or a failed lookup does not establish deletion.
+
 The onboarding worker verifies each recipient’s active identity, membership, chat setting and conversation ownership. It reserves a conversation when needed and freezes the parent message ID and deterministic user message ID. An empty chat uses the all-zero parent UUID. Group text retains the original sender.
 
-The worker sends the owner’s email to Jibre’s private `POST /v1/token` endpoint. It verifies the returned owner ID and uses the native 60-second bearer token to submit the turn directly to LibreChat at `POST /api/agents/chat/LiteLLM`. LibreChat writes both turns using the owner’s history, prompt, personal credential and restricted `workspace-inbound` MCP tools. Keep responses in LibreChat.
+The worker sends the owner’s email to Jibre’s private `POST /v1/token` endpoint. It verifies the returned owner ID and uses the native 60-second bearer token to submit the turn directly to LibreChat at `POST /api/agents/chat/LiteLLM`. LibreChat writes both turns using the owner’s history, prompt, personal credential and restricted `workspace-inbound` MCP tools. Relay only the result of a verified connector turn, including a safe notice for generation errors such as HTTP 429. Never forward answers generated directly in the LibreChat UI. Reply to a one-to-one message in the original DM and thread using the same service account. For group messages, send each eligible member’s result privately through their primary Jarvis connection, including the sender’s. Never post an answer in the group. Suppress echoes and duplicate sends.
 
-Reconcile uncertain execution against the persisted user turn and its assistant reply. A token receipt alone does not prove delivery. Hold conflicting histories for review and never silently rebase a turn or repeat uncertain tool calls.
+Reconcile uncertain execution against the persisted user turn and its assistant reply. A token receipt alone does not prove delivery. Fail the affected delivery on conflicting history. Do not silently rebase a turn or repeat uncertain tool calls.
+
+## Primary connection
+
+Choose a Jarvis account in **My connections** to receive private answers triggered by group messages. This choice applies across platforms and is independent of personal history imports. It does not change which groups are active. This also applies to your own posts in the group.
+
+The first verified direct message that activates a user sets the primary connection. If no primary is set, Jarvis sends the private answer to the user through the eligible accounts used for onboarding. Mattermost, Teams, Jabber and Slack each use direct messages. The first verified DM back selects that connection. A manual selection takes precedence over later messages.
+
+If the primary is definitively unreachable, Jarvis clears it and falls back to the other eligible accounts. A timeout or missing confirmation does not establish failure. Jarvis does not resend an answer whose delivery is uncertain.
+
+Rotating credentials on the same service account preserves the primary selection, conversation and read position. Saving an edit updates configuration only. It sends no messages and makes no verification requests. After a server or service account change, the next message that needs the existing DM triggers verification of the chat, user identity and available message evidence before resuming. It does not create a DM or send a message to verify continuity. A matching channel ID alone is insufficient. If a real delivery reports that the primary chat does not exist, clear the affected primary and send the answer through all eligible default DMs. The same service may resolve a fresh DM if the chat disappeared but the recipient is still reachable. Exclude a service that definitively rejects the recipient. Continue using default DMs until the user responds. A missing source post or thread does not prove that its chat is gone. Ambiguous evidence does not authorize a transfer or broadcast.
 
 ## Direct messages
 
-Slack, Teams and Mattermost use native DM IDs. Jabber uses the peer’s bare JID within the service account. A linked onboarding DM continues its seeded conversation. Other DMs create a conversation on the first eligible message. Automatic and repeat onboarding target each configured account on deployed platforms independently of previous user chats. An administrator can also request a direct onboarding message via `POST /api/v1/settings/{platform}/{config_id}/onboard`. HTTP 202 confirms acceptance only. Map the DM before sending and never blindly retry an uncertain send. Group routing does not authorize sending replies or [importing personal history](onboarding.md).
+Slack, Teams and Mattermost use native DM IDs. Jabber uses the peer’s bare JID within the service account. A linked onboarding DM continues its seeded conversation. Other DMs create a conversation on the first eligible message. Automatic and repeat onboarding target each configured account on deployed platforms independently of previous user chats. An administrator can also request a direct onboarding message via `POST /api/v1/settings/{platform}/{config_id}/onboard`. HTTP 202 confirms acceptance only. Map the DM before sending and never blindly retry an uncertain send. A reply is scoped to its inbound event. This does not authorize unrelated sends or [importing personal history](onboarding.md).
 
 [Back to the deployment overview](../README.md#deployment)

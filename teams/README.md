@@ -67,8 +67,8 @@ Expired or rejected refresh credentials can require operator attention.
 Every 15 seconds the connector reads `GET /api/v1/internal/teams/configs` with
 the configuration bearer. Each saved account provides an opaque `config_id`
 (32 lowercase hexadecimal characters) and a discovery revision. New IDs
-start independent workers. Changes to the discovery revision wake the
-affected worker to refresh its settings. Removing a configuration
+start independent workers. Existing workers pick up changes during
+normal polling. Removing a configuration
 retires its worker. Each worker has its own backend client, credential lookup,
 Microsoft session, send lock and identity snapshot. One account requiring
 interactive sign-in does not stop the others.
@@ -92,8 +92,62 @@ of at most 4000 characters, the receiving account rechecks the peer and direct
 chat membership and sends the exact text there before advancing the cursor.
 Duplicates and groups never trigger this reply. Uncertain sends are not retried.
 Group senders require a current directory match and backend GS approval.
-Only text and HTML converted to text are forwarded. No channel posts, files,
-personal ingestion or automatic assistant replies are supported.
+Only text and HTML converted to text are forwarded. Channel posts, files and
+personal ingestion are unsupported.
+
+Each account polls `POST /api/v1/internal/teams/replies/claim` with its service
+bearer, configuration header and current routing `revision` in JSON. A 204 ends
+the batch and a 409 triggers a settings refresh. A 200 consumes one reply.
+The backend supplies only the answer or safe generation error (including HTTP
+429) from the exact turn triggered by a verified connector message. Answers
+generated in the LibreChat UI are never relayed.
+
+A direct message gets a reply only in the original DM on the same account.
+The worker verifies the sender’s directory binding, the live two-person roster,
+the account and the revision. It rejects group targets even when a claim labels
+a group as a DM. The Teams chat ID identifies the thread, so a separate non-null
+thread is rejected. All replies use
+plain text without mention metadata and are truncated above 24,000 UTF-8 bytes
+to keep delivery to one message. Polling ignores the service account’s messages.
+
+Group messages remain eligible for intake. Every eligible member, including
+the sender, receives their own result privately. No answer goes to the group.
+The backend routes each result through that member’s primary connection or,
+when none exists, through all eligible onboarding connections.
+A `kind: private` job carries an ID, email, optional native recipient and
+plain answer. Teams checks the allowlist and published binding, resolves the
+email in both directions and requires any supplied MRI to match. A supplied `channel_id` pins the existing DM and forbids creating a replacement.
+An unbound onboarding-route job may open a unique two-person chat. Teams
+rechecks the roster and scoped settings before sending.
+No group destination or onboarding formatting is used.
+
+Credential rotation replaces the session without resetting backend chat cursors
+or primary selection. Saving an edit does not wake the worker, validate against Teams, send a test
+message or initiate a continuity check. Normal polling continues. On the next
+message, the backend can issue a `kind: verify` claim to check the existing DM
+without creating a chat or sending a message. Teams normally requires
+the original chat ID, the current service account and the exact peer in a
+unique direct roster, plus the published and live email binding. When supplied,
+the saved message ID must identify a message authored by that peer in the DM.
+This read never advances a cursor or resubmits messages. A missing chat in a
+complete roster reports `unreachable`. Filtered or conflicting evidence, missing
+message history and changed settings report `unknown` and cannot authorize
+a transfer or fallback. A verified existing DM reports `success`. For legacy
+claims with `channel_id: null`, Teams looks up a unique existing DM by verified
+peer and email and returns its `channel_id` on success for backend digest
+comparison. Multiple candidates or incomplete evidence return `unknown`.
+
+Direct replies, private deliveries and verification jobs report `revision` and `status` to
+`POST /api/v1/internal/teams/replies/{id}/result` under the same credentials
+and configuration. Confirmed submissions report `success`. Only a definitively
+missing DM on a direct reply, pinned private delivery or verification reports
+`status: unreachable` with `reason: chat_not_found`. This lets the backend
+clear the affected primary and consider default DMs on the same service.
+Pinned delivery never opens a replacement DM. Other definitive failures,
+including missing or blocked recipients, report `unreachable` without a reason
+so the backend excludes that destination. A deleted source message, generic 404, timeout, ambiguous
+identity or uncertain write reports `unknown`. The connector never retries a
+claimed send or lost callback.
 
 The private MCP endpoint accepts one bearer-authenticated POST without Origin.
 `send_teams_message(recipient, text, thread?)` sends to an allowlisted email.

@@ -148,10 +148,11 @@ type CohortFields = {
 type Cohort = CohortFields & {id:string}
 const byPriority=(a:Cohort,b:Cohort)=>a.priority-b.priority
 const cohortPath=(id:string)=>'cohorts/'+encodeURIComponent(id)
-const groupLabel=(id:GroupId)=>id===null?'Default (everyone)':id==='Default' || id==='Default (everyone)'?'LDAP · '+id:id
+const defaultLabel='Default (walk-ins only)'
+const groupLabel=(id:GroupId)=>id===null?defaultLabel:id==='Default' || id===defaultLabel?'LDAP · '+id:id
 const cohortLabel=(row:Cohort)=>row.group_ids.map(groupLabel).join(', ')
 
-// Encode both kinds of option so a real directory ID can never become the catch-all.
+// Encode both kinds of option so a real directory ID can never be mistaken for the walk-in option.
 const groupKey=(id:GroupId)=>id===null?'default':'ldap:'+id
 function GroupPicker({value=[],onChange,groups,id}:{
   value?:GroupId[];onChange?:(ids:GroupId[])=>void;groups:Discovery['groups'];id?:string
@@ -286,7 +287,7 @@ function Cohorts({enabledPlatforms}:{enabledPlatforms:Platform[]}) {
         {cohorts.data && !cohorts.error && !rows.some(row=>row.group_ids.includes(null)) && <WalkInError/>}
         {cohorts.error ? <IconAction label="Retry" icon={<ReloadOutlined/>} onClick={cohorts.reload}/> :
           cohorts.data && rows.length!==1 && <Typography.Text type="secondary">
-            {rows.length?'Jarvis uses the first matching cohort.':'Choose Default to welcome everyone, including walk-ins.'}
+            {rows.length?'Jarvis uses the first matching cohort.':'Add Default to welcome walk-ins when they message Jarvis.'}
           </Typography.Text>}
         {rows.map((row,index)=>{
           const label=cohortLabel(row)
@@ -348,7 +349,7 @@ function Cohorts({enabledPlatforms}:{enabledPlatforms:Platform[]}) {
           }
           setEdit(undefined);discovery.reload()
         },'Cohort saved.')}>
-        <Form.Item name="group_ids" label="Groups" extra="Default matches everyone, including walk-ins."
+        <Form.Item name="group_ids" label="Groups" extra="Default replies only when a walk-in sends a new direct message. Select LDAP groups for automatic onboarding."
           rules={[{type:'array',required:true,min:1,message:'Choose Default or at least one group.'},
             {validator:async (_,ids:GroupId[]=[])=>{
               if (ids.some(id=>id!==null && (!id.trim() || id.length>512))) throw new Error('Enter group IDs of 1–512 characters.')

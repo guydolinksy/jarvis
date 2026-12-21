@@ -43,7 +43,9 @@ A changed normalized email creates a new identity. GS never transfers bindings t
 
 ## Configured group membership
 
-GS reads the organization’s cohorts from MongoDB and queries each distinct concrete ID in their `group_ids` lists once. Default (`null`) matches everyone for onboarding, including walk-ins. It triggers no LDAP membership search and grants no access. BE selects the matching cohort with the lowest priority number. GS publishes all observed memberships.
+GS reads the organization’s cohorts from MongoDB and queries each distinct concrete ID in their `group_ids` lists once. GS publishes all observed memberships. For LDAP onboarding, BE selects the lowest numeric priority among cohorts matching an observed group ID.
+
+Default (`null`) applies only when an unenrolled walk-in sends a new verified direct message. Adding Default alone sends no welcome. Default triggers no LDAP membership search, takes no part in LDAP cohort selection and grants no access.
 
 For each group it escapes the exact configured ID as an LDAP filter value, substitutes it for `{group}` in `LDAP_USER_FILTER` and searches under `LDAP_BASE_DN`. The filter must restrict results to members of that group. Put any account exclusions in the same filter. GS trusts the email attribute on the returned user object and performs no separate user lookup. A person returned by multiple groups receives the combined memberships.
 

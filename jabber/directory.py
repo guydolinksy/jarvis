@@ -18,7 +18,11 @@ def mail(value):
     return value
 
 
-async def search(xmpp, config, field, value):
+class NoDirectoryMatch(Exception):
+    """An authoritative legacy search returned an empty result set."""
+
+
+async def search(xmpp, config, field, value, *, report_empty=False):
     service = config["search_jid"]
     if not service or not value or config["xmpp_transport"] == "plaintext":
         return None
@@ -31,6 +35,8 @@ async def search(xmpp, config, field, value):
         raise ValueError()
     # Only accept complete, single-row legacy results. Never pick a first match.
     rows = list(queries[0])
+    if report_empty and not rows and not (queries[0].text or "").strip():
+        raise NoDirectoryMatch()
     if len(rows) != 1 or rows[0].tag != SEARCH + "item":
         return None
     fields = rows[0].findall(SEARCH + "email")
@@ -48,8 +54,8 @@ async def search(xmpp, config, field, value):
         return None
 
 
-async def lookup(xmpp, config, email):
-    row = await search(xmpp, config, "email", email)
+async def lookup(xmpp, config, email, *, report_empty=False):
+    row = await search(xmpp, config, "email", email, report_empty=report_empty)
     return row[0] if row and row[1] == email else None
 
 

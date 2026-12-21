@@ -6,6 +6,7 @@ import os
 import re
 import ssl
 from functools import partial
+from urllib.parse import unquote
 
 import httpx
 import uvicorn
@@ -17,7 +18,7 @@ from starlette.responses import Response
 
 from auth import InteractionRequired
 from inbound import ROOT, post, receive
-from web import Teams, mail, validate_region
+from web import CHAT, MEMBER, MESSAGE, Teams, mail, validate_region
 
 logging.disable(logging.CRITICAL)
 
@@ -101,20 +102,11 @@ def backend(config_id=None):
 
 
 class Worker:
-    def __init__(self, config_id, revision):
+    def __init__(self, config_id):
         self.config_id = config_id
-        self.discovery_revision = revision
-        self.changed = asyncio.Event()
         self.send_lock = asyncio.Lock()
         self.active = None
         self.task = asyncio.create_task(run_account(self))
-
-    async def pause(self):
-        try:
-            await asyncio.wait_for(self.changed.wait(), timeout=15)
-        except TimeoutError:
-            pass
-        self.changed.clear()
 
 
 def configured_accounts(body):
@@ -154,13 +146,9 @@ async def supervise():
                 else:
                     await retire([key for key, worker in workers.items()
                                   if key not in accounts or worker.task.done()])
-                    for key, revision in accounts.items():
-                        worker = workers.get(key)
-                        if worker is None:
-                            workers[key] = Worker(key, revision)
-                        elif worker.discovery_revision != revision:
-                            worker.discovery_revision = revision
-                            worker.changed.set()
+                    for key in accounts:
+                        if key not in workers:
+                            workers[key] = Worker(key)
                 await asyncio.sleep(15)
     finally:
         await retire(list(workers))
@@ -227,6 +215,194 @@ async def reply_walk_in(worker, session, channel, sender, email, text):
             print("Teams walk-in reply unconfirmed. Skipping retry.", flush=True)
 
 
+async def deliver_dm_reply(worker, session, config, verified, claim):
+    api, web, account = session
+    channel, sender = claim["channel_id"], claim["sender"]
+    text = claim["text"]
+    # Supported Teams chats are themselves threads. Inbound never sets a subthread.
+    if (claim["thread"] is not None or not claim["id"] or not MESSAGE.fullmatch(claim["message_id"])
+            or claim["channel_type"] != "D" or not CHAT.fullmatch(channel)
+            or sender == web.owner or sender not in verified
+            or not isinstance(text, str) or not text.strip()):
+        raise ValueError
+    if await web.peer(sender) != verified[sender]:
+        raise ValueError
+    chat = (await web.chats(checking=channel)).get(channel)
+    if chat is not None and chat[:2] != ("D", sorted([web.owner, sender])):
+        raise ValueError
+    latest = await settings(api)
+    if (worker.active is not session or workers.get(worker.config_id) is not worker
+            or not latest or identity(latest) != account or latest["revision"] != config["revision"]
+            or latest["directory"] != config["directory"]):
+        raise ValueError
+    if chat is None:
+        return "chat_not_found"
+    return await send_reply(web, channel, text)
+
+
+async def send_reply(web, channel, text):
+    # Leave room for Teams metadata and keep a single plain-text send without mentions.
+    encoded = text.encode("utf-8")
+    if len(encoded) > 24000:
+        text = encoded[:23960].decode("utf-8", errors="ignore") + "\n[Reply truncated]"
+    try:
+        await web.send(channel, text)
+    except httpx.HTTPStatusError as exc:
+        if (exc.request.method == "POST" and str(exc.request.url) == web.messages(channel)
+                and exc.response.status_code in (400, 403, 404, 410)):
+            error = exc.response.json()
+            code = error.get("error", error).get("code")
+            if code in ("ChatNotFound", "ConversationNotFound", "ThreadNotFound"):
+                return "chat_not_found"
+            if code in ("RecipientBlocked", "RecipientNotFound", "UserBlockedMessageException"):
+                return "unreachable"
+        return "unknown"
+    return "success"
+
+
+async def private_delivery(worker, session, config, verified, claim):
+    api, web, account = session
+    address = mail(claim["email"])
+    recipient, text = claim["recipient"], claim["text"]
+    if (address == account[0] or address not in config["allowed_recipients"]
+            or not isinstance(text, str) or not text.strip()
+            or any(key in claim for key in ("channel_type", "thread", "sender", "message_id"))):
+        return "unknown"
+    # Missing or ambiguous profile rows alone do not prove the account is gone.
+    try:
+        native = (await web.resolve([address])).get(address)
+        if (not native or native == web.owner or verified.get(native) != address
+                or (recipient is not None and recipient != native)):
+            return "unknown"
+        channel = claim.get("channel_id")
+        if channel is None:
+            # Unbound onboarding-route jobs may open a DM.
+            channel = await web.direct(native)
+        elif not CHAT.fullmatch(channel):
+            return "unknown"
+        expected = sorted([web.owner, native])
+        chats = await web.chats(checking=channel, lookup_peer=native)
+        latest = await settings(api)
+        if (worker.active is not session or workers.get(worker.config_id) is not worker
+                or not latest or identity(latest) != account or latest["revision"] != config["revision"]
+                or latest["directory"] != config["directory"] or address not in latest["allowed_recipients"]):
+            return "unknown"
+        if channel not in chats and claim.get("channel_id") is not None:
+            return "chat_not_found"
+        matches = [key for key, chat in chats.items() if chat[:2] == ("D", expected)]
+        if matches != [channel]:
+            return "unknown"
+        return await send_reply(web, channel, text)
+    except httpx.HTTPStatusError as exc:
+        # Generic authorization failures and missing chats can be transient.
+        url = str(exc.request.url).partition("?")[0]
+        if (exc.response.status_code in (400, 403, 404) and exc.request.method == "POST"
+                and (url == web.profile or url.startswith(web.service))):
+            code = exc.response.json().get("error", {}).get("code")
+            if code in ("RecipientBlocked", "RecipientNotFound", "UserBlockedMessageException"):
+                return "unreachable"
+        return "unknown"
+
+
+async def verify_dm(worker, session, config, verified, claim):
+    api, web, account = session
+    channel, peer = claim["channel_id"], claim["recipient"]
+    address, message = mail(claim["email"]), claim["message_id"]
+    if ("text" in claim or (channel is not None and not CHAT.fullmatch(channel)) or not MEMBER.fullmatch(peer)
+            or peer == web.owner or address == account[0]
+            or (message is not None and not MESSAGE.fullmatch(message))):
+        return "unknown", None
+    legacy = channel is None
+    if verified.get(peer) != address or await web.peer(peer) != address:
+        return "unknown", None
+    lookup = peer if legacy else None
+    chats = await web.chats(checking=channel, lookup_peer=lookup)
+    expected = ("D", sorted([web.owner, peer]))
+    if legacy:
+        matches = [key for key, chat in chats.items() if chat[:2] == expected]
+        if len(matches) > 1:
+            return "unknown", None
+        channel = matches[0] if matches else None
+    if channel not in chats:
+        status = "chat_not_found"
+    else:
+        if chats[channel][:2] != expected:
+            return "unknown", None
+        if message is not None:
+            # Read evidence only. Never feed this page into inbound processing.
+            rows = await web.history(channel, max(0, int(message) - 1))
+            item = next((row for row in rows if str(row["id"]) == message), None)
+            if (not item or item.get("properties", {}).get("deletetime")
+                    or unquote(item["from"].rsplit("/", 1)[-1]).lower() != peer):
+                return "unknown", None
+        current = await web.chats(checking=channel, lookup_peer=lookup)
+        if [key for key, chat in current.items() if chat[:2] == expected] != [channel]:
+            return "unknown", None
+        status = "success"
+    latest = await settings(api)
+    if (worker.active is not session or workers.get(worker.config_id) is not worker
+            or not latest or identity(latest) != account or latest["revision"] != config["revision"]
+            or latest["directory"] != config["directory"]):
+        return "unknown", None
+    return status, channel if legacy and status == "success" else None
+
+
+async def report_job(worker, session, config, verified, claim):
+    api, _, _ = session
+    job = claim["id"]
+    if not isinstance(job, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,256}", job):
+        raise ValueError
+    result = {"revision": config["revision"], "status": "unknown"}
+    try:
+        if claim.get("kind") == "verify":
+            result["status"], channel = await verify_dm(worker, session, config, verified, claim)
+            if channel is not None:
+                result["channel_id"] = channel
+        elif claim.get("kind") == "private":
+            result["status"] = await private_delivery(worker, session, config, verified, claim)
+        else:
+            result["status"] = await deliver_dm_reply(worker, session, config, verified, claim)
+        if result["status"] == "chat_not_found":
+            result["status"] = "unreachable"
+            if claim.get("kind") != "private" or claim.get("channel_id") is not None:
+                result["reason"] = "chat_not_found"
+    finally:
+        try:
+            response = await api.post(ROOT + f"/replies/{job}/result", json=result)
+            response.raise_for_status()
+        except httpx.HTTPError:
+            print("Teams job result unconfirmed. Skipping retry.", flush=True)
+
+
+async def drain_replies(worker, session, config, verified):
+    api, _, _ = session
+    # Bound work per poll so a busy queue cannot starve inbound messages.
+    for _ in range(8):
+        async with worker.send_lock:
+            if worker.active is not session or workers.get(worker.config_id) is not worker:
+                return
+            try:
+                response = await api.post(ROOT + "/replies/claim", json={"revision": config["revision"]})
+                if response.status_code == 204:
+                    return
+                if response.status_code == 409:
+                    # Discard this snapshot and refresh on the next bounded poll.
+                    raise RuntimeError("Stale Teams routing revision")
+                if response.status_code != 200:
+                    raise ValueError
+            except (httpx.HTTPError, ValueError):
+                print("Teams reply claim unavailable.", flush=True)
+                return
+            try:
+                claim = response.json()
+                if claim.get("kind") in (None, "sender", "private", "verify"):
+                    await report_job(worker, session, config, verified, claim)
+            except InteractionRequired:
+                raise
+            except Exception:
+                print("Teams reply withheld or unconfirmed. Skipping retry.", flush=True)
+
+
 async def run_account(worker):
     blocked = None
     async with backend(worker.config_id) as api:
@@ -234,11 +410,11 @@ async def run_account(worker):
             try:
                 config = await settings(api)
                 if config is None:
-                    await worker.pause()
+                    await asyncio.sleep(15)
                     continue
                 account = identity(config)
                 if account == blocked:
-                    await worker.pause()
+                    await asyncio.sleep(15)
                     continue
                 username, credential, region = account
                 document = await mongo.jarvis.connector_credentials.find_one({"_id": credential})
@@ -262,6 +438,7 @@ async def run_account(worker):
                                 async with worker.send_lock:
                                     config, verified = await publish(api, web, config)
                                     worker.active = (api, web, account)
+                                await drain_replies(worker, worker.active, config, verified)
                                 reply = partial(reply_walk_in, worker, worker.active)
                                 await receive(api, web, config, verified, reply)
                             except InteractionRequired:
@@ -269,7 +446,7 @@ async def run_account(worker):
                             except Exception:
                                 worker.active = None
                                 print("Teams polling paused. Refreshing configuration.", flush=True)
-                            await worker.pause()
+                            await asyncio.sleep(15)
                     except InteractionRequired:
                         blocked = account
                         print("Teams sign-in requires attention. Update credentials or restart after review.",
@@ -278,7 +455,7 @@ async def run_account(worker):
                         worker.active = None
             except Exception:
                 print("Teams session unavailable. Refreshing configuration.", flush=True)
-            await worker.pause()
+            await asyncio.sleep(15)
 
 
 class Unconfirmed(Exception):

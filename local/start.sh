@@ -196,7 +196,7 @@ if [[ "${MOCK_LDAP:-false}" == true && "$#" == 0 ]]; then
       "$(compose_local ps -q mock-postgres)"
     printf 'Sign in    http://localhost:8080/local/mattermost/oauth/gitlab/login (Dex)\n'
   fi
-  printf 'LiteLLM    http://localhost:8080/local/litellm/ui/\n'
+  printf 'LiteLLM    http://localhost:8080/mock/litellm/ui/\n'
   printf 'LDAP       http://localhost:8080/local/ldap/\nMattermost http://localhost:8080/local/mattermost/\n'
 fi
 printf 'Workspace  http://%s:8080/\nChat       http://%s:8080/chat/\n' "$JARVIS_BROWSER_HOST" "$JARVIS_BROWSER_HOST"

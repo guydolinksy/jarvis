@@ -41,6 +41,9 @@ class InvitationDelivery(TypedDict):
 
 class User(Document):
     org_id: str
+    primary_connection: NotRequired[str]
+    primary_peer: NotRequired[Ciphertext]
+    primary_version: NotRequired[str]
     invitation_delivery: NotRequired[dict[str, InvitationDelivery]]
     profile: NotRequired[Ciphertext]
     litellm: NotRequired[Ciphertext]
@@ -283,7 +286,7 @@ class ChannelService(OrganizationDocument):
     platform: str
     identity: str
     name: NotRequired[str]  # Display only. Duplicate names are allowed.
-    settings: Ciphertext
+    settings: Ciphertext  # Includes pending_edit until BE applies the new configuration.
     credential_id: NotRequired[str]
 
 
@@ -320,14 +323,23 @@ class ChannelRoute(Cursor):
     revision: str
     since: str
     routes: Ciphertext
+    read_start: NotRequired[str]
     private_pairs_since: NotRequired[str]
 
 
 class DMOffset(Cursor):
-    epoch: str
+    config_id: str
+    read_start: NotRequired[str | None]
     scope: NotRequired[str]
     activation: NotRequired[str]
     channel: NotRequired[Ciphertext]  # Encrypted native Teams channel ID.
+
+
+class DMVerification(TypedDict):
+    uid: str
+    activation: str
+    state: Literal["dormant"]
+    primary_version: NotRequired[str]
 
 
 class DMChannel(Document):
@@ -337,7 +349,13 @@ class DMChannel(Document):
     channel_type: str
     cid: str
     target: Ciphertext
+    origin: NotRequired[Ciphertext]
+    verification: NotRequired[DMVerification]
+    source_scope: NotRequired[str]
     awaiting_first: NotRequired[bool]
+    native_cid: NotRequired[str]
+    native_scope: NotRequired[str]
+    native_empty: NotRequired[bool]
 
 
 class DMSequence(Document):
@@ -373,12 +391,35 @@ class ChatChoice(Document):
     epoch: str
     peer: Ciphertext
     created_cid: NotRequired[str]
+    native_cid: NotRequired[str]
+    native_scope: NotRequired[str]
+    native_empty: NotRequired[bool]
 
 
 class GroupEvent(Document):
     config_id: str
     remaining: int
     payload: NotRequired[Ciphertext]
+
+
+class ReplyResult(TypedDict):
+    """Connector callback only. BE consumes the reason without storing it."""
+
+    revision: str
+    status: Literal["success", "unreachable", "unknown"]
+    channel_id: NotRequired[str]  # Existing DM found by legacy verification.
+    reason: NotRequired[Literal["chat_not_found"]]  # Definitively missing pinned DM only.
+
+
+class PrivateReplyJob(TypedDict):
+    """Direct claims use the receipt ID. Verification and private sends use distinct IDs."""
+
+    id: str
+    config_id: str
+    activation: str
+    state: Literal["queued", "claimed"]
+    primary_version: NotRequired[str]
+    revision: NotRequired[str]
 
 
 class ChannelInbox(Document):
@@ -393,17 +434,29 @@ class ChannelInbox(Document):
     due: datetime
     pending: bool
     first: NotRequired[bool]
+    interactive: NotRequired[bool]  # Never authorizes posting to a group.
+    reply: NotRequired[Ciphertext]  # Exact connector turn in the original one-to-one DM.
+    reply_ready: NotRequired[datetime]
+    private_uid: NotRequired[str]
+    private_ready: NotRequired[datetime]
+    private_body: NotRequired[Ciphertext]  # Owner, group text or direct sender and optional fallback text, optional pinned_claim.
+    private_jobs: NotRequired[list[PrivateReplyJob]]
     payload: NotRequired[Ciphertext]
     choice: NotRequired[str]
     version: NotRequired[str]
     event: NotRequired[str]
     lease: NotRequired[str]
     turn_parent: NotRequired[str]
+    native_cid: NotRequired[str]
+    deferred_since: NotRequired[datetime]
     submitted_at: NotRequired[datetime]
     turn_hash: NotRequired[str]
+    response_id: NotRequired[str]
     delivered: NotRequired[datetime]
     revoked: NotRequired[bool]
-    held: NotRequired[bool]
+    failed: NotRequired[bool]
+    failure_reason: NotRequired[str]
+    held: NotRequired[bool]  # Legacy receipts only. Fail without replay.
 
 
 class JarvisDatabase(Protocol):

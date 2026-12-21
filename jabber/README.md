@@ -7,8 +7,9 @@ Run exactly one replica with Recreate. In admin settings, add a separate
 configuration for each dedicated account. Several accounts can use the same
 Cisco server. Each has its own XMPP session, credentials, directory bindings,
 room workers, archive cursor and send permissions.
-It does not log in as a person or start agents. The only automatic DM reply
-is the configured error for an unmatched walk-in.
+It does not log in as a person or start agents. It returns completed assistant
+answers and safe generation errors to Cisco. Unmatched walk-ins receive the
+configured or default error directly.
 
 ## Account selection
 
@@ -222,7 +223,81 @@ The backend checks every member's current eligibility independently, including
 the sender. It routes to each active, verified onboarded member once, with
 separate history per person and room, their prompt and their LiteLLM key.
 The sender need not be onboarded. No role grants extra access. Discovery
-alone creates no Chat conversation and routing sends no reply to Cisco.
+alone creates no Chat conversation. Rooms are inbound only. Every eligible
+member, including the original sender, receives their own result privately.
+
+## Interactive replies
+
+Each active session polls `POST /api/v1/internal/jabber/replies/claim` with
+the configuration bearer, `X-Jarvis-Config-Id` and `{"revision":"…"}`.
+A 204 means no work and 409 triggers a settings refresh. A 200 consumes
+one job. A one-to-one reply contains `id`, `channel_id`, `channel_type`, `sender`, `message_id`,
+nullable `thread` and `text`. The backend authorizes the sender and supplies
+the completed answer or a safe error, including rate-limit errors (HTTP 429),
+only for the exact turn triggered by a verified connector message. LibreChat
+UI turns are excluded by the backend. Jabber does not read Chat history.
+
+Jabber rechecks the directory binding, settings and bound account. A DM
+must have channel type `D` and target the sender’s bare JID on the original
+configuration. Jabber rejects room targets and group reply jobs.
+The connector sends one plain XMPP body in the original thread, without
+mention markup. It truncates bodies over 4,000 characters with an ellipsis.
+Service echoes are ignored. Direct replies have no `kind` field and use the
+same result endpoint as private jobs. A reply never opens a replacement chat.
+
+### Private group results
+
+The backend routes each eligible member’s result, including the sender’s,
+to their primary connection. Users can change it in My Connections. If the
+primary becomes definitively unreachable, the backend clears it. Without a
+primary, the backend uses all eligible onboarding routes for private DMs.
+The next verified user DM sets the primary.
+
+A `kind: "private"` claim carries `id`, `email`, nullable `recipient`, `text`
+and an optional `channel_id`. With a pinned channel, Jabber sends only to
+that bare JID. Any supplied recipient must match it exactly. The current
+service account’s archive must confirm an existing inbound DM from that peer.
+A missing archive record, null pin or conflicting binding gives `unknown`.
+Jabber never substitutes another address or creates a replacement chat.
+
+Only claims without `channel_id` use onboarding recipient resolution.
+Both paths check the verified directory snapshot, current email binding,
+service account and recipient allowlist. The message is a plain DM without
+a room, thread or onboarding content.
+
+Direct, private and verification jobs report `revision` and `status` to
+`POST /api/v1/internal/jabber/replies/{id}/result` with the same bearer and
+configuration header. Direct and private sends request a delivery receipt
+(XEP-0184). A matching receipt from the target peer gives `success`.
+An authoritative empty directory search or a correlated permanent server
+rejection for a missing bare-JID destination gives `unreachable`. Only a
+permanent server `item-not-found` for the exact direct or pinned DM adds
+`reason: "chat_not_found"`. The backend can then clear the affected primary
+and use eligible default DMs. A missing directory peer or unpinned destination
+omits the reason and excludes that destination. Read-only Jabber verification
+cannot establish chat deletion from an empty archive. A missing
+original message, ambiguous error, unsupported receipts or no confirmation
+within five seconds gives `unknown`. No uncertain send is repeated.
+
+### Edited connections
+
+Credential rotation reconnects the saved configuration with the backend’s
+existing archive cursor and read cutoffs. An edit alone does not clear a
+primary or trigger provider validation, a test send or a continuity check. On the next message after a server
+or service account change, the backend can issue a `kind: "verify"` job
+with `id`, `channel_id`, `recipient`, `email` and nullable `message_id`.
+Verification never sends a message or creates a chat. For legacy jobs with
+a null `channel_id`, a successful verification returns the confirmed bare
+peer JID as `channel_id` for the backend to compare with its saved digest.
+
+Jabber requires the same bare peer JID as the DM channel, a unique current
+email binding, an authorized recipient and the current bound service account.
+It queries up to 50 recent peer archive entries separately from ingestion.
+Success requires a direct message from the peer to that account and, when
+supplied, the matching account-scoped message digest. This read neither
+advances the cursor nor replays history. Missing archive support, a missing
+anchor, an unverifiable identifier or a conflicting binding gives `unknown`.
+Only a confirmed empty directory search can report `unreachable`.
 
 ## Receiving direct chats
 
@@ -243,7 +318,7 @@ ready. For a new walk-in it starts onboarding with the matching cohort
 of lowest priority number. Direct verification grants no room
 access. Invited users can reply before their LibreChat account is bound.
 
-If no cohort matches, the first accepted direct message response can include
+If no cohort matches, each newly accepted direct message response can include
 `walk_in_error`. The receiving account submits the nonblank text unchanged
 to the verified sender in that DM before advancing the archive cursor.
 Duplicates and rooms produce no reply. An uncertain send is never retried.

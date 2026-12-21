@@ -68,6 +68,9 @@ async def slack_get(client, method, *, replay=True, **params):
         if data.get("error") in {"internal_error", "fatal_error", "service_unavailable",
                                 "request_timeout", "ratelimited"}:
             raise RuntimeError("Slack unavailable")
+        if (method == "conversations.members" and data.get("ok") is False
+                and data.get("error") == "channel_not_found" and params["channel"].startswith("D")):
+            raise ChatNotFound
         if replay and data.get("error") == "invalid_cursor" and params.get("cursor"):
             # Slack cursors expire. Replay this channel or thread from its beginning.
             del params["cursor"]
@@ -351,7 +354,8 @@ async def sync_channel(be, slack, cfg, route, binding):
                 and msg.get("subtype") in (None, "file_share", "me_message", "thread_broadcast")
                 and msg.get("team", cfg["team_id"]) == cfg["team_id"]
                 and msg.get("text", "").strip()):
-            pending[ts] = (sender, msg["text"])
+            thread = msg.get("thread_ts")
+            pending[ts] = (sender, msg["text"], timestamp(thread) if thread else None)
 
     # Older roots can have new replies. Only collect text inside the authorized window.
     history = dict(channel=channel, latest=latest, inclusive=True)
@@ -363,13 +367,13 @@ async def sync_channel(be, slack, cfg, route, binding):
                                    ts=root["ts"], **window):
                 collect(msg)
 
-    for ts, (sender, text) in sorted(pending.items()):
+    for ts, (sender, text, thread) in sorted(pending.items()):
         if group:
             current = await membership(slack, channel, cfg["user_id"])
             if current != route["members"]:
                 await discover(be, dict(route, members=current))
                 return
-        payload = dict(route, sender=sender, message_id=f"{channel}:{ts}", text=text)
+        payload = dict(route, sender=sender, message_id=f"{channel}:{ts}", text=text, thread=thread)
         payload["occurred_at"] = datetime.fromtimestamp(int(ts[:10]), timezone.utc).replace(
             microsecond=int(ts[11:])).isoformat()
         response = await be.post("slack/inbound", json=payload)
@@ -520,7 +524,7 @@ async def report_invitation(be, job_id, revision, status):
     response.raise_for_status()
 
 
-async def prepare_invitation(be, slack, cfg, job):
+def resolve_recipient(cfg, job):
     if "email" in job:
         email = mailbox(job["email"])
         matches = [member for member, address in cfg["_matched"].items() if address == email]
@@ -535,18 +539,240 @@ async def prepare_invitation(be, slack, cfg, job):
             raise InvalidJob
     if not re.fullmatch(r"[UW][A-Z0-9]{1,63}", recipient) or recipient == cfg["user_id"]:
         raise InvalidJob
+    return recipient
+
+
+class Unreachable(InvalidJob):
+    """Slack explicitly rejected the destination."""
+
+
+class ChatNotFound(Unreachable):
+    """Slack explicitly reported that the targeted DM is missing."""
+
+
+def check_destination(result):
+    if result.get("ok") is False and result.get("error") in {
+            "user_not_found", "users_not_found", "user_disabled", "user_is_blocked",
+            "cannot_dm_user", "cannot_dm_bot"}:
+        raise Unreachable
+
+
+async def open_dm(slack, recipient):
     opened = await slack.post("conversations.open", json={"users": recipient, "return_im": True})
     opened.raise_for_status()
     result = opened.json()
+    check_destination(result)
     dm = result["channel"]
     if (result.get("ok") is not True or dm.get("is_im") is not True or dm.get("user") != recipient
-            or dm.get("is_ext_shared") or not re.fullmatch(r"D[A-Z0-9]+", dm["id"])):
-        raise InvalidJob
-    mapped = await be.post(f"slack/outbound/{job['id']}",
-                           json=dict(revision=cfg["revision"], channel_id=dm["id"], recipient=recipient))
-    if mapped.status_code != 204:
+            or dm.get("is_mpim") or dm.get("is_ext_shared") or not re.fullmatch(r"D[A-Z0-9]+", dm["id"])):
         raise InvalidJob
     return dm["id"]
+
+
+async def prepare_invitation(be, slack, cfg, job):
+    recipient = resolve_recipient(cfg, job)
+    channel = await open_dm(slack, recipient)
+    mapped = await be.post(f"slack/outbound/{job['id']}",
+                           json=dict(revision=cfg["revision"], channel_id=channel, recipient=recipient))
+    if mapped.status_code != 204:
+        raise InvalidJob
+    return channel
+
+
+async def deliver_reply(slack, cfg, job):
+    channel, sender = job["channel_id"], job["sender"]
+    if (job["channel_type"] != "D" or not re.fullmatch(r"D[A-Z0-9]+", channel)
+            or sender == cfg["user_id"] or sender not in cfg["_eligible"]
+            or not isinstance(job["text"], str) or not job["text"].strip()):
+        raise InvalidJob
+    source, _, ts = job["message_id"].partition(":")
+    timestamp(ts)
+    if source != channel:
+        raise InvalidJob
+    body = dict(channel=channel, mrkdwn=False, parse="none", link_names=False,
+                unfurl_links=False, unfurl_media=False)
+    if job["thread"] is not None:
+        root = timestamp(job["thread"])
+        if root > ts:
+            raise InvalidJob
+        body["thread_ts"] = root
+
+    response = await slack.get("conversations.info", params={"channel": channel})
+    response.raise_for_status()
+    data = response.json()
+    if data.get("ok") is False and data.get("error") == "channel_not_found":
+        raise ChatNotFound
+    if data.get("ok") is not True:
+        raise InvalidJob
+    chat = data["channel"]
+    if (chat["id"] != channel or chat.get("is_archived") or chat.get("is_ext_shared")
+            or chat.get("is_org_shared") or chat.get("context_team_id", cfg["team_id"]) != cfg["team_id"]):
+        raise InvalidJob
+    if chat.get("is_im") is not True or chat.get("is_mpim") or chat.get("user") != sender:
+        raise InvalidJob
+
+    await post_reply(slack, body, job["text"])
+
+
+async def post_reply(slack, body, text):
+    # Escape Slack control characters even with mention parsing disabled.
+    text = text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+    body["text"] = text if len(text) <= 40000 else text[:39999] + "…"
+    sent = await slack.post("chat.postMessage", json=body)
+    sent.raise_for_status()
+    receipt = sent.json()
+    if receipt.get("ok") is False and receipt.get("error") == "channel_not_found":
+        raise ChatNotFound
+    check_destination(receipt)
+    if receipt.get("ok") is not True or receipt.get("channel") != body["channel"]:
+        raise InvalidJob
+    timestamp(receipt["ts"])
+
+
+async def verified_peer(slack, cfg, job):
+    if not mailbox(job["email"]):
+        raise InvalidJob
+    peer = job["recipient"]
+    if peer is not None and peer not in cfg["_eligible"]:
+        # A directory miss alone cannot distinguish ambiguity from deletion.
+        if not re.fullmatch(r"[UW][A-Z0-9]{1,63}", peer) or peer == cfg["user_id"]:
+            raise InvalidJob
+        response = await slack.get("users.info", params={"user": peer})
+        response.raise_for_status()
+        result = response.json()
+        check_destination(result)
+        user = result["user"]
+        if (result.get("ok") is True and user["id"] == peer
+                and user.get("team_id") == cfg["team_id"] and user.get("deleted") is True):
+            raise Unreachable
+        raise InvalidJob
+    return resolve_recipient(cfg, job)
+
+
+async def check_existing_dm(slack, cfg, channel, peer, *, pinned):
+    if not re.fullmatch(r"D[A-Z0-9]+", channel):
+        raise InvalidJob
+    response = await slack.get("conversations.info", params={"channel": channel})
+    response.raise_for_status()
+    data = response.json()
+    if pinned and data.get("ok") is False and data.get("error") == "channel_not_found":
+        raise ChatNotFound
+    chat = data["channel"]
+    if (data.get("ok") is not True or chat["id"] != channel or chat.get("user") != peer
+            or chat.get("is_im") is not True or chat.get("is_mpim") or chat.get("is_archived")
+            or chat.get("is_ext_shared") or chat.get("is_org_shared")
+            or chat.get("context_team_id", cfg["team_id"]) != cfg["team_id"]):
+        raise InvalidJob
+    service = cfg["user_id"]
+    try:
+        roster = await membership(slack, channel, service)
+    except Unreachable:
+        if pinned:
+            raise
+        raise InvalidJob
+    if roster != sorted([service, peer]):
+        raise InvalidJob
+
+
+async def verify_dm(slack, cfg, job):
+    channel = job["channel_id"]
+    if "text" in job or not job["recipient"]:
+        raise InvalidJob
+    if channel is not None and not re.fullmatch(r"D[A-Z0-9]+", channel):
+        raise InvalidJob
+    peer = await verified_peer(slack, cfg, job)
+    if channel is None:
+        # A list miss can mean a closed DM. Never open one to find out.
+        matches = [dm["id"] async for dm in pages(
+            slack, "conversations.list", "channels", types="im")
+            if dm.get("user") == peer]
+        if len(matches) != 1 or not re.fullmatch(r"D[A-Z0-9]+", matches[0]):
+            raise InvalidJob
+        channel = matches[0]
+
+    ts = None
+    if job["message_id"] is not None:
+        source, _, value = job["message_id"].partition(":")
+        if source != channel:
+            raise InvalidJob
+        ts = timestamp(value)
+
+    await check_existing_dm(slack, cfg, channel, peer, pinned=job["channel_id"] is not None)
+    if ts is None:
+        return channel
+
+    # Slack accepts a parent or reply timestamp. Never substitute a nearby message.
+    result = await slack_get(slack, "conversations.replies", channel=channel, ts=ts,
+                             oldest=ts, latest=ts, inclusive=True, limit=2)
+    matches = [m for m in result["messages"] if m.get("ts") == ts]
+    if len(matches) != 1:
+        raise InvalidJob
+    msg = matches[0]
+    if (msg.get("type") != "message" or msg.get("user") != peer
+            or msg.get("team", cfg["team_id"]) != cfg["team_id"]
+            or msg.get("channel", channel) != channel or msg.get("bot_id") or msg.get("app_id")
+            or msg.get("subtype") not in (None, "file_share", "me_message", "thread_broadcast")):
+        raise InvalidJob
+    return channel
+
+
+async def handle_reply(be, slack, cfg, job):
+    kind = job.get("kind", "direct")
+    status = "unknown"
+    report = dict(revision=cfg["revision"])
+    try:
+        if "kind" not in job:
+            await deliver_reply(slack, cfg, job)
+        elif kind == "verify":
+            channel = await verify_dm(slack, cfg, job)
+        elif kind == "private":
+            if (not isinstance(job["text"], str) or not job["text"].strip()
+                    or any(key in job for key in ("thread", "channel_type", "message_id", "sender"))):
+                raise InvalidJob
+            if "channel_id" in job and not re.fullmatch(r"D[A-Z0-9]+", job["channel_id"]):
+                raise InvalidJob
+            recipient = await verified_peer(slack, cfg, job)
+            if "channel_id" in job:
+                channel = job["channel_id"]
+                await check_existing_dm(slack, cfg, channel, recipient, pinned=True)
+            else:
+                channel = await open_dm(slack, recipient)
+            body = dict(channel=channel, mrkdwn=False, parse="none", link_names=False,
+                        unfurl_links=False, unfurl_media=False)
+            await post_reply(slack, body, job["text"])
+        else:
+            raise InvalidJob
+        status = "success"
+    except ChatNotFound:
+        status = "unreachable"
+        if kind in ("direct", "verify") or (kind == "private" and "channel_id" in job):
+            report["reason"] = "chat_not_found"
+    except Unreachable:
+        status = "unreachable"
+    except (InvalidJob, httpx.HTTPError, KeyError, ValueError, AttributeError, TypeError):
+        pass
+    if status != "success":
+        print(f"Slack reply job {status}", flush=True)
+    report["status"] = status
+    if status == "success" and kind == "verify" and job["channel_id"] is None:
+        report["channel_id"] = channel
+    result = await be.post(f"slack/replies/{quote(job['id'], safe='')}/result", json=report)
+    result.raise_for_status()
+
+
+async def replies(be, slack, cfg):
+    for _ in range(10):
+        response = await be.post("slack/replies/claim", json={"revision": cfg["revision"]})
+        if response.status_code in (204, 409):
+            return  # Next pass reloads the account and revision.
+        if response.status_code != 200:
+            raise InvalidJob
+        # Claim consumes the reply. Never retry a failed or uncertain post.
+        try:
+            await handle_reply(be, slack, cfg, response.json())
+        except Exception:
+            print("Slack interactive reply discarded or unconfirmed", flush=True)
+        await asyncio.sleep(1)
 
 
 async def service_sync(be, mode, cache, resolver):
@@ -570,7 +796,9 @@ async def service_sync(be, mode, cache, resolver):
         cfg["_matched"] = matched
         if mode == "identities":
             return
-        if mode == "outbound":
+        if mode == "replies":
+            await replies(be, slack, cfg)
+        elif mode == "outbound":
             await onboarding(be, slack, cfg)
         elif mode == "direct":
             await direct_messages(be, slack, cfg)
@@ -587,7 +815,7 @@ async def service_loop(be, mode, resolver):
             await service_sync(be, mode, cache, resolver)
         except Exception:
             print(f"Slack {mode} synchronization deferred", flush=True)
-        await asyncio.sleep({"membership": 90, "identities": 60}.get(mode, 30))
+        await asyncio.sleep({"replies": 10, "membership": 90, "identities": 60}.get(mode, 30))
 
 
 def backend_origin():
@@ -621,7 +849,7 @@ async def run_account(base_url, token, credentials, config_id):
     resolver = Directory(credentials, token)
     async with backend_client(base_url, token, config_id) as routing:
         async with asyncio.TaskGroup() as tasks:
-            for mode in ("identities", "direct", "membership", "history", "outbound"):
+            for mode in ("identities", "direct", "membership", "history", "outbound", "replies"):
                 tasks.create_task(service_loop(routing, mode, resolver))
 
 
@@ -659,22 +887,24 @@ async def supervise_accounts(base_url, token, credentials):
                     await asyncio.sleep(10)
                     continue
                 retired = []
-                for key, (revision, task) in list(running.items()):
-                    if task.done() or desired.get(key) != revision:
+                for key, task in list(running.items()):
+                    # Each scheduled pass reads current credentials. An edit
+                    # must not restart polling or interrupt a send in progress.
+                    if task.done() or key not in desired:
                         task.cancel()
                         retired.append(task)
                         del running[key]
                 # Close old sessions before another worker can claim for the same ID.
                 await asyncio.gather(*retired, return_exceptions=True)
-                for key, revision in desired.items():
+                for key in desired:
                     if key not in running:
                         task = asyncio.create_task(run_account(base_url, token, credentials, key))
-                        running[key] = revision, task
+                        running[key] = task
                 await asyncio.sleep(10)
         finally:
-            for _, task in running.values():
+            for task in running.values():
                 task.cancel()
-            await asyncio.gather(*(task for _, task in running.values()), return_exceptions=True)
+            await asyncio.gather(*running.values(), return_exceptions=True)
 
 
 async def main():

@@ -15,7 +15,7 @@ from jarvis_common.connector_credentials import open_credential
 from pymongo import MongoClient
 
 from actions import invitation
-from transport import identifier, origin, posts, request, worker_stop
+from transport import LOCAL_SITES, identifier, origin, pending_account, posts, request, worker_stop
 
 
 def opt_in_channels():
@@ -26,6 +26,14 @@ def opt_in_channels():
 
 
 OPT_IN_CHANNELS = opt_in_channels()
+
+
+class UnreachableAccount(ValueError):
+    pass
+
+
+class MissingDM(UnreachableAccount):
+    pass
 
 
 class IneligibleAccount(ValueError):
@@ -92,13 +100,13 @@ def mappings(config, rows):
     return {member: (uid, email) for member, uid, email in matches if counts[member] == 1}
 
 
-def synchronize(api, config):
+def synchronize(api, config, *, force=False):
     """Share one scoped snapshot across onboarding, discovery and delivery."""
     with api.identity_lock:
         identity_cache = api.identity_cache
         rows = directory(config)
         scope = (config["instance"], config["user_id"], rows)
-        if (identity_cache and identity_cache[0] == (scope, config["revision"])
+        if (not force and identity_cache and identity_cache[0] == (scope, config["revision"])
                 and time.monotonic() < identity_cache[1]):
             return dict(config, verified=identity_cache[2])
         verified = mappings(config, rows)
@@ -128,7 +136,11 @@ def verify_member(config, member):
 def direct_peer(config, member):
     """Verify a DM peer independently of onboarding and group eligibility."""
     member = identifier(member)
-    actual, email = profile(config, member)
+    return check_peer(config, member, profile(config, member))
+
+
+def check_peer(config, member, identity):
+    actual, email = identity
     if actual != member or profile(config, "email/" + quote(email, safe="")) != (member, email):
         raise IneligibleAccount("Inconsistent Mattermost peer")
     mapped = config["verified"].get(member)
@@ -268,6 +280,228 @@ def reply_walk_in_error(config, routing, text):
         raise ValueError("Unconfirmed walk-in reply")
 
 
+def native_error_id(error):
+    try:
+        detail = json.loads(error.read(8192))
+    except (ValueError, OSError):
+        return ""
+    if isinstance(detail, dict) and detail.get("status_code") == error.code:
+        return str(detail.get("id", ""))
+    return ""
+
+
+def private_target(api, config, job):
+    email = address(job["email"])
+    peer = job["recipient"]
+    if "channel_id" in job:
+        # A pinned primary authorizes only this existing DM, even if it vanished.
+        channel = identifier(job["channel_id"])
+        return verify_existing_dm(config, dict(channel_id=channel, recipient=identifier(peer),
+                                               email=email, message_id=None))
+    if peer is not None:
+        identifier(peer)
+    # A generic HTTP 404 does not establish a missing recipient.
+    try:
+        member = resolve(config, email)
+    except HTTPError as error:
+        if error.code == 404 and native_error_id(error) in {
+            "store.sql_user.get_by_email.app_error", "store.sql_user.get.app_error",
+            "app.user.get_by_email.app_error", "app.user.get.app_error",
+            "api.user.get_by_email.not_found.app_error", "api.user.get.not_found.app_error",
+        }:
+            raise UnreachableAccount from error
+        raise
+    if peer is not None and member != peer:
+        raise IneligibleAccount("Changed private recipient")
+    _, _, channel = onboarding_target(api, config, {"recipient": member}, private_email=email)
+    return channel
+
+
+def existing_dm_id(config, peer):
+    service = config["user_id"]
+    url = f"{config['base_url']}/api/v4/users/{service}/channels"
+    rows = request(url, config["token"])
+    if not isinstance(rows, list):
+        raise IneligibleAccount("Incomplete channel list")
+    matches = []
+    for row in rows:
+        if row["type"] not in ("D", "O", "P", "G") or type(row["delete_at"]) is not int:
+            raise IneligibleAccount("Invalid channel list")
+        if row["type"] != "D" or row["delete_at"] > 0:
+            continue
+        # Mattermost names a direct channel with the two sorted native IDs.
+        pair = [identifier(part) for part in row["name"].split("__")]
+        if len(pair) != 2 or service not in pair or pair != sorted(pair) or not eligible_channel(row):
+            raise IneligibleAccount("Inconsistent DM directory")
+        if peer in pair:
+            matches.append(identifier(row["id"]))
+    if not matches:
+        raise MissingDM("No existing DM")
+    if len(matches) != 1:
+        raise IneligibleAccount("Ambiguous existing DM")
+    return matches[0]
+
+
+def missing_channel(error):
+    return error.code == 404 and native_error_id(error) in {
+        "store.sql_channel.get.app_error", "app.channel.get.app_error",
+        "api.channel.get.not_found.app_error", "app.post.create_post.channel_not_found.app_error",
+    }
+
+
+def require_existing_dm(config, channel):
+    base, token = config["base_url"] + "/api/v4", config["token"]
+    try:
+        info = request(base + "/channels/" + channel, token)
+    except HTTPError as error:
+        if missing_channel(error):
+            raise MissingDM("Missing DM") from error
+        raise
+    if info["id"] != channel or info["type"] != "D" or info.get("team_id"):
+        raise IneligibleAccount("Changed DM identity")
+    if type(info["delete_at"]) is int and info["delete_at"] > 0:
+        raise MissingDM("Deleted DM")
+    if not eligible_channel(info):
+        raise IneligibleAccount("Unverified DM")
+
+
+def verify_existing_dm(config, job):
+    """Use only native reads; opening a DM could manufacture continuity."""
+    peer = identifier(job["recipient"])
+    service = config["user_id"]
+    email = address(job["email"])
+    if peer == service or "text" in job:
+        raise IneligibleAccount("Invalid continuity claim")
+    base, token = config["base_url"] + "/api/v4", config["token"]
+    try:
+        identity = profile(config, peer)
+    except HTTPError as error:
+        if error.code == 404 and native_error_id(error) in {
+            "store.sql_user.get.app_error", "app.user.get.app_error",
+            "api.user.get.not_found.app_error",
+        }:
+            raise UnreachableAccount("Missing peer") from error
+        raise
+    if check_peer(config, peer, identity) != email:
+        raise IneligibleAccount("Changed peer binding")
+    channel = (existing_dm_id(config, peer) if job["channel_id"] is None
+               else identifier(job["channel_id"]))
+    require_existing_dm(config, channel)
+    if job["message_id"] is not None:
+        source = identifier(job["message_id"])
+        post = request(base + "/posts/" + source, token)
+        if (post["id"] != source or post["channel_id"] != channel or post["user_id"] != peer
+                or post["delete_at"] != 0 or post.get("type")
+                or (post.get("props") or {}).get("from_webhook")):
+            raise IneligibleAccount("Unverified DM history")
+    if members(config, channel) != sorted([service, peer]):
+        raise IneligibleAccount("Unverified DM participants")
+    return channel
+
+
+def handle_reported_claim(api, config, job):
+    path = "/replies/" + quote(job["id"], safe="") + "/result"
+    status = "unknown"
+    result = {"revision": config["revision"]}
+    try:
+        if "kind" not in job:
+            send_direct(config, job)
+        elif job["kind"] == "verify":
+            channel = verify_existing_dm(config, job)
+            if job["channel_id"] is None:
+                result["channel_id"] = channel
+        elif job["kind"] == "private":
+            if any(key in job for key in ("channel_type", "thread", "message_id", "sender")):
+                raise ValueError("Unexpected private route")
+            channel = private_target(api, config, job)
+            post_reply(config, channel, job["text"], private=True, pinned="channel_id" in job)
+        else:
+            raise ValueError("Unknown Mattermost claim")
+        status = "success"
+    except MissingDM:
+        status = "unreachable"
+        result["reason"] = "chat_not_found"
+    except UnreachableAccount:
+        status = "unreachable"
+    finally:
+        # Retired workers may report the consumed claim, never repeat a write.
+        previous = worker_stop.set(None)
+        try:
+            api(path, dict(result, status=status))
+        finally:
+            worker_stop.reset(previous)
+
+
+def send_reply(api, config):
+    # A successful claim consumes the reply, including on a lost POST response.
+    job = api("/replies/claim", {"revision": config["revision"]})
+    if job is None:
+        return
+    handle_reported_claim(api, config, job)
+
+
+def send_direct(config, job):
+    if job["channel_type"] != "D":
+        raise IneligibleAccount("Mattermost replies require a direct channel")
+    channel = identifier(job["channel_id"])
+    sender = identifier(job["sender"])
+    source = identifier(job["message_id"])
+    root = identifier(job["thread"]) if job["thread"] is not None else None
+    text = job["text"]
+    if not job["id"] or not isinstance(text, str) or not text.strip() or sender == config["user_id"]:
+        raise ValueError("Invalid Mattermost reply")
+
+    base, token = config["base_url"] + "/api/v4", config["token"]
+    require_existing_dm(config, channel)
+    original = request(base + "/posts/" + source, token)
+    props = original.get("props") or {}
+    # A verified button click is submitted using the service's skill-name post.
+    skill = (original["user_id"] == config["user_id"]
+             and props.get("jarvis_skill") is True and root is None)
+    if (original["id"] != source or original["channel_id"] != channel
+            or original["delete_at"] != 0 or original.get("type") or props.get("from_webhook")
+            or (original.get("root_id") or None) != root
+            or (original["user_id"] != sender and not skill)):
+        raise IneligibleAccount("Changed Mattermost source")
+    if root:
+        parent = request(base + "/posts/" + root, token)
+        if (parent["id"] != root or parent["channel_id"] != channel
+                or parent["delete_at"] != 0 or parent.get("root_id")):
+            raise IneligibleAccount("Changed Mattermost thread")
+
+    direct_peer(config, sender)
+    if members(config, channel) != sorted([config["user_id"], sender]):
+        raise IneligibleAccount("Changed Mattermost DM membership")
+
+    post_reply(config, channel, text, root)
+
+
+def post_reply(config, channel, text, root=None, *, private=False, pinned=False):
+    if not isinstance(text, str) or not text.strip():
+        raise ValueError("Empty Mattermost reply")
+    text = text.replace("@", "@\u200b")
+    if len(text) > 16000:
+        text = text[:15999] + "…"
+    body = dict(channel_id=channel, message=text)
+    if root:
+        body["root_id"] = root
+    try:
+        sent = request(config["base_url"] + "/api/v4/posts", config["token"], body, expected_status=201)
+    except HTTPError as error:
+        if missing_channel(error):
+            if not private or pinned:
+                raise MissingDM("Missing DM") from error
+            raise UnreachableAccount("Missing delivery destination") from error
+        if private and error.code == 403 and "user_blocked" in native_error_id(error).split("."):
+            raise UnreachableAccount from error
+        raise
+    identifier(sent["id"])
+    if (sent["channel_id"] != channel or sent["user_id"] != config["user_id"]
+            or (sent.get("root_id") or None) != root or sent["message"] != text
+            or sent["delete_at"] != 0):
+        raise ValueError("Unconfirmed Mattermost reply")
+
+
 def deliver(api, config, work):
     kind, key, routing, since, previous = work
     channel = key["channel_id"]
@@ -300,6 +534,7 @@ def deliver(api, config, work):
             # Discovery must persist the changed membership before any more deliveries.
             return
         payload = dict(routing, sender=sender, message_id=post["id"], text=post["message"],
+                       thread=identifier(post["root_id"]) if post.get("root_id") else None,
                        occurred_at=occurred.isoformat())
         response = api("/inbound", payload)
         if response["status"] not in ("accepted", "duplicate"):
@@ -349,15 +584,28 @@ def receive(api, config, refresh_only=False):
             print("Channel failed", type(error).__name__)
 
 
-def onboarding_target(config, job):
+def onboarding_target(api, config, job, *, private_email=None):
+    revision = config["revision"]
     if "email" in job:
         email = address(job["email"])
         recipient = resolve(config, email)
-        if (("recipient" in job and job["recipient"] != recipient)
-                or config["verified"][recipient][1] != email):
+        if "recipient" in job and job["recipient"] != recipient:
             raise ValueError("Onboarding identity changed")
     else:
         recipient = identifier(job["recipient"])
+
+    if recipient not in config["verified"]:
+        refreshed = api.configuration(force=True)
+        if any(refreshed[key] != config[key] for key in
+               ("instance", "base_url", "user_id", "credential_id", "token")):
+            raise ValueError("Onboarding service changed")
+        config = refreshed
+    mapped = config["verified"].get(recipient)
+    if mapped is None or ("email" in job and mapped[1] != email):
+        raise IneligibleAccount("Unverified onboarding recipient")
+    if private_email is not None and (mapped[1] != private_email or config["revision"] != revision):
+        raise IneligibleAccount("Private route changed")
+    if "email" not in job:
         verify_member(config, recipient)
     service = config["user_id"]
     if recipient == service:
@@ -369,7 +617,7 @@ def onboarding_target(config, job):
     if dm["type"] != "D" or snapshot(config, channel, "D") != sorted([service, recipient]):
         raise ValueError("Unverified onboarding DM")
     verify_member(config, recipient)
-    return recipient, channel
+    return config, recipient, channel
 
 
 def onboard(api, config):
@@ -389,7 +637,7 @@ def onboard(api, config):
                 worker_stop.reset(previous)
 
     try:
-        recipient, channel = onboarding_target(config, job)
+        config, recipient, channel = onboarding_target(api, config, job)
         skills = job["skills"] if "email" in job else []
         body, pending = invitation(job["text"], skills, channel, api.actions.url)
     except Exception:
@@ -397,9 +645,13 @@ def onboard(api, config):
         report("failure")
         raise
 
+    # Refreshing identities can advance the route revision after the claim.
+    grant = dict(revision=revision, channel_id=channel, recipient=recipient)
+    if "email" in job and config["revision"] != revision:
+        grant["refreshed_revision"] = config["revision"]
     # A stale or rejected grant must not update a newer invitation.
     try:
-        api(path, dict(revision=revision, channel_id=channel, recipient=recipient), expected_status=204)
+        api(path, grant, expected_status=204)
     except CancelledError:
         report("failure")
         raise
@@ -436,6 +688,7 @@ class Service:
         self.stop = Event()
         self.discovery_lock = Lock()
         self.identity_lock = Lock()
+        self.account_lock = Lock()
         self.identity_cache = None
         self.accepted_bindings = {}
         self.threads = []
@@ -449,16 +702,37 @@ class Service:
             response["token"] = self.service_token(response["credential_id"])
         return response
 
-    def configuration(self):
-        config = self("")
-        base = origin(config["base_url"])
-        if base != config["instance"]:
-            raise ValueError("Wrong site")
-        config["base_url"] = base
-        account = request(base + "/api/v4/users/me", config["token"])
-        if account["id"] != identifier(config["user_id"]) or account.get("delete_at"):
-            raise ValueError("Wrong service account")
-        return synchronize(self, config)
+    def configuration(self, *, force=False):
+        with self.account_lock:
+            config = self("")
+            base = origin(config["base_url"])
+            if base != config["instance"]:
+                raise ValueError("Wrong site")
+            config["base_url"] = base
+            if config.get("account_pending"):
+                if config["revision"] != self.revision:
+                    raise ValueError("Pending edit belongs to a different worker revision")
+                account = pending_account(base, config["token"])
+                username = account["username"]
+                if account.get("delete_at") or not isinstance(username, str) or not username.strip():
+                    raise ValueError("Invalid pending account")
+                self("/account", dict(revision=config["revision"], user_id=identifier(account["id"]),
+                                      username=username), expected_status=204)
+                refreshed = self("")
+                # Confirmation replaces the settings hash and credential ID.
+                # The new route revision is checked by /identities before use.
+                site = origin(refreshed["base_url"])
+                if (refreshed.get("account_pending") or site != refreshed["instance"]
+                        or (site != base and not {site, base} <= LOCAL_SITES)
+                        or refreshed["token"] != config["token"] or not refreshed["revision"]):
+                    raise ValueError("Account configuration changed during resolution")
+                config = refreshed
+                force = True
+            else:
+                account = request(base + "/api/v4/users/me", config["token"])
+            if account["id"] != identifier(config["user_id"]) or account.get("delete_at"):
+                raise ValueError("Wrong service account")
+        return synchronize(self, config, force=force)
 
     def verify_action(self, action):
         config = self.configuration()
@@ -484,7 +758,8 @@ class Service:
     def reply(self, config, routing, name):
         channel = routing["channel_id"]
         post = request(config["base_url"] + "/api/v4/posts", config["token"],
-                       dict(channel_id=channel, message=name), expected_status=201)
+                       dict(channel_id=channel, message=name, props={"jarvis_skill": True}),
+                       expected_status=201)
         if (post["channel_id"] != channel or post["user_id"] != config["user_id"]
                 or post["message"] != name or post["delete_at"] != 0):
             raise ValueError("Unconfirmed skill reply")
@@ -497,7 +772,7 @@ class Service:
 
     def start(self):
         # A history replay must not starve membership refresh or invitations.
-        for action, interval in ((onboard, 10), (refresh_groups, 60), (receive, 10)):
+        for action, interval in ((onboard, 10), (refresh_groups, 60), (receive, 10), (send_reply, 3)):
             thread = Thread(target=self.loop, args=(action, interval), daemon=True)
             thread.start()
             self.threads.append(thread)

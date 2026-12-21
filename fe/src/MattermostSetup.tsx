@@ -64,8 +64,18 @@ export function MattermostSetup({config, reload}: {
     setError('')
   }
 
+  function update(values: {token: string}) {
+    if (!config.configured || !site || !name.trim() || !values.token.trim()) return
+    const body = {name:name.trim(), base_url:site, token:values.token.trim()}
+    form.resetFields()
+    run(async signal => {
+      await api(path, 'PUT', body, signal, 204)
+      if (!signal.aborted) reload()
+    }, 'Connector saved.')
+  }
+
   function verify(values: {token: string}) {
-    if (!site || choosingSite) return
+    if (config.configured || !site || choosingSite) return
     const value = values.token.trim()
     form.resetFields()
     setError('')
@@ -83,14 +93,14 @@ export function MattermostSetup({config, reload}: {
   }
 
   function save() {
-    if (config.configured && !name.trim()) return
+    if (config.configured) return
     if (!identity || !token.current) return
     setError('')
     run(async signal => {
       try {
         const body = {base_url:site, token:token.current,...(name.trim()?{name:name.trim()}:{})}
         token.current = ''
-        await api(path, config.configured?'PUT':'POST', body, signal, config.configured?204:201)
+        await api(path, 'POST', body, signal, 201)
         if (!signal.aborted) reload()
       } catch (err) {
         if (signal.aborted) return
@@ -107,7 +117,7 @@ export function MattermostSetup({config, reload}: {
 
   return <Flex vertical gap={16}>
     <Steps size="small" current={choosingSite ? 0 : identity ? 2 : 1}
-      items={[{title:'Site'},{title:'Account'},{title:'Review'}]}/>
+      items={[{title:'Site'},{title:'Account'},...(config.configured ? [] : [{title:'Review'}])]}/>
     {error && <Alert type="error" role="alert" showIcon message={error}/>}
     {choosingSite ? <Form<{base_url:string;name:string}> layout="vertical" autoComplete="off" disabled={busy}
       initialValues={{base_url:site,name}} onValuesChange={(_,values)=>{
@@ -148,15 +158,15 @@ export function MattermostSetup({config, reload}: {
         <li>As a Mattermost administrator, create or choose a team. Invite the dedicated service account and the people who will receive messages.</li>
         <li>Open System Console → User Management → Users. For the service account, choose Manage Roles and grant permission to create personal access tokens.</li>
         <li>Sign in as the dedicated account in a separate browser profile. Open Profile → Security → Personal Access Tokens and create a token. If the option is missing, ask a Mattermost administrator to enable token access.</li>
-        <li>Paste the token below. Check the returned username before continuing.</li>
+        <li>Paste the token below.{!config.configured && ' Check the returned username before continuing.'}</li>
         </ol>
       </details>
-      <Form form={form} layout="vertical" onFinish={verify} disabled={busy} autoComplete="off">
+      <Form form={form} layout="vertical" onFinish={config.configured ? update : verify} disabled={busy} autoComplete="off">
         <Form.Item name="token" label="Service account token" rules={required}>
           <Input.Password autoComplete="new-password"/>
         </Form.Item>
         <Flex wrap gap={8}>
-          <IconAction label="Verify account" icon={<SafetyCertificateOutlined/>} type="primary" htmlType="submit" loading={busy}/>
+          <IconAction label={config.configured ? "Save" : "Verify account"} icon={config.configured ? <SaveOutlined/> : <SafetyCertificateOutlined/>} type="primary" htmlType="submit" loading={busy}/>
         </Flex>
       </Form>
     </Card> : <>
@@ -164,9 +174,8 @@ export function MattermostSetup({config, reload}: {
         <Typography.Text strong>Verified account</Typography.Text>
         <Typography.Text>{identity.username}</Typography.Text>
       </Flex>
-      {config.configured && <Typography.Text type="secondary">Changing the site or account resets routing.</Typography.Text>}
       <Flex wrap gap={10}>
-        <IconAction label="Save" icon={<SaveOutlined/>} type="primary" disabled={config.configured && !name.trim()} loading={busy} onClick={save}/>
+        <IconAction label="Save" icon={<SaveOutlined/>} type="primary" loading={busy} onClick={save}/>
         <IconAction label="Replace token" icon={<KeyOutlined/>} disabled={busy} onClick={() => reset(false)}/>
       </Flex>
     </>}

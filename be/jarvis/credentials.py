@@ -8,6 +8,8 @@ import httpx
 from fastapi import HTTPException
 from pymongo import ReturnDocument
 
+from jarvis_common.codec import normalize_email
+
 from .core import cfg, db, decrypt, digest, encrypt, events, mongo, now
 from .enrollment import scope
 from .identity import chat_bound, directory_email
@@ -133,20 +135,62 @@ def native_key(method, target, check, key=None):
     raise RuntimeError('Native credential request failed')
 
 
-def generate(uid, owner):
+def litellm_user_id(client, email, check):
+    # LiteLLM's email filter is a case-insensitive substring search.
+    match = None
+    page = 1
+    while True:
+        check()
+        response = client.get('/user/list', params={'user_email': email, 'page': page,
+                                                    'page_size': 100, 'sort_by': 'user_id'})
+        response.raise_for_status()
+        data = response.json()
+        users, total = data['users'], data['total']
+        if (not isinstance(users, list) or type(total) is not int or data['page'] != page
+                or len(users) != min(100, total - (page - 1) * 100)):
+            raise Blocked
+        for user in users:
+            if normalize_email(user['user_email']) != email:
+                continue
+            match_id = user['user_id']
+            if match is not None or not isinstance(match_id, str) or not match_id.strip():
+                raise Blocked
+            match = match_id
+        if page * 100 >= total:
+            return match
+        page += 1
+
+
+def ensure_litellm_user(client, email, check):
+    user_id = litellm_user_id(client, email, check)
+    if user_id is not None:
+        return user_id
+    check()
+    response = client.post('/user/new', json={'user_email': email, 'user_role': 'internal_user',
+                                              'auto_create_key': False, 'send_invite_email': False})
+    # A concurrent creator may have won. Confirm the unique email binding
+    # before generating anything, including after a successful creation.
+    if response.status_code not in (400, 409):
+        response.raise_for_status()
+    user_id = litellm_user_id(client, email, check)
+    if not user_id or (response.is_success and response.json()['user_id'] != user_id):
+        raise Blocked
+    return user_id
+
+
+def generate(client, owner, email, check):
     # Only a missing credential permits generation. Never fall back to the master
     # for inference or pass it to the adapter. Keep the lease on ambiguous failures.
+    user_id = ensure_litellm_user(client, email, check)
+    check()
     lease = uuid4().hex
-    db.users.update_one(owner, {'$setOnInsert': {'org_id': cfg.org_id}}, upsert=True)
     selector = {**owner, 'litellm': {'$exists': False}, 'litellm_revoked': {'$ne': True},
                 'generating': {'$exists': False}}
     if not db.users.update_one(selector, {'$set': {
             'generating': {'id': lease, 'started': now()}}}).matched_count:
         raise Blocked
     try:
-        result = httpx.post(cfg.litellm_url + '/key/generate', trust_env=False, follow_redirects=False,
-                            headers={'Authorization': 'Bearer ' + cfg.litellm_master_key.get_secret_value()},
-                            json={'user_id': uid}, timeout=20)
+        result = client.post('/key/generate', json={'user_id': user_id})
     except (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout):
         db.users.update_one({**owner, 'generating.id': lease}, {'$unset': {'generating': ''}})
         raise
@@ -155,7 +199,10 @@ def generate(uid, owner):
         raise RuntimeError('Provisioning deferred')
     if result.status_code not in (200, 201):
         raise Blocked
-    key = validate_key(result.json()['key'])
+    issued = result.json()
+    if issued.get('user_id') != user_id:
+        raise Blocked
+    key = validate_key(issued['key'])
     revision = uuid4().hex
     if not db.users.update_one({**owner, 'generating.id': lease, 'litellm': {'$exists': False}},
             {'$set': {'litellm': encrypt(key), 'litellm_revision': revision},
@@ -167,7 +214,8 @@ def generate(uid, owner):
 def reconcile(job, selector):
     uid = job['_id']
     owner = {'_id': uid, 'org_id': cfg.org_id}
-    user = db.users.find_one(owner, {'litellm': 1, 'litellm_revision': 1, 'litellm_revoked': 1}) or {}
+    user = db.users.find_one(owner, {'litellm': 1, 'litellm_revision': 1, 'litellm_revoked': 1,
+                                     'generating': 1}) or {}
     target = identity(uid)
     previous = decrypt(job['target']) if job.get('target') else None
     if previous and not chat_bound(uid, previous['owner_id']):
@@ -214,9 +262,13 @@ def reconcile(job, selector):
         key = validate_key(decrypt(user['litellm']))
         revision = revision or 'legacy'
     elif cfg.litellm_master_key and cfg.litellm_url:
-        if identity(uid) != target or not db.credential_sync.find_one(selector, {'_id': 1}):
-            raise Superseded
-        key, revision = generate(uid, owner)
+        if 'generating' in user:
+            raise Blocked
+        check()
+        db.users.update_one(owner, {'$setOnInsert': {'org_id': cfg.org_id}}, upsert=True)
+        with httpx.Client(base_url=cfg.litellm_url, trust_env=False, follow_redirects=False, timeout=20,
+                          headers={'Authorization': 'Bearer ' + cfg.litellm_master_key.get_secret_value()}) as client:
+            key, revision = generate(client, owner, target['email'], check)
     else:
         return 'key_required', fields
     if not configured or job.get('applied') != revision or not job.get('managed'):

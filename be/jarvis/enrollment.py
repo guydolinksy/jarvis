@@ -18,13 +18,18 @@ def cohorts(session=None):
 def first_match(groups, candidates):
     memberships = set(groups)
     matches = (row for row in candidates
-               if any(group is None or group in memberships for group in row['group_ids']))
+               if any(group is not None and group in memberships for group in row['group_ids']))
     return min(matches, key=lambda row: row['priority'], default=None)
 
 
-def choose(person, session=None, candidates=None):
+def choose(person, session=None, candidates=None, *, walk_in_reply=False):
     groups = decrypt(person['groups']) if person['source'] == 'gs' and person.get('groups') else []
-    return first_match(groups, cohorts(session) if candidates is None else candidates)
+    rows = cohorts(session) if candidates is None else candidates
+    winner = first_match(groups, rows)
+    if winner or not walk_in_reply:
+        return winner
+    return min((row for row in rows if None in row['group_ids']),
+               key=lambda row: row['priority'], default=None)
 
 
 def defaults(uid: str, cohort) -> Enrollment:

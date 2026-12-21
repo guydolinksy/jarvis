@@ -69,25 +69,31 @@ Static review is the default. Do not announce “Static review only” or routin
 
 Development is local to this Mac. Never route work to Albert or the old remote chats. Use hostId "local" for every component handoff.
 
-- common `01a29a05-cffc-7081-a73c-244db0bd83e9`
+- common `01a29a68-3459-7832-b169-6fa7f0bc6b56`
 - gs `01a29a05-d2e0-76f0-a9e8-2738e7f748e3`
-- be `01a29a05-d5b5-7003-9104-2de2eb05bbe8`
-- fe `01a29a05-ddc7-7c43-aac1-f64d5cdfb2fc`
+- be `01a29a57-ea83-7d20-9798-0d96ba7fdae7`
+- fe `01a29a66-bf0e-7911-8fe2-8266aaaa2b02`
 - chart `01a29a05-d8b9-7161-87c1-eec825c4719a`
-- slack `01a29a05-ed86-73b0-8422-cca9c73d10a3`
-- jabber `01a29a05-e3d8-7d02-b291-440bab27d64e`
-- mattermost `01a29a05-ea5d-7c02-809e-17a9761512db`
+- slack `01a29a66-454e-7270-954d-5acb9f039a68`
+- jabber `01a29a66-4b4a-7961-86d1-81187de2ef00`
+- mattermost `01a29a66-4420-7e92-99ee-2991024b92c8`
 - jibre `01a29a05-da43-7802-ba45-a856adcb1052`
-- teams `01a29a05-e0ad-7041-afa9-5b12eba76f7d`
+- teams `01a29a66-4855-74f2-bbdf-4de9e022579c`
 - ci `01a29a05-e740-7332-9357-c8bd73b43a7a`
 
 - local (Compose only) `01a29a03-299e-7380-87bd-6c0125fd1e6c`
 
 ## Walk-in onboarding
 
+When no saved read position exists, initialize it to the current time. Persist that starting point so subsequent polls can receive new messages. Do not fall back to historical messages or retain a deleted user's cursor to prevent replay.
+
+Default (null) is for walk-in replies only. It does not match everyone or participate in automatic LDAP selection. Use actual configured group matches for LDAP onboarding. Adding Default alone does not enroll or message waiting walk-ins. Retry onboarding on each new verified DM from an unenrolled walk-in using the cohorts available at receipt. Return the configured or fallback error on every no-match DM. When Default is available, enroll on that DM and send its welcome once. Replaying old DMs after deletion does not count as new contact. Keep connector read progress independent of user data without storing a deletion marker.
+
+Never fail Mattermost onboarding on a verified-directory cache miss alone. Poll synchronously once on a miss and recheck the recipient before proceeding. Preserve identity, configuration and authorization checks.
+
 Allow saving Show in onboarding and editing the message before a group is configured in a cohort. Show a warning icon with a tooltip explaining that these settings have no effect until the group is configured for onboarding. Preserve saved settings when a group leaves all cohorts. Ignore groups without a configured cohort priority when selecting skill messages. Choose one message per skill and order selected messages by lowest numeric priority, with no tie-breaker.
 
-Accept verified direct messages before LibreChat onboarding is ready. Record activity on receipt, create the Jarvis user and trigger onboarding for a new walk-in. Sort matching cohorts only by priority. The lowest number wins. Equal priorities have no defined winner. Each cohort selects one or more groups. Default (null) matches everyone, including walk-ins, without creating LDAP membership or granting access. Recommend adding a Default cohort for walk-ins and more specific cohorts as needed. Keep the Onboarding Message on each cohort. No separate default preset or global direct invitation prefix. For verified unenrolled walk-ins with no matching cohort, send the custom error or use DEFAULT_WALK_IN_ERROR when missing or blank. Do not queue these messages for LibreChat. Show the backend default as the UI placeholder, keeping the input value reserved for custom text. Keep account binding and group authorization checks intact.
+Accept verified direct messages before LibreChat onboarding is ready. Record activity on receipt, create the Jarvis user and trigger onboarding for a new walk-in. Sort matching cohorts only by priority. The lowest number wins. Equal priorities have no defined winner. Each cohort selects one or more groups. Default replies to walk-ins without creating LDAP membership or granting access. Recommend adding a Default cohort for walk-ins and more specific cohorts as needed. Keep the Onboarding Message on each cohort. No separate default preset or global direct invitation prefix. For verified unenrolled walk-ins with no matching cohort, send the custom error or use DEFAULT_WALK_IN_ERROR when missing or blank. Do not queue these messages for LibreChat. Show the backend default as the UI placeholder, keeping the input value reserved for custom text. Keep account binding and group authorization checks intact.
 
 Enable automatic personal LiteLLM key generation during local activation, including for existing enrolled users missing keys. This supersedes the local manual key approval requirement. Respect explicit key revocations.
 
@@ -102,3 +108,25 @@ All messaging platforms receive the same onboarding input from BE. Send the raw 
 Invalid Mattermost onboarding callbacks must not consume a valid action. Bind each single-use button to its intended user, DM, onboarding post and configuration. A valid click consumes only its own unexpired action.
 
 Never create a messaging-platform account for an invitee, sign in as them or add them to a team to deliver an invitation. A request to invite someone does not authorize those actions. If the account is missing, report the blocker.
+
+## Inbound turn failures
+
+Do not hold failed inbound turns or let one failure block later messages. Fail the affected receipt without replay, preserve authorization checks and keep unrelated conversations moving.
+
+## Interactive connector replies
+
+Relay only a completed answer or safe generation error (including HTTP 429) from the exact turn submitted for a verified connector message. Never relay responses generated directly in the LibreChat UI. A one-to-one trigger replies in the original DM, thread and service configuration. A group trigger replies privately to each eligible member, including the original sender, through that member's primary Jarvis connection. Never publish a group-triggered answer in the group. Preserve authorization, deduplication and echo suppression. Do not repeat uncertain sends. This supersedes earlier sender-in-group and LibreChat-only reply rules.
+
+## Primary Jarvis connection
+
+Each eligible member with the group active under opt-out defaults or an explicit choice gets their own LibreChat conversation for that group. Let the user select a primary in My Connections. Set the primary from the verified connection that triggers activation. If the primary is definitively unreachable, clear it. When no primary exists, use all eligible configured connections as for onboarding. The default route is a direct message on Mattermost, Teams, Jabber and Slack. The next verified user DM when no primary exists sets the primary. Preserve account and configuration scope.
+
+## Undeliverable replies
+
+Fail an undeliverable reply immediately and log a safe reason, or return a safe error to the initiating user when an authorized route exists. A disappeared peer or ambiguous binding must not leave the oldest private reply queued or block other users. Preserve definitive primary-unreachable fallback. Missing confirmation and uncertain writes do not authorize a retry. Never relay into a group or from LibreChat UI activity.
+
+## Edited connector continuity
+
+Editing a connection alone does not clear its primary selection or reset chat progress. Preserve the existing chat through credential rotation. When the server or service account changes, require the edited connector to verify the same existing chat and user before continuing it. A reused ID alone is insufficient. If the existing chat is definitively unavailable, clear its primary and use the eligible default DMs until a verified user response selects a new primary. Uncertain evidence cannot authorize a binding transfer, resend or fallback.
+
+Saving a connection edit always changes only the server configuration. All other state stays unchanged at save time. Do not run proactive checks on edit. Use the next real message to establish reachability and continuity.

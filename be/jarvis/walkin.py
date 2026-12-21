@@ -91,11 +91,10 @@ def receive(uid, email, policy, data, session, occurred):
                         upsert=True, session=session)
     activity(uid, session, occurred)
     if not db.enrollments.find_one(key, {'_id': 1}, session=session):
-        # The sender already contacted us. Do not queue a new invitation.
-        cohort = choose(person, session)
+        cohort = choose(person, session, walk_in_reply=True)
         if not cohort:
             return error_override(session) or DEFAULT_WALK_IN_ERROR
-        enroll(uid, cohort, manual=True, session=session, triggered_at=occurred)
+        enroll(uid, cohort, session=session, triggered_at=occurred)
     return ''
 
 

@@ -219,40 +219,40 @@ def accept(data, row, policy, routes, key, session):
         deliveries.append(ChannelInbox(_id=digest(event, choice['uid']), org=cfg.org_id, platform=policy['platform'],
             config_id=policy['config_id'],
             channel=key, choice=choice['_id'], version=choice['version'], event=event, epoch=route['epoch'],
-            cid=cid, sequence=sequence, created=now(), due=now(), pending=True))
+            cid=cid, sequence=sequence, created=now(), due=now(), pending=True,
+            interactive=peer == data.sender))
     receipt = GroupEvent(_id=event, config_id=policy['config_id'], remaining=len(deliveries))
     if deliveries:
-        receipt['payload'] = encrypt(dict(text=data.text, sender=data.sender, thread=data.thread,
+        receipt['payload'] = encrypt(dict(channel_id=data.channel_id, text=data.text, sender=data.sender, thread=data.thread,
                                           message_id=data.message_id))
         db.channel_inbox.insert_many(deliveries, session=session)
     db.group_events.insert_one(receipt, session=session)
     return {'status': 'accepted'}
 
 
-def target(item, row, eligible):
+def target(item, row, eligible, session=None):
     choice = db.chat_choices.find_one({'_id': item['choice'], 'room': item['channel'],
-        'version': item['version'], 'present': True, 'active': True, 'epoch': item['epoch']})
+        'version': item['version'], 'present': True, 'active': True, 'epoch': item['epoch']}, session=session)
     if not choice or not row:
         return None
     room = db.invited_rooms.find_one({'_id': item['channel'], 'joined': True,
-        'expires': {'$gt': now()}, 'activation': row['since']})
+        'expires': {'$gt': now()}, 'activation': row['since']}, session=session)
     if not room or not trusted_room(decrypt(row['policy']), decrypt(room['info'])['channel_id']):
         return None
     peer = decrypt(choice['peer'])
     route = decrypt(row['routes']).get(peer)
     if not route or route['uid'] != choice['uid'] or route['epoch'] != item['epoch']:
         return None
-    current = eligible(decrypt(row['policy'])).get(peer)
+    current = eligible(decrypt(row['policy']), session, row).get(peer)
     if not current or any(current[k] != route[k] for k in ('uid', 'owner', 'cid')):
         return None
     return route
 
 
-def finish(item, selector, delivered):
+def finish(item, selector, outcome):
     def commit(session):
-        outcome = {'delivered': now()} if delivered else {'revoked': True}
         result = db.channel_inbox.update_one({**selector, 'pending': True}, {
-            '$set': dict(outcome, pending=False), '$unset': {'lease': ''}}, session=session)
+            '$set': dict(outcome, pending=False), '$unset': {'lease': '', 'held': ''}}, session=session)
         if result.matched_count:
             key = {'_id': item['event']}
             db.group_events.update_one(key, {'$inc': {'remaining': -1}}, session=session)

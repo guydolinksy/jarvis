@@ -385,8 +385,8 @@ using separate database principals. Credential access remains read-only.
 
 ## Local LiteLLM
 
-The local launcher starts [LiteLLM](http://localhost:8080/local/litellm/ui/) through the gateway.
-The gateway strips `/local/litellm` before forwarding to the private proxy.
+The local launcher starts [LiteLLM](http://localhost:8080/mock/litellm/ui/) through the gateway.
+The gateway preserves `/mock/litellm` before forwarding to the private proxy.
 Docker clients use the private proxy directly.
 Sign in with `admin` / `admin`. Use these credentials only for isolated local
 development. The database lives in `local/data/litellm`. Keep it with

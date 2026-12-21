@@ -24,7 +24,8 @@ function ChatSettings() {
   return <Card title="Group chats" extra={<LastUpdated at={updatedAt}/>} loading={!data&&!error}>
     {error && <Retry reload={refresh}/>}
     {data && <Flex vertical gap={12}>
-      <Typography.Text>Enabled chats trigger your agent in a private conversation. Answers stay in Chat. Changing the default leaves existing choices unchanged.</Typography.Text>
+      <Typography.Text>Jarvis sends each eligible member a private answer, including the person who posted. Answers never appear in the group. Choose a primary connection in My connections or receive direct messages on all eligible connections.</Typography.Text>
+      <Typography.Text>Replies to direct messages stay in the original chat and thread. Answers generated in the LibreChat UI stay there. Changing the default leaves existing choices unchanged.</Typography.Text>
       <Select aria-label="When a group chat is discovered" value={data.policy} disabled={busy}
         options={[{value:'opt_out',label:'Opt out · Enable new chats by default'},{value:'opt_in',label:'Opt in · Disable new chats by default'}]}
         onChange={policy=>run(async signal=>{await api('settings/chats/policy','PUT',{policy},signal);refresh()},'Default saved.')}/>

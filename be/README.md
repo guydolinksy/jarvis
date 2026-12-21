@@ -243,10 +243,12 @@ and message are encrypted. Editing a cohort leaves existing chats and
 enrollment snapshots intact.
 
 Any matching group qualifies. The lowest priority number wins. Equal
-priorities are allowed and have no defined winner. Add a cohort with Default (`null`) for walk-ins and give
-specific cohorts lower priority numbers. Default matches everyone without
-querying LDAP or granting membership. Without a match, enrollment waits
-for a later reconciliation. Enter exact group IDs manually before sync.
+priorities are allowed and have no defined winner. Add a cohort with Default
+(`null`) for walk-in replies. A verified DM uses Default only when no concrete
+group matches, regardless of Default's priority. Default grants no membership
+and does not trigger LDAP queries. Adding Default alone leaves waiting
+walk-ins unenrolled and sends nothing. Each new verified DM retries selection
+using the cohorts available at receipt. Enter exact group IDs manually before sync.
 When no cohort includes Default, admins can configure a reply with
 GET or PUT `/api/v1/admin/walk-in-error`. PUT accepts `{"message":"…"}`
 up to 4,000 characters. Both return the saved override in `message` (empty
@@ -271,12 +273,17 @@ with `id` and `name` for each entry. Group discovery uses
 Changing the OIDC issuer does not change directory ownership. An expired
 catalog returns no options. POST /api/v1/onboarding/direct takes uid and
 cohort_id for explicit enrollment. Every `ONBOARDING_INTERVAL` seconds
-(default 60), onboarding selects the first matching cohort and queues
-invitations once per new enrollment. Set the GS expiry longer than both cycles.
+(default 60), onboarding checks current GS members of configured LDAP groups.
+Only concrete group matches qualify for automatic LDAP enrollment. The worker
+queues invitations once per new enrollment. Provisioning continues
+for existing enrollments, including walk-ins. Set the GS expiry longer than both cycles.
 
 Store LibreChat `users.email` in canonical form (trimmed and casefolded).
 Onboarding needs `listIndexes` on `users` and a visible, full, nonsparse
 ascending index on `email` or `(email, tenantId)` with simple binary collation.
+The worker waits for this index before provisioning or delivering messages.
+It retries missing indexes and connection failures with backoff up to 60 seconds.
+If the wait persists, check LibreChat startup and the index definition.
 Jibre also requires uniqueness and a compatible OpenID binding index.
 Neither service searches for alternative spellings.
 
@@ -442,8 +449,9 @@ or setup script is required.
    `/api/v1/settings/mattermost/verify` to check `/api/v4/users/me` without
    persisting anything. The response contains `username` and `user_id`.
 2. Confirm the username. POST both fields to `/api/v1/settings/mattermost`.
-   Saving verifies the account again. PUT requires the site and token together.
-   GET returns the verified site, username and configuration ID.
+   Creation verifies the account again. Editing uses PUT with the site,
+   token and optional name. It returns 204 without a provider request.
+   GET returns the site, configuration ID and resolved username when available.
    DELETE disconnects the account.
 3. Reconnect legacy accounts and personal imports without a verified site.
    The Mattermost entry in `/api/v1/platforms` lists `sites` with config_id,
@@ -520,14 +528,18 @@ have separate channel cursors.
   on /inbound. Resolve a unique native account in both directions. Message
   text and display names are never identity evidence. An email supplied for
   a known peer must agree with the snapshot and existing reservations.
-  For fresh records, direct history starts at the latest of connector
-  activation, first discovery (`discovered_at`) and enrollment (`enrolled_at`).
+  When a service has no saved read position, the API persists the current
+  UTC time on the first configuration fetch, before channels are listed.
+  This lets a new DM deliver its first post between polls. Direct history
+  respects this read start, channel checkpoints, first discovery
+  (`discovered_at`) and enrollment (`enrolled_at`).
   The API applies this floor to sender and channel cutoffs and checks it
   again on intake, including when the peer snapshot is missing. A later
   identity refresh does not hide a timely reply. A queued repeat also excludes DMs
   through the activity reset time without changing the enrollment start. Older records without either
   timestamp retain the snapshot and invitation cutoffs.
-  Acknowledged cursors still apply. Group cutoffs are unchanged.
+  An existing channel cursor survives a mapping epoch change. Group cutoffs
+  are unchanged.
 * POST /inbound adds message_id, required UTC occurred_at, text and optional thread. The first authorized
   message reserves a new conversation ID and records its receipt in one
   Jarvis transaction. Replays return duplicate. The mapping includes
@@ -535,7 +547,7 @@ have separate channel cursors.
   verified native account and, once provisioned, the LibreChat owner.
   The same transaction records the original message time as activity,
   creates a minimal Jarvis user and enrolls a matching first-time sender
-  without another invitation. A direct message that starts enrollment
+  with one pending welcome. A direct message that starts enrollment
   supplies its start time, preserving subsequent messages in the same batch.
   Before rediscovery, a verified sender with no remaining Jarvis identity
   is handled as a new walk-in. No deletion marker is retained.
@@ -545,7 +557,10 @@ have separate channel cursors.
   same DM using the same account. The receipt holds no message payload
   and queues no LibreChat turn. Duplicates and group messages never receive
   this field. A lost response can leave the message unanswered. The sender
-  remains eligible for later enrollment.
+  receives the configured or fallback error on each new unmatched DM.
+  The first matching verified DM enrolls the walk-in and queues the selected
+  welcome once. The existing DM stays bound and earlier unmatched text is
+  never replayed.
   A current GS record retains its groups. Otherwise a `walk_in` person has
   an encrypted email, label and empty group list. This grants no session,
   administrator privileges or group delivery access. The pending turn
@@ -563,11 +578,117 @@ worker restart or renewed eligibility for the same owner preserves
 that mapping. Jarvis never copies messages, summaries or user-edited settings
 from another chat.
 
+When the mapped LibreChat conversation is missing, the next unsubmitted
+message reserves a fresh UUID and starts an empty conversation with the
+owner’s current defaults. This also applies after a failed first turn.
+Existing conversations remain in place. An archived chat, an ambiguous
+lookup, a different owner or tenant, or a failed read cannot trigger replacement.
+
+The DM binding or individual group recipient choice stores the current
+LibreChat ID in `native_cid`. The original `cid` remains the queue key.
+Queued and concurrent arrivals resolve the destination in sequence at
+delivery. The worker reserves it transactionally against the current lease
+and binding. A submitted receipt stays pinned to its original destination
+and is never replayed, even if the conversation disappears.
+
 For an explicit Jabber onboarding send, pass thread equal to `onboarding` to
 send_jabber_message. Jarvis reserves the verified onboarding conversation
 before submission. A conflicting existing mapping blocks that action.
-An unconfirmed send can leave the reservation in place. Inbound messages
-trigger private agent turns. Jarvis does not relay agent replies to the platform.
+An unconfirmed send can leave the reservation in place.
+
+### Editing a service connection
+
+PUT stores the new configuration only. It does not contact the provider,
+send messages, start continuity jobs or change primary selections, chat
+mappings or read positions. Old revisions cannot claim or report replies
+against a pending edit. Rotating a token for the same account keeps the
+primary, DM mapping, read position and conversation.
+
+During normal startup, an edited Mattermost configuration first returns
+`account_pending: true`, `revision`, `instance`, `base_url` and `credential_id`.
+Use the connector's usual `/users/me` result to POST `revision`, `user_id`
+and `username` to `/api/v1/internal/mattermost/account` with the same
+configuration header and bearer. After 204, fetch the full configuration.
+A stale account confirmation returns 409. No directory or routing data is
+released to the unresolved account. After a bot
+or server change, the previous DM stays isolated until a real message needs
+it. A verified inbound DM can resume the original stream only with the same
+native channel, peer, normalized email, current service membership and
+account binding. Service-wide cursors do not transfer to another account.
+
+For a group answer targeting an existing primary after a change, the
+connector can receive a read-only `kind: verify` claim with `id`, `recipient`,
+`email`, `channel_id` and nullable `message_id`. It carries no answer. Find
+the existing DM without creating one or sending a message. Verify the
+original peer, email, bot membership and source message when supplied.
+Report the claim revision and status through the private result endpoint.
+If the old mapping has only a digest, `channel_id` is null. Return the
+verified channel ID on success so Jarvis can match the original digest.
+A successful verification enables a separate single-use send claim.
+An ambiguous result ends this reply without moving the binding. Confirmed
+absence clears only the matching primary version and uses all eligible
+default DMs. A manually selected service without an existing conversation
+uses normal verified direct-message resolution.
+
+### Primary connection and private replies
+
+A one-to-one message gets its reply in the original DM, service account and
+thread. A group message gets no public reply. Each eligible member, including
+the author, has a separate LibreChat conversation for that group. Their answer
+or safe error goes to their primary Jarvis DM. With no primary, Jarvis uses
+the onboarding destinations and sends a direct message through each eligible
+Mattermost, Slack, Jabber and Teams configuration. Personal mining settings
+do not affect this choice.
+
+The first verified DM that activates a user sets the primary. The next
+eligible DM sets it again when none exists. In My Connections,
+`GET /api/v1/settings/primary-connection` returns `primary` (configuration ID
+or null) and `connections` (objects with `config_id`, `platform` and `name`).
+`PUT` to the same path with `{"config_id":"…"}` selects one for the current
+user and returns the same shape. Each selection has a fresh version so a
+late delivery result cannot clear a newer choice, even for the same account.
+
+Each connector calls `POST /api/v1/internal/{platform}/replies/claim` with
+its service bearer, `X-Jarvis-Config-Id` and `{"revision":"…"}` from the
+current configuration. A stale revision returns 409. Refresh before polling
+again. A 204 means there is no authorized reply. A 200 returns a direct, private or read-only verification job.
+
+* Direct jobs carry `id`, `channel_id`, `channel_type` (`D`), `sender`,
+  `message_id`, nullable `thread` and `text`. Verify the original DM and
+  send once. Report the claim revision and result through the same endpoint
+  as private jobs. A deleted source post, missing thread, timeout or
+  ambiguous provider error is `unknown`. Only a definitive missing DM on
+  the matching primary can clear that choice and route this answer to
+  eligible default DMs. A non-primary failure ends that reply.
+* Private jobs carry `kind` (`private`), `id`, `recipient` (native peer or null),
+  `email` and `text`. A supplied `channel_id` pins the existing primary DM.
+  Verify its account, exact two-party membership, peer and email, and use
+  only that channel. Do not create or substitute a DM. Without a channel
+  ID, resolve a unique DM as for onboarding. Send plain text as Jarvis. The job contains no
+  group destination or thread. Report the claim revision and `status` to
+  `POST /api/v1/internal/{platform}/replies/{id}/result` with the same auth.
+  Use `success`, `unreachable` for a confirmed missing or blocked destination,
+  or `unknown` for an uncertain outcome. Only definitive unreachability of
+  the current primary clears that choice and fans out to eligible default DMs.
+  Include `"reason":"chat_not_found"` with `unreachable` only when the existing
+  DM is definitively absent. This permits normal onboarding-style resolution
+  even on the same configuration. Missing or blocked accounts are excluded.
+  Default jobs do not carry a primary version and cannot trigger another fanout.
+
+Claim consumes the send permission. Suppress service echoes. A lost response,
+missing callback or uncertain write never causes another send. An ambiguous
+binding or an unauthorized destination immediately fails that reply and logs
+an opaque receipt and a fixed reason. Later claims can proceed. Recheck the
+source membership, choice version, owner and service binding before exposing
+an encrypted private answer to its connector. Deleting the user removes
+preferences and outstanding replies with the user and inbox receipts.
+
+Only connector submissions create relay receipts. Jarvis reserves both
+message IDs before submission and requires the exact assistant ID, parent,
+owner, tenant and conversation. LibreChat UI turns and regenerations do not
+trigger delivery. The model controls only answer text. Tool calls, reasoning
+and raw provider errors stay private. A provider credit failure returns a
+short HTTP 429 notice without billing links or account details.
 
 The onboarding process drains channel_inbox every two seconds. Grant it
 read access to channel_routes, memberships, cohorts and onboarding,
@@ -586,15 +707,26 @@ deterministic message ID and request digest to the delivery receipt.
 It then calls POST /api/agents/chat/LiteLLM on LibreChat once with only
 workspace-inbound tools. LibreChat owns both turn inserts and runtime execution.
 
-The worker checks the persisted tenant and owner-scoped user message and
-completed assistant reply every five seconds. It never resubmits an uncertain
-POST. Conflicting branches, rejected requests, legacy attempts and missing
-receipts after 15 minutes stop the conversation with held=true and emit
-channel_turn_held. Reconcile the conversation before releasing a hold.
-A crash between the durable intent and HTTP submission can require manual
-recovery. Unrelated conversations remain eligible for processing. Delivered
-and revoked payloads are removed. Bootstrap and receipt queries require
-schema review against the deployed LibreChat version.
+The worker accepts a JSON generation acknowledgement or a completed event
+stream, then checks for the owner- and tenant-scoped user message and completed
+assistant reply every five seconds. It never resubmits a recorded POST.
+HTTP rejection, application or stream errors, disconnection, timeout, a
+persisted error or cancellation, and a missing complete reply after 15 minutes
+end that receipt with `failed=true`, a `failure_reason` and `pending=false`.
+The next queued turn can proceed even when the first attempt left the chat
+empty. A failed group delivery releases only that recipient's reference.
+The native service may still finish work after a disconnect.
+
+Logs identify the platform, opaque receipt and failure category, with HTTP
+status or exception class when available. They exclude bodies, credentials
+and exception text. A reply that merely looks like an error triggers a
+warning. Conflicting ownership, history or submission evidence fails only
+that receipt. Readiness and transient delivery retries expire after 15 minutes
+from first deferral. Up to eight conversations progress concurrently, with
+one head receipt per conversation. The native chat request uses the stock
+trigger host’s browser-compatible User-Agent format and identifies Jarvis. Terminal DM payloads and the last
+reference to each group payload are cleared. Receipt queries require schema
+review against the deployed LibreChat version.
 
 ### Invited channels
 
@@ -622,7 +754,7 @@ Send one POST /inbound per message with the same channel fields plus sender,
 message_id, occurred_at (UTC ISO timestamp), text and optional thread. Use
 stable platform IDs and at most 10,000 unique members. Changed membership
 requires discovery before intake. Never truncate a roster. Service echoes
-are excluded. A sender does not need a Jarvis account. The API independently
+are excluded. The verified sender need not be enrolled. The API independently
 matches each member to a verified active owner. The sender, channel creator
 and channel administrators get no special routing priority.
 
@@ -663,7 +795,7 @@ them and requires current identity evidence.
 
 Only accepted inbound messages update the verified sender’s stored activity.
 Prior activity alone does not suppress automatic invitations for newly
-enrolled GS users.
+enrolled GS users and walk-ins.
 Sign-ins, directory refreshes, invitations, outbound messages and other group
 members’ messages do not count. Older timestamps may include sign-ins and
 have no source marker. They remain until a newer message advances them.
@@ -696,7 +828,8 @@ only. Administrator and resource authorization use their own evidence.
 
 `POST /api/v1/onboarding/again` accepts `{"user_ids":["<id>"]}` with up to
 500 IDs. Each distinct ID gets a status and message in `results`. The same
-priority-only selection applies. Missing matches or expired evidence return `unavailable` and
+priority-only selection applies to concrete LDAP group matches. Default is
+reserved for walk-in replies. Missing matches or expired evidence return `unavailable` and
 no eligible destination returns `no_recipient`. A repeat keeps existing
 prompts, settings and conversations. Only a queued repeat clears prior
 activity. The same transaction sets `people.activity_since` and records
@@ -751,7 +884,14 @@ For automatic, direct and repeat invitations, the API queues encrypted email
 addresses for configured services. Slack and Mattermost claim id, email,
 text and skills, resolve the email independently, verify the direct channel and include
 the native recipient ID in their single-use grant. The API checks that ID
-against the connector snapshot and current directory. Jabber and Teams receive
+against the connector snapshot and current directory. For Mattermost email
+invitations, a synchronous POST /identities after claiming can change the route
+revision. In the grant, send the original claim `revision` and the returned
+`refreshed_revision` for current route validation. Without that optional field,
+the claim revision must still be current. Report the original claim revision
+in the result. A configuration change still invalidates the unsent invitation.
+
+Jabber and Teams receive
 `send_onboarding_email` over private MCP with email, text, skills, instance and
 account for independent recipient resolution. Configure `search_jid`
 in Jabber admin settings for trusted XEP-0055 lookup. Its allowlist still applies.
@@ -784,7 +924,12 @@ sessions have already been revoked. There is no deletion queue or automatic retr
 
 Jarvis removes sessions, memberships, enrollment, credentials, prompts,
 personal copies, invitations, jobs, routing information and both directions
-of the LibreChat owner mapping. Grant the API delete access to `actions`.
+of the LibreChat owner mapping. Each affected DM loses its inbox receipts
+and previous cursor. Its opaque service/channel key gets a fresh UTC read
+start with no user or conversation mapping. The API rotates the affected
+service revision and rechecks the cutoff on inbound messages, including
+buffered posts. Other channels keep their positions. Removing the service
+clears its read positions. Grant the API delete access to `actions`.
 Both cleanup passes remove Mattermost buttons by organization and normalized
 recipient email. Removing or replacing a connector identity removes its
 actions by organization and configuration ID. Jarvis never calls LibreChat
@@ -891,9 +1036,15 @@ The API checks GET /api/keys?name=LiteLLM before writing. Existing LibreChat
 credentials are preserved when there is no explicit Jarvis key revision.
 If LibreChat lacks a credential, the API first uses the owner's encrypted
 Jarvis key. With neither key available, configure the API-only
-LITELLM_URL (the service root for /key/generate) and LITELLM_MASTER_KEY
-to generate a personal key. The master is only used for generation. Without
-provisioning, MISSING_KEY_MESSAGE directs the user to secure settings.
+LITELLM_URL (the LiteLLM service root) and LITELLM_MASTER_KEY. The
+provisioning credential needs GET /user/list, POST /user/new and POST
+/key/generate. Jarvis looks up the verified normalized email and accepts
+only one exact match. If missing, it creates an internal user without an
+invitation or automatic key, then confirms the email binding. Jarvis sends
+the LiteLLM user ID to /key/generate and checks the returned owner before
+storing the key. Ambiguous matches block generation. Existing credentials
+are not reassigned. Without provisioning, MISSING_KEY_MESSAGE directs the
+user to secure settings.
 Jibre and provisioning requests ignore environment proxies and redirects.
 The default in-cluster HTTP connections to Jibre, LibreChat and Elastic need no certificates.
 

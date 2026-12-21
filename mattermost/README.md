@@ -34,7 +34,7 @@ leases and never reads this collection.
 
 Open the management app at `/` and Chat at `/chat` on the configured gateway.
 Public HTTPS terminates at ingress. Backend calls use HTTP over private
-Service DNS in Kubernetes and through the private gateway in Compose.
+Service DNS in Kubernetes and directly at `http://be:8000` in Compose.
 
 The deployment supplies `JARVIS_URL` for the backend. The connector uses the
 configured Mattermost URL directly. HTTP exposes tokens and message content
@@ -49,8 +49,7 @@ rotating the bundle.
 
 In the management app, enter the public Mattermost site URL (including any
 site path prefix, without `/api/v4`) and the dedicated service account token.
-No preset Mattermost endpoint or setup script is required. The server verifies
-the account before saving. The connector reads the verified settings from
+No preset Mattermost endpoint or setup script is required. Saving an edit changes only the configuration. The connector reads settings from
 `/api/v1/internal/mattermost`, checks that the site matches the instance and
 independently checks the immutable account ID against `/api/v4/users/me`.
 
@@ -115,7 +114,7 @@ accepted or duplicate response.
 If the first accepted DM response includes a nonblank `walk_in_error` of up to
 4,000 characters, the receiving account rechecks the peer and membership and
 posts the exact text in that DM before advancing the cursor. Group posts and
-duplicate responses cannot trigger replies. An uncertain send is not retried.
+duplicate responses cannot trigger walk-in errors. An uncertain send is not retried.
 
 Discovery sends /channels the actual site, channel ID, name and full paginated
 membership including the service account. Membership above 10,000, duplicate rows and
@@ -150,6 +149,88 @@ and revision. The cursor retains up to 150 acknowledged IDs at the latest
 millisecond. The backend must deduplicate stable message IDs on retries and timestamp
 ties. A conflict triggers a fresh poll.
 
+## Interactive replies
+
+Every three seconds each account polls `POST /api/v1/internal/mattermost/replies/claim`
+with the worker bearer, configuration header and current `revision`. HTTP 204
+means empty. After HTTP 409 the next poll reloads the configuration. HTTP 200
+consumes one reply. The worker never
+retries an uncertain write.
+
+The backend claims only the completed answer or safe error (including HTTP 429)
+from the exact turn submitted for a verified connector message. Answers generated
+directly in the LibreChat UI are never relayed. For a one-to-one message the worker
+checks the original account, post, sender, two-person DM and any thread root.
+It replies once in that DM, preserving the native `root_id` carried as `thread`.
+Top-level replies stay top-level. The worker rejects group reply targets.
+The service marks its own skill-name posts with `jarvis_skill` so a verified
+button click can receive an answer in the same two-person DM. Polling skips
+all posts from the service itself. The worker inserts a zero-width space after
+each @ to prevent mentions and truncates long replies to 16,000 characters
+including an ellipsis.
+
+### Private group results
+
+Every eligible member, including the original sender, receives their own group
+result privately. No answer or generation error is posted in the group. The
+backend uses the member’s primary Jarvis connection, set by verified activation
+or selected in My Connections. Without a primary it uses all eligible onboarding
+routes until the next verified user DM sets a primary.
+
+A `kind: private` claim supplies an ID, normalized email, optional native peer
+and plain reply text. When the claim includes `channel_id`, the worker requires
+the exact saved DM, verified peer ID and email, and current service membership.
+It cannot create or substitute another chat. A null or malformed channel ID
+fails closed. Only claims without the field use onboarding resolution, including
+one refresh for a missing mapping and a two-person DM check. Private results
+never use a group channel, thread, welcome template or buttons.
+
+Direct replies, private deliveries and continuity checks report the claim revision and status to
+`POST /api/v1/internal/mattermost/replies/{id}/result`. Confirmed posts report
+`success`. Only a definitively missing DM on a direct reply, pinned private
+delivery or continuity check reports `unreachable` with
+`reason: "chat_not_found"`. A confirmed missing or blocked peer reports
+`unreachable` without a reason so the backend excludes that destination.
+Ambiguous identity, changed authorization, generic HTTP failures,
+deleted source posts, timeouts and unconfirmed writes report `unknown` and do
+not authorize fallback. Direct replies use only the existing DM and never open
+a replacement.
+
+### Connection edits
+
+Rotating credentials replaces the polling worker and retains backend read
+positions and primary selection. Saving an edit triggers no provider validation,
+test message or continuity job. Ordinary polling continues.
+
+When settings contain `account_pending: true`, the worker uses its normal
+`/api/v4/users/me` read to resolve the account. It validates every resolved
+address and connects to a checked address with TLS hostname verification,
+except for the two explicit local mock paths pinned to loopback. It posts
+`revision`, `user_id` and `username` to `/api/v1/internal/mattermost/account`
+using the pending settings revision. After HTTP 204 the worker reloads the
+settings and checks the site, token and account ID. Confirmation replaces the
+credential ID and issues a new route revision. The worker submits that new
+revision to `/identities` before processing messages.
+
+On the next message after a server or service-account change, the
+backend can request proof of the existing DM. A `kind: verify`
+claim names the saved channel, recipient, email and optional peer message ID.
+The connector reads the existing DM, verifies the two active participants
+against the current service account and the peer’s bidirectional email lookup,
+and checks any supplied post against its author and channel. It never opens
+a DM, sends text, resets a cursor or replays history for verification.
+
+For older records with a null `channel_id`, the worker looks for a unique
+existing DM in the service account’s channel list using the verified native
+pair. It checks the actual membership and returns the resolved `channel_id`
+only on success so the backend can compare the saved digest.
+
+The worker reports `success` only with matching evidence. A confirmed deleted
+or missing DM or missing native peer reports `unreachable`. A reused ID with
+conflicting evidence, an unavailable history post, ambiguous membership or
+an inconclusive HTTP response reports `unknown`. This does not authorize a
+binding transfer, fallback or resend.
+
 ## Automatic and repeat onboarding
 
 Each saved account can claim automatic and
@@ -162,8 +243,16 @@ and verifies that the DM contains exactly those two accounts. The connector
 looks up the job's email independently, opens the DM and rechecks the native
 ID against the snapshot before requesting a single-use HTTP 204 grant for
 that recipient and channel. Explicit native-ID jobs require the same matched
-mapping. Invitations require no prior DM, application session or Chat account.
+mapping. If the recipient is missing from the verified snapshot, the worker
+fetches the current directory and rebuilds the mapping synchronously once,
+including for newly discovered walk-ins. It rejects a changed service account
+or an unresolved or conflicting identity before opening the DM.
+Invitations require no prior DM, application session or Chat account.
 It never posts to a group. Claims are at most once.
+
+If an email invitation refresh changes the route revision, the grant includes
+the current `refreshed_revision` for route authorization. The grant and result
+both retain the original claim in `revision`.
 
 For email invitations, the worker reports the claimed job ID, configuration
 revision and result through `/outbound/{job_id}/result`. Missing or ambiguous
