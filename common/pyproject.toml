@@ -1,0 +1,13 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "jarvis-common"
+version = "0.1.0"
+requires-python = ">=3.11"
+dependencies = ["pymongo>=4,<5"]
+description = "Shared BSON document contracts for MongoDB"
+
+[tool.setuptools.package-data]
+jarvis_common = ["py.typed"]
