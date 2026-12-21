@@ -1,9 +1,13 @@
 """HTTP and verified HTTPS transport for Jarvis and Mattermost."""
+from concurrent.futures import CancelledError
+from contextvars import ContextVar
 from ipaddress import IPv4Address, IPv6Address
 import json
+import os
 import re
+import ssl
 from urllib.parse import urlencode, urlsplit
-from urllib.request import HTTPRedirectHandler, Request, build_opener
+from urllib.request import HTTPRedirectHandler, HTTPSHandler, Request, build_opener
 
 
 class NoRedirect(HTTPRedirectHandler):
@@ -11,7 +15,16 @@ class NoRedirect(HTTPRedirectHandler):
         return None
 
 
-http = build_opener(NoRedirect)
+def build_http():
+    context = ssl.create_default_context()
+    if "JARVIS_CA_FILE" in os.environ:
+        context.load_verify_locations(cafile=os.environ["JARVIS_CA_FILE"])
+    return build_opener(NoRedirect, HTTPSHandler(context=context))
+
+
+http = build_http()
+# Stop long scans between requests when the service configuration is retired.
+worker_stop = ContextVar("worker_stop", default=None)
 
 
 def origin(value):
@@ -32,11 +45,16 @@ def origin(value):
     return value.rstrip("/")
 
 
-def request(url, token, body=None, *, expected_status=None):
+def request(url, token, body=None, *, expected_status=None, config_id=None):
+    stop = worker_stop.get()
+    if stop is not None and stop.is_set():
+        raise CancelledError
     if not isinstance(token, str) or not token.strip() or "\n" in token or "\r" in token:
         raise ValueError("Missing or malformed token")
     req = Request(url, data=None if body is None else json.dumps(body).encode(),
                   headers={"Authorization": "Bearer " + token, "Content-Type": "application/json"})
+    if config_id is not None:
+        req.add_header("X-Jarvis-Config-Id", config_id)
     with http.open(req, timeout=20) as response:
         if expected_status is not None and response.status != expected_status:
             raise ValueError("Unexpected HTTP status")

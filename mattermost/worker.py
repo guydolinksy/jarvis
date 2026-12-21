@@ -7,6 +7,7 @@ import time
 from urllib.error import HTTPError
 from threading import Thread
 
+from actions import listen
 from direct import poll
 from transport import identifier, origin, posts, request
 
@@ -30,7 +31,7 @@ def digest(value):
 
 def mine(job, update):
     config = job["config"]
-    base = origin(config["base_url"])
+    base = config["base_url"].rstrip("/")
     token = job["credentials"]["token"]
     channels = config["channel_ids"]
     if not isinstance(channels, list) or not channels:
@@ -94,7 +95,9 @@ def run():
     endpoint = jarvis + "/api/v1/workers/mattermost"
     service_token = os.environ["JARVIS_WORKER_TOKEN"]
 
-    Thread(target=poll, args=(jarvis, service_token), daemon=True).start()
+    services = {}
+    actions = listen(services)
+    Thread(target=poll, args=(jarvis, service_token, services, actions), daemon=True).start()
 
     def api(path, body):
         return request(endpoint + path, service_token, body)
