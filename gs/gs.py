@@ -1,29 +1,13 @@
-"""Read a complete directory snapshot before publishing it to MongoDB."""
-import base64
-import json
+"""Discover LDAP groups and read configured memberships for MongoDB."""
+from collections import Counter
 import os
 import re
 import ssl
-from urllib.parse import quote, urlsplit
+from urllib.parse import urlsplit
 
-import httpx
+from jarvis_common.codec import normalize_email
 
 env = os.environ
-
-
-def dex_subject(uid, connector):
-    # Dex IDTokenSubject protobuf: string user_id = 1, string conn_id = 2.
-    def field(tag, value):
-        data = value.encode()
-        n = len(data)
-        prefix = bytearray([tag])
-        while n >= 128:
-            prefix.append(128 | (n & 127))
-            n >>= 7
-        prefix.append(n)
-        return bytes(prefix) + data
-
-    return base64.urlsafe_b64encode(field(10, uid) + field(18, connector)).rstrip(b'=').decode()
 
 
 def scalar(value):
@@ -36,54 +20,61 @@ def scalar(value):
     return value
 
 
-def directory_email(value):
-    """Keep membership even when no unambiguous address is available."""
-    try:
-        address = scalar(value)
-    except ValueError:
-        return None
-    if address and len(address) <= 254 and re.fullmatch(r'[^@\s<>;,]+@[^@\s<>;,]+', address):
-        return address
-    return None
+def directory_emails(value):
+    """Count every address on ambiguous entries so none can match another user."""
+    values = value if isinstance(value, (list, tuple)) else [value]
+    return tuple(normalize_email(item) for item in values)
 
 
-def keycloak(groups, aliases, ca):
-    base = env['KC_URL'].rstrip('/')
-    if urlsplit(base).scheme != 'https':
-        raise ValueError('Keycloak requires HTTPS')
-    realm = quote(env['KC_REALM'], safe='')
-    root = base + '/admin/realms/' + realm
-    with httpx.Client(timeout=30, trust_env=False, verify=ssl.create_default_context(cafile=ca)) as api:
-        response = api.post(base + '/realms/' + realm + '/protocol/openid-connect/token',
-                            data={'grant_type': 'client_credentials', 'client_id': env['KC_CLIENT_ID'],
-                                  'client_secret': env['KC_CLIENT_SECRET']})
-        api.headers['Authorization'] = 'Bearer ' + response.raise_for_status().json()['access_token']
-        for group in groups:
-            key = aliases.get(group, group)
-            if key.startswith('/'):
-                path = '/'.join(quote(part, safe='') for part in key.split('/'))
-                key = api.get(root + '/group-by-path' + path).raise_for_status().json()['id']
-            url = root + '/groups/' + quote(key, safe='') + '/members'
-            seen = set()
-            while True:
-                rows = api.get(url, params={'first': len(seen), 'max': 100,
-                                           'briefRepresentation': 'false'}).raise_for_status().json()
-                if not isinstance(rows, list):
-                    raise ValueError('Invalid Keycloak page')
-                if not rows:
-                    break
-                for row in rows:
-                    if row['id'] in seen:
-                        raise ValueError('Repeated Keycloak member')
-                    seen.add(row['id'])
-                    if row['enabled'] is not True:
-                        continue
-                    name = ' '.join(filter(None, [row.get('firstName'), row.get('lastName')]))
-                    mail = row.get('email') if row.get('emailVerified') is True else None
-                    yield group, row['id'], name or row['username'], directory_email(mail)
+def valid_email(address):
+    return (len(address) <= 254 and
+            re.fullmatch(r'[^@\s<>;,\x00-\x1f\x7f]+@[^@\s<>;,\x00-\x1f\x7f]+', address) is not None)
 
 
-def ldap(groups, aliases, ca):
+def ldap_entries(conn, base, query, attributes):
+    cookie = None
+    while True:
+        conn.search(base, query, attributes=attributes,
+                    paged_size=500, paged_cookie=cookie, paged_criticality=True)
+        if conn.result['result'] != 0:
+            raise ValueError('Incomplete LDAP search')
+        for entry in conn.response:
+            if entry['type'] != 'searchResEntry':
+                raise ValueError('Incomplete LDAP subtree')
+            yield entry['dn'], entry['attributes']
+        cookie = conn.result['controls']['1.2.840.113556.1.4.319']['value']['cookie']
+        if not isinstance(cookie, bytes):
+            raise ValueError('Invalid LDAP paging cookie')
+        if not cookie:
+            return
+
+
+def discover_groups(conn, base):
+    query = env.get('LDAP_GROUP_FILTER') or (
+        '(|(objectClass=group)(objectClass=groupOfNames)'
+        '(objectClass=groupOfUniqueNames)(objectClass=posixGroup))')
+    identifier = env.get('LDAP_GROUP_ID_ATTR', 'dn')
+    label = env.get('LDAP_GROUP_NAME_ATTR', 'cn')
+    attributes = {label}
+    use_dn = identifier.casefold() == 'dn'
+    if not use_dn:
+        attributes.add(identifier)
+    if any(not re.fullmatch(r'[A-Za-z][A-Za-z0-9-]*|[0-9]+(?:[.][0-9]+)+', attr)
+           for attr in attributes):
+        raise ValueError('Expected explicit LDAP group attributes')
+    catalog = {}
+    for dn, values in ldap_entries(conn, env.get('LDAP_GROUP_BASE_DN') or base,
+                                   query, sorted(attributes)):
+        group_id = dn if use_dn else scalar(values.get(identifier))
+        if not group_id or not group_id.strip() or group_id in catalog:
+            raise ValueError('Missing or duplicate LDAP group ID')
+        name = scalar(values.get(label))
+        catalog[group_id] = name if name and name.strip() else group_id
+    return catalog
+
+
+def ldap(groups, ca):
+    from .group_sync import Member
     from ldap3 import Connection, Server, Tls, NONE
     from ldap3.utils.conv import escape_filter_chars
 
@@ -92,58 +83,56 @@ def ldap(groups, aliases, ca):
         raise ValueError('LDAP requires LDAPS')
     server = Server(url.hostname, port=url.port or 636, use_ssl=True, get_info=NONE,
                     tls=Tls(validate=ssl.CERT_REQUIRED, ca_certs_file=ca), connect_timeout=15)
-    uid, label = env['LDAP_SUBJECT_ATTR'], env['LDAP_NAME_ATTR']
+    label = env['LDAP_NAME_ATTR']
     mail = env.get('LDAP_EMAIL_ATTR', 'mail')
-    attributes = sorted({uid, label, mail} - {'DN', ''})
-    connector = env.get('DEX_CONNECTOR_ID')
+    if not mail.strip() or mail == 'DN' or label == 'DN':
+        raise ValueError('Expected LDAP email and display name attributes')
+    attributes = sorted({label, mail})
     template = env['LDAP_USER_FILTER']
     if '{group}' not in template:
         raise ValueError('Missing LDAP group placeholder')
-    with Connection(server, user=env['LDAP_BIND_DN'], password=env['LDAP_BIND_PASSWORD'],
+    bind_dn, password = env['LDAP_BIND_DN'], env['LDAP_BIND_PASSWORD']
+    if not bind_dn.strip() or not password:
+        raise ValueError('LDAP bind credentials are required')
+    with Connection(server, user=bind_dn, password=password,
                     auto_bind=True, auto_referrals=False, raise_exceptions=True, receive_timeout=30) as conn:
+        base = env['LDAP_BASE_DN']
+        catalog = discover_groups(conn, base)
+        # A DN is only used to recognize the same entry across group results.
+        entries = {}
+        counts = Counter()
         for group in groups:
-            query = template.replace('{group}', escape_filter_chars(aliases.get(group, group)))
-            seen = set()
-            cookie = None
-            while True:
-                conn.search(env['LDAP_BASE_DN'], query, attributes=attributes,
-                            paged_size=500, paged_cookie=cookie, paged_criticality=True)
-                if conn.result['result'] != 0:
-                    raise ValueError('Incomplete LDAP search')
-                for entry in conn.response:
-                    if entry['type'] != 'searchResEntry':
-                        raise ValueError('Incomplete LDAP subtree')
-                    values = dict(entry['attributes'], DN=entry['dn'])
-                    subject = scalar(values[uid])
-                    if not subject or subject in seen:
-                        raise ValueError('Missing or ambiguous LDAP subject')
-                    seen.add(subject)
-                    if connector:
-                        subject = dex_subject(subject, connector)
-                    address = directory_email(values.get(mail)) if mail else None
-                    yield group, subject, scalar(values.get(label)) or subject, address
-                cookie = conn.result['controls']['1.2.840.113556.1.4.319']['value']['cookie']
-                if not cookie:
-                    break
+            if not group.strip():
+                raise ValueError('Missing LDAP group identifier')
+            query = template.replace('{group}', escape_filter_chars(group))
+            for dn, values in ldap_entries(conn, base, query, attributes):
+                if not dn:
+                    raise ValueError('Missing directory entry DN')
+                addresses = directory_emails(values.get(mail))
+                if dn in entries:
+                    previous, _, memberships = entries[dn]
+                    if previous != addresses or group in memberships:
+                        raise ValueError('Inconsistent LDAP group membership')
+                    memberships.add(group)
+                else:
+                    counts.update(addresses)
+                    entries[dn] = (addresses, values.get(label), {group})
+
+        members = []
+        for addresses, name, memberships in entries.values():
+            if len(addresses) != 1:
+                continue
+            address = addresses[0]
+            if counts[address] == 1 and valid_email(address):
+                members.append(Member(name=scalar(name) or address, email=address, groups=memberships))
+        return catalog, members
 
 
 def run():
-    aliases = json.loads(env.get('GS_GROUP_MAP', '{}'))
-    source = {'ldap': ldap, 'keycloak': keycloak}[env['GS_PROVIDER']]
-    from .group_sync import Member, Settings, synchronize
+    from .group_sync import Settings, synchronize
 
     def scan(groups):
-        members = {}
-        records = source(groups, aliases, env.get('GS_CA_FILE')) if groups else ()
-        for group, subject, name, email in records:
-            member = Member(subject=subject, name=name, email=email, groups={group})
-            person = members.setdefault(subject, member)
-            if person.name != name:
-                raise ValueError('Conflicting directory identities')
-            if person.email != email:
-                person.email = None
-            person.groups.add(group)
-        return members.values()
+        return ldap(groups, env.get('GS_CA_FILE'))
 
     print('Members:', synchronize(Settings(), scan))
 
