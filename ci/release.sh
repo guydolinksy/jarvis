@@ -64,15 +64,12 @@ base=$lock/original
 stage=$lock/chart
 cp -R chart "$base"
 cp -R "$base" "$stage"
-# Bundle the Jibre-owned extension only in the staged, offline Helm package.
-mkdir -p "$stage/files"
-cp jibre/jibre-auth.cjs "$stage/files/jibre-auth.cjs"
 prefix=${IMAGE_PREFIX:-$(yq -er '.global.imagePrefix' "$base/values.yaml")}
 [[ $prefix == */ && ${prefix%/} =~ $registry && $prefix != registry.example.org/* ]] ||
     die "Set IMAGE_PREFIX to a real registry path ending in /"
 [[ $(yq -er '.name' "$base/Chart.yaml") == jarvis ]] || die "Expected Jarvis chart"
 release=$(next_patch "$(yq -er '.version' "$base/Chart.yaml")")
-components=(be fe jibre gs slack jabber mattermost)
+components=(be fe jibre gs slack jabber mattermost teams)
 [[ -d common ]] || die "Missing common build context"
 images=()
 tags=()
@@ -104,8 +101,9 @@ done
 for i in "${!components[@]}"; do
     component=${components[i]}
     case "$component" in
-        be|jibre) docker build --tag "${images[i]}" --build-context common=./common "$component" ;;
-        gs) docker build --tag "${images[i]}" --file gs/Dockerfile . ;;
+        be) docker build --target production --tag "${images[i]}" --build-context common=./common "$component" ;;
+        jibre) docker build --tag "${images[i]}" --build-context common=./common "$component" ;;
+        gs|slack|jabber|mattermost|teams) docker build --tag "${images[i]}" --file "$component/Dockerfile" . ;;
         *) docker build --tag "${images[i]}" "$component" ;;
     esac
 done

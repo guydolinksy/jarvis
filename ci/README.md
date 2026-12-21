@@ -2,7 +2,7 @@
 
 ## Publish from PyCharm
 
-Select **Jarvis CI** and click **Run** after authenticating Docker and Helm as described below. The shared configuration in `.run/Jarvis_CI.run.xml` runs `./ci/release.sh` from the project root with no arguments. This publishes all seven images and the Helm chart, then updates the source versions.
+Select **Jarvis CI** and click **Run** after authenticating Docker and Helm as described below. The shared configuration in `.run/Jarvis_CI.run.xml` runs `./ci/release.sh` from the project root with no arguments. This publishes eight images (BE, FE, four connectors, Jibre and GS) and the Helm chart, then updates the source versions.
 
 ## Local test
 
@@ -12,7 +12,7 @@ The test builds local images under `jarvis-ci.local/`, downloads chart dependenc
 
 ## Publish
 
-Run from the project root in a clean, private checkout with Bash, Docker with BuildKit and Buildx support for named build contexts, Helm 3.12+ and Mike Farah yq v4. Authenticate Docker and Helm separately using the runner's credential store. Grant push access to the seven image repositories and the chart repository, plus read access to upstream dependencies. Keep secrets and private site values outside the chart and build contexts.
+Run from the project root in a clean, private checkout with Bash, Docker with BuildKit and Buildx support for named build contexts, Helm 3.12+ and Mike Farah yq v4. Authenticate Docker and Helm separately using the runner's credential store. Grant push access to the eight image repositories and the chart repository, plus read access to upstream dependencies. Keep secrets and private site values outside the chart and build contexts.
 
 ### Docker Hub and Artifactory
 
@@ -24,7 +24,7 @@ helm registry login registry-1.docker.io
 ./ci/release.sh
 ```
 
-The default release publishes the Helm chart to `oci://registry-1.docker.io/guydo/jarvis`. Docker images go to `docker.io/guydo/` with repository names `jarvis-be`, `jarvis-fe`, `jarvis-jibre`, `jarvis-gs`, `jarvis-slack`, `jarvis-jabber` and `jarvis-mattermost`. The staged chart uses that same image prefix. Each repository has its own version tags.
+The default release publishes the Helm chart to `oci://registry-1.docker.io/guydo/jarvis`. Docker images go to `docker.io/guydo/` with repository names `jarvis-be`, `jarvis-fe`, `jarvis-jibre`, `jarvis-gs`, `jarvis-slack`, `jarvis-jabber`, `jarvis-mattermost` and `jarvis-teams`. The staged chart uses that same image prefix. Each repository has its own version tags.
 
 Override `DOCKERHUB_NAMESPACE` to change the Docker Hub account or `IMAGE_PREFIX` to change only the image destination (include the trailing slash). Setting `CHART_OCI` adds another chart destination, excluding the chart name and trailing slash. CI publishes there first and to Docker Hub second. Source versions advance only after both succeed. If the second push fails, reconcile the first destination before retrying.
 
@@ -47,12 +47,14 @@ Transfer the resulting `jarvis-0.1.1.tgz` and the separately mirrored images int
 
 ### Release behavior
 
-GS builds with `--file gs/Dockerfile .` from the repository root so it can copy both `gs/` and `common/`. BE and Jibre use their own directories with `--build-context common=./common`. FE and the three connectors use their own directories. The shared package ships inside its consumers’ images.
+CI builds BE with `--target production` so the image contains a copy of the source. Source mounts and live reload are for Compose development only. The published chart pins BE to the exact `X.Y.Z` tag pushed by that release in `charts/be/values.yaml`. Enable immutable release tags in the registry to prevent replacement of the image behind that pin.
 
-CI reads the GS repository and tag from `chart/charts/gs/values.yaml` and releases `jarvis-gs` even when GS is disabled. The script increments each component's image.tag independently by one patch (0.1.9 becomes 0.1.10). All seven use `chart/charts/<component>/values.yaml`. Keep each subchart version, appVersion and parent dependency version aligned with its image tag. The Jarvis connector subcharts ship with every release. Their deployment flags `slack.enabled`, `jabber.enabled` and `mattermost.enabled` default to false. The messaging platforms remain external. Each image has a repository relative to the prefix and a plain X.Y.Z tag. The parent chart increments its own patch independently. The BE image also serves the indexer and scraper.
+GS, Slack, Jabber, Mattermost and Teams build from the repository root with `--file "$component/Dockerfile" .` so each Dockerfile can copy its component directory and `common/`. BE and Jibre use their own directories with `--build-context common=./common`. FE uses its own directory. The shared package ships inside its consumers’ images.
 
-All builds finish before pushes begin. Only after all pushes succeed does the script change the staged pins, resolve Helm dependencies, package the chart and publish it. Successful publication updates local chart metadata, all seven subchart pins and any existing Chart.lock. Persist these changes in source control before the next release. The script does not commit, deploy or run checks against a cluster.
+CI reads the GS repository and tag from `chart/charts/gs/values.yaml` and releases `jarvis-gs` even when GS is disabled. The script increments each component's image.tag independently by one patch (0.1.9 becomes 0.1.10). All eight use `chart/charts/<component>/values.yaml`. Keep each subchart version, appVersion and parent dependency version aligned with its image tag. CI publishes all four connector images and packages their subcharts even when deployment is disabled. Their deployment flags `slack.enabled`, `jabber.enabled`, `mattermost.enabled` and `teams.enabled` default to false. The messaging platforms remain external. Each image has a repository relative to the prefix and a plain X.Y.Z tag. The parent chart increments its own patch independently. The BE image also serves the indexer and scraper.
+
+All builds finish before pushes begin. Only after all pushes succeed does the script change the staged pins, resolve Helm dependencies, package the chart and publish it. Successful publication updates local chart metadata, all eight subchart pins and any existing Chart.lock. Persist these changes in source control before the next release. The script does not commit, deploy or run checks against a cluster.
 
 Serialize releases across CI runners. The directory lock only protects one checkout. A failed push can leave images in the registry. Before retrying, reconcile any uploaded tags with the intended source and registry immutability rules. If upload status is uncertain or a concurrent edit prevented local updates, check the published chart version and reconcile pins from that package before retrying. Never overwrite another release. After a hard kill, inspect ci/.release-lock for recovery files and remove it only after confirming no release is active and recovering any needed edits.
 
-For air-gapped sites, run the release on a connected runner. The chart package includes Helm dependencies. Transfer the package and mirror the seven images and all upstream workload images separately. Override global.imagePrefix and the upstream image settings in site values to point to the internal registry.
+For air-gapped sites, run the release on a connected runner. The chart package includes Helm dependencies. Transfer the package and mirror the eight images and all upstream workload images separately. Override global.imagePrefix and the upstream image settings in site values to point to the internal registry.
