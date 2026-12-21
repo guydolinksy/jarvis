@@ -1,0 +1,9 @@
+FROM python:3.12-slim
+WORKDIR /app
+COPY teams/requirements.txt .
+COPY common/ /tmp/common/
+RUN pip install --no-cache-dir -r requirements.txt /tmp/common
+COPY teams/connector.py teams/inbound.py teams/web.py teams/auth.py .
+EXPOSE 8000
+USER 10001:10001
+CMD ["python", "-B", "connector.py"]
