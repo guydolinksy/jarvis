@@ -35,7 +35,7 @@ class Receiver:
         self.revision = config["revision"]
         self.cursor = config.get("cursor")
         self.start = timestamp(config["receive_since"])
-        # BE has already resolved each direct channel to one current OIDC owner.
+        self.verified = config["verified"]
         # Reject ambiguous or noncanonical configuration before reading any chats.
         self.allowed = {}
         senders = config["allowed_senders"]
@@ -44,7 +44,7 @@ class Receiver:
         for address in senders:
             jid = JID(address)
             if (not jid.user or jid.bare != address or address == account
-                    or address in self.allowed):
+                    or address not in self.verified or address in self.allowed):
                 raise ValueError()
             self.allowed[address] = max(self.start, timestamp(config["sender_since"][address]))
         self.live = asyncio.Queue(maxsize=512)

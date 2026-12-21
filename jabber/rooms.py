@@ -215,7 +215,7 @@ class Room:
                 if event is None or self.lost or (original is not None and original != members):
                     return
                 original = members
-                if event["sender"] not in members:
+                if event["sender"] not in members or event["sender"] not in self.receiver.verified:
                     return
                 result = await self.post("inbound", dict(data, **event))
                 if result.get("status") not in ("accepted", "duplicate"):
@@ -234,7 +234,7 @@ class Room:
     async def run(self):
         try:
             await self.verify_room()
-            nickname = "Jarvis-" + hashlib.sha256(self.receiver.account.encode()).hexdigest()[:10]
+            nickname = "Assistant-" + hashlib.sha256(self.receiver.account.encode()).hexdigest()[:10]
             presence = self.xmpp.make_presence(pto=self.room + "/" + nickname)
             ET.SubElement(ET.SubElement(presence.xml, MUC + "x"), MUC + "history", maxstanzas="0")
             presence.send()
