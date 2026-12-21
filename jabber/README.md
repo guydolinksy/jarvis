@@ -3,24 +3,50 @@
 The connector sends messages only from a dedicated service account configured in
 Settings. Never configure a personal account. Cisco routing can change
 when another client signs in. Alfred handles personal history imports locally.
-Run exactly one replica with Recreate. One persistent XMPP session handles
-explicit sends and optional inbound chats for the dedicated account. The service
-refreshes settings every 15 seconds and reconnects after disconnect or changes.
-It does not log in as a person, start agents or automatically answer messages.
+Run exactly one replica with Recreate. In admin settings, add a separate
+configuration for each dedicated account. Several accounts can use the same
+Cisco server. Each has its own XMPP session, credentials, directory bindings,
+room workers, archive cursor and send permissions.
+It does not log in as a person or start agents. The only automatic DM reply
+is the configured error for an unmatched walk-in.
+
+## Account selection
+
+Every 15 seconds the connector reads `GET /api/v1/internal/jabber/configs`
+with its configuration bearer. Each saved entry supplies a stable opaque
+`config_id` and an admin settings revision. Saving an account activates sending and receiving.
+Changed entries reconnect independently. Removing an account stops its session.
+If discovery fails, sessions close until a valid list is available.
+
+Each account uses a separate HTTP client with `X-Jarvis-Config-Id` on
+settings, identity publication, room discovery, inbound and cursor requests.
+Those operations use the route revision from settings or identity publication.
+The native Cisco instance remains the host. The backend supplies the same
+header on every MCP request, including invitations and explicit sends.
+Missing, duplicate, malformed or unknown IDs are rejected. The connector
+does not select an account by host or fall back to another session.
 
 ## Deployment
 
-Build the Jabber image from this directory and enable `jabber.enabled`.
+Build from the repository root with `docker build -f jabber/Dockerfile .`
+to include `common/`. Enable `jabber.enabled` in Helm.
 In Kubernetes, ingress terminates public HTTPS. Internal API calls use
 private Kubernetes Service DNS over HTTP by default. The connector requires
 no service certificate or manual HTTP opt-in.
 
-Helm and Compose supply the following settings.
+Supply these settings in Helm or Compose.
 
 - `JARVIS_URL` is the internal backend API origin.
   Both HTTP and HTTPS are accepted directly. Paths, credentials, queries,
   fragments and wildcards are rejected.
-- `JABBER_SEARCH_JID` names the trusted XMPP directory service domain, such as `search.example.org`.
+- Optional `JARVIS_CA_FILE` points to a readable PEM file mounted by the
+  parent chart. Include one or more private CA or self-signed certificates
+  for the site. Both XMPP TLS modes and backend HTTPS trust these in
+  addition to system roots and still verify hostnames. Leave the variable
+  unset for system trust alone. An unreadable or invalid bundle prevents
+  startup. Restart the connector after replacing the bundle.
+- `MONGO_URL` is a MongoDB URI supplied through a Secret. Grant only
+  `find` on `jarvis.connector_credentials`.
 - `JABBER_CONFIG_TOKEN` authenticates the service to the internal configuration API.
 - `JABBER_MCP_TOKEN` authenticates the backend proxy to this service.
 
@@ -28,13 +54,25 @@ Use distinct random ASCII tokens of at least 32 characters without whitespace.
 Supply them through a Secret shared with the backend. Keep credentials out of
 model context, logs and Helm values. Redirects are disabled. For an explicitly
 configured HTTPS API, certificate verification remains enabled and
-`SSL_CERT_FILE` can supply a private CA bundle.
+`SSL_CERT_FILE` can supply additional roots for the backend alone.
 
 Restrict TCP 8000 to the backend. Use TCP readiness and no public
 ingress for Jabber. The backend uses the deployment-provided `JABBER_MCP_URL`
 ending in `/mcp` and checks administrator privileges before proxying requests.
-Limit egress to DNS, the configured backend API and approved XMPP hosts.
-The backend checks `JABBER_HOSTS` before returning credentials.
+Limit egress to DNS, MongoDB, the backend API and approved XMPP hosts.
+Enter each server’s fully qualified DNS name in admin settings.
+The connector resolves the DNS name before each connection, rejects unsafe
+answers including loopback, link-local and metadata addresses, and connects
+to the first validated address. Private LAN addresses are supported.
+The service JID remains the XMPP identity for certificate verification.
+
+After every settings or identities response, the connector looks up the
+dedicated account by `_id = credential_id` in `jarvis.connector_credentials`.
+The shared `open_credential` helper decrypts the password using the Jabber
+configuration token, platform and credential ID. Keep the global encryption
+key on the backend. A missing or invalid credential or database failure
+denies the send or ends the session on refresh. There is no cached fallback.
+Rotate the configuration token together with the backend projection.
 
 ## Cisco transport
 
@@ -55,7 +93,9 @@ Unencrypted connections can expose messages and credentials on the network.
 ## Local Compose
 
 Open the app at `/` and Chat at `/chat` on the configured gateway.
-Compose supplies the private gateway origin.
+Compose supplies the private gateway origin. The connector polls the backend
+every 15 seconds. It makes no XMPP connection until an administrator saves
+an account in Jabber settings.
 
 ## Send contract
 
@@ -66,41 +106,74 @@ It takes a bare Jabber address in `recipient`, a nonblank string in `text` and
 an optional `thread` that defaults to `onboarding`.
 
 Each explicit call fetches `GET /api/v1/internal/jabber` with the configuration
-token. The backend returns the enabled service account's `jid`, `host`, `password`,
-`enabled` and `allowed_recipients`. An empty list denies all sends. Only exact
+token. The backend returns the selected service account's `jid`, `host`, `credential_id`,
+and `allowed_recipients`. An empty list denies all sends. Only exact
 bare JIDs after XMPP normalization are accepted. The service checks the bound
 identity and configured transport before submitting one chat stanza. Submission does
 not confirm delivery. Never replay a send automatically.
 
 The backend also calls the private `send_onboarding_email` tool with
-`email`, `text`, `instance` and `account`. It works with receiving disabled.
+`email`, `text`, `skills`, `instance` and `account`. The required `skills` array
+contains ordered objects with string fields `name` and `message`. Jabber sends
+the raw cohort text followed by one plain `name - message` line per skill
+in the supplied order. Line breaks within skill fields become spaces.
+Use an empty array for text alone or blank text for skills alone. If both
+are empty, the tool returns `failure` without sending. Jabber adds no URL,
+suggested connections, bullets or actions.
 The connector checks the configured Cisco host and bound service JID,
 looks up the email again and checks the current recipient allowlist.
 No prior direct message, user session or Chat account is required.
 
+For onboarding, the MCP tool returns `success` as soon as Slixmpp's
+`message.send()` returns normally, even if the stanza is still queued
+locally. The connector waits for neither server nor recipient acknowledgment.
+A missing or ambiguous recipient, denied send, or immediate send exception
+returns `failure`. A later disconnect or bounce can prevent delivery after
+success. Never retry automatically. The backend associates each result with
+the current Jabber invitation job.
+
 ## Directory requirements
 
-Set `workloads.jabber.env.JABBER_SEARCH_JID` to a trusted XEP-0055 service
-that accepts legacy email queries over the existing TLS session. It must
-return complete results with administrator-verified, unique primary mail
-and bare JIDs. Never use a public search service or editable profile data.
-The service receives verified addresses from the organization’s directory. Missing
-configuration, plaintext, unsupported searches or ambiguous results prevent
+In Jabber admin settings, set `search_jid` to the trusted XEP-0055 service
+domain, such as `search.example.org`, without a username or resource.
+Changing or clearing the domain reconnects Jabber on the next settings
+refresh and rebuilds the identity snapshot. No deployment restart is needed.
+The service must accept legacy email queries over the existing TLS session. It must
+return complete results with unique primary mail and bare JIDs. Restrict
+who can set account email addresses. A user who can assign another person's
+email to their XMPP or OIDC account could impersonate that person during
+initial matching. No email verification flag or custom claim is required.
+Missing configuration, plaintext, unsupported searches or ambiguous results prevent
 identity-based routing and invitations. Data-form-only services need an adapter.
 
 At connection and every minute, the connector reads `directory` entries
 (`uid`, `email`) from the internal settings response. It accepts only one
-exact case-insensitive email result in the service account domain. Duplicate
+matching XMPP account in the service account domain for exactly one current
+LDAP user in the organization. Both email values are trimmed and casefolded.
+The backend supplies an opaque UID derived from the organization and
+normalized email using the shared `ldap_uid` function. A change to the
+normalized address creates a new identity. Changing the sign-in provider
+alone leaves the UID unchanged. Duplicate
 UIDs, emails and JIDs are excluded. It posts the full set of `uid` and
 `member_id` pairs with revision, instance and account to
 `/api/v1/internal/jabber/identities` and uses the returned settings.
-This includes room members even if they never sent a direct message.
+Verified first direct messages can also reach the backend before publication.
+Jabber rejects changes of UID for an accepted instance and bare JID during
+the configuration worker’s lifetime, including after reconnects. The backend must enforce
+this binding durably and reject conflicts on publication.
+
+A changed email must never silently transfer a bare JID to the new identity.
+Reusing an email address within the organization produces the same UID and
+can give a new mailbox owner access to the previous user's identity. Avoid
+recycling addresses and review conflicting bindings before enabling access.
+
+Directory matching includes room members who have never sent a direct message.
 Only verified senders can forward messages. Full room affiliations still
 go to the backend for membership and eligibility checks.
 
 ## Invited group chats
 
-In Settings, open Jabber, enable receiving and enter the exact trusted
+In Settings, open Jabber and enter the exact trusted
 Cisco XMPP room service domains. The backend stores `muc_domains` as an array of
 strings in MongoDB. Use domains dedicated to rooms. Subdomains require their
 own entries. An empty or missing list disables all group joins.
@@ -111,7 +184,7 @@ the service. Removed domains cannot rejoin from saved channels or invitations.
 No Helm update or deployment restart is required.
 
 The connector rejects outbound onboarding to those domains. The backend can
-request a direct onboarding send even with receiving disabled. An invitation
+request a direct onboarding send. An invitation
 authorizes routing only. Personal imports still use Alfred.
 
 The dedicated account accepts server-mediated XEP-0045 invitations from
@@ -132,7 +205,15 @@ one logical `/inbound` event with the Cisco instance, actual room, sender,
 membership including the service account, UTC receipt time, text, optional thread and
 stable ID. Transient retries reuse the ID and stop if membership changes.
 
-The backend applies each member's preference at discovery. Opt-out starts a new
+Set `REQUIRE_OPT_IN_CHANNELS` to a JSON array of bare room JIDs, for example
+`["town-square@conference.example.org","social@conference.example.org"]`.
+The default is `[]`. Use the full room address without a nickname or resource.
+The connector reads the list at startup and compares normalized bare JIDs
+across all configured accounts. Invalid lists prevent startup.
+
+Only group `/channels` requests include `require_opt_in`. Listed rooms send
+`true` and start inactive for each new member until they opt in. Other rooms
+send `false` and follow the member's usual preference. Opt-out starts a new
 room active by default. Opt-in starts it inactive. Later policy changes leave
 saved choices intact. In Settings, users can search chats, toggle one or
 select several and use Enable all or Disable all. Direct chats are separate.
@@ -145,25 +226,38 @@ alone creates no Chat conversation and routing sends no reply to Cisco.
 
 ## Receiving direct chats
 
-Receiving defaults to off. Choose a monitored group or leave `group_id`
-empty to require a unique eligible group. The backend checks membership freshness
-and returns `allowed_senders` and activation times for verified direct routes.
-The connector checks each sender against its directory snapshot as well.
-The outbound `allowed_recipients` list does not authorize incoming messages.
+Each connected account announces presence and
+receives direct messages even with no known senders or configured rooms.
+The connector excludes room traffic, echoes, other domains and messages
+addressed to other accounts. The outbound allowlist does not authorize DMs.
 
-With receiving enabled and eligible senders present, the service announces
-presence and processes live direct chats. The direct-message path skips room traffic, echoes,
-unknown senders and messages addressed to other accounts.
+Known senders use their verified directory email. For a new sender, the
+trusted XEP-0055 service must also support a legacy `nick` query using the
+JID localpart. Its single result must contain the exact sender bare JID and
+a primary email. A second search by that email must return only the same
+JID. The connector never infers an email from the JID or message. Ambiguous
+matches and unsupported searches cannot establish a walk-in identity.
+
+The backend checks bindings and records verified DMs before LibreChat is
+ready. For a new walk-in it starts onboarding with the matching cohort
+of lowest priority number. Direct verification grants no room
+access. Invited users can reply before their LibreChat account is bound.
+
+If no cohort matches, the first accepted direct message response can include
+`walk_in_error`. The receiving account submits the nonblank text unchanged
+to the verified sender in that DM before advancing the archive cursor.
+Duplicates and rooms produce no reply. An uncertain send is never retried.
 
 Where XEP-0313 is available, the service reads its own archive on connection
-and every minute. It requires a server delay timestamp within both activation
-windows. Delayed live messages also respect those cutoffs. A live message
-without a delay is treated as current. Without archive support, messages lost
-during downtime or buffer overflow cannot be recovered by this connector.
+and every minute. Archived messages require a server delay timestamp.
+Delayed messages respect the receiving start and the backend's sender
+cutoff, which accounts for earlier invitations. Unknown senders use the
+receiving start. Live messages without a delay use UTC receipt time.
+Without archive support, downtime or buffer overflow can lose messages.
 
 The connector forwards the original thread (or null) and text to the backend.
 The backend keeps separate Chat history for each channel, even when the
-same OIDC user owns several channels. A new channel starts with fresh context
+same LDAP user owns several channels. A new channel starts with fresh context
 unless it has an explicit onboarding mapping. The backend never copies history
 from another channel just because the owner matches.
 
@@ -181,7 +275,7 @@ rechecks authorization before accepting a message from a verified sender.
 
 - If the channel already has a mapping, the backend uses it. This preserves replies
   to explicitly mapped onboarding conversations.
-- On the first authorized message in an unmapped channel, the backend creates
+- Once the owner is ready, the first authorized message in an unmapped channel creates
   a new Chat conversation for that owner and persists the mapping once.
   A deterministic conversation ID and unique mapping keep concurrent first
   deliveries, retries and restarts on the same chat.
@@ -194,7 +288,7 @@ discovering a channel later does not exclude its first eligible message.
 Both POST routes below use the configured API origin and config bearer under
 `/api/v1/internal/jabber`.
 
-- `/inbound` receives revision, instance, channel_type D, channel_id, both members, sender, message_id, text and thread. The backend
+- `/inbound` receives revision, instance, channel_type D, channel_id, both members, sender, verified_email, UTC occurred_at, message_id, text and thread. The backend
   acknowledges accepted or duplicate messages. IDs hash the account, sender
   and service stanza ID or archive UID. Live messages lacking that ID use
   origin or message ID, then a five-second text and thread bucket. Without a

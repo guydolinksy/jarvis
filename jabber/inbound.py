@@ -3,12 +3,14 @@ import asyncio
 import hashlib
 import json
 import time
-from datetime import datetime
+from datetime import datetime, timezone
 
 import httpx
 from slixmpp import JID
 from slixmpp.jid import InvalidJID
 from slixmpp.exceptions import IqError, IqTimeout
+
+from directory import discover
 
 CLIENT = "{jabber:client}"
 MAM = "{urn:xmpp:mam:2}"
@@ -25,9 +27,12 @@ def timestamp(value):
 
 
 class Receiver:
-    def __init__(self, api, config, account, xmpp):
+    def __init__(self, api, config, account, xmpp, can_reply):
         self.api = api
+        self.can_reply = can_reply
         self.account = account
+        self.config = config
+        self.domain = JID(account).domain
         self.instance = config["instance"]
         if self.instance != config["host"].lower():
             raise ValueError()
@@ -37,16 +42,16 @@ class Receiver:
         self.start = timestamp(config["receive_since"])
         self.verified = config["verified"]
         # Reject ambiguous or noncanonical configuration before reading any chats.
-        self.allowed = {}
+        self.sender_since = {}
         senders = config["allowed_senders"]
         if not isinstance(senders, list):
             raise ValueError()
         for address in senders:
             jid = JID(address)
             if (not jid.user or jid.bare != address or address == account
-                    or address not in self.verified or address in self.allowed):
+                    or address not in self.verified or address in self.sender_since):
                 raise ValueError()
-            self.allowed[address] = max(self.start, timestamp(config["sender_since"][address]))
+            self.sender_since[address] = max(self.start, timestamp(config["sender_since"][address]))
         self.live = asyncio.Queue(maxsize=512)
         self.overflow = asyncio.Event()
 
@@ -58,14 +63,19 @@ class Receiver:
                for child in msg):
             return
         try:
-            sender = JID(msg.attrib["from"]).bare
-            if (sender == self.account or sender not in self.allowed
+            peer = JID(msg.attrib["from"])
+            sender = peer.bare
+            if (not peer.user or len(sender) > 512 or peer.domain != self.domain
+                    or peer.domain in self.config["muc_domains"] or sender == self.account
                     or JID(msg.attrib["to"]).bare != self.account):
                 return
             delay = (forwarded if forwarded is not None else msg).find(DELAY)
-            if forwarded is not None or delay is not None:
-                if delay is None or timestamp(delay.get("stamp")) < self.allowed[sender]:
-                    return
+            if forwarded is not None and delay is None:
+                return
+            occurred = (timestamp(delay.get("stamp")).astimezone(timezone.utc)
+                        if delay is not None else datetime.now(timezone.utc))
+            if occurred < self.sender_since.get(sender, self.start):
+                return
         except (InvalidJID, KeyError, ValueError, TypeError, OverflowError):
             return
         body = msg.findtext(CLIENT + "body", "")
@@ -87,7 +97,7 @@ class Receiver:
         digest = hashlib.sha256(json.dumps(identity).encode()).hexdigest()
         return dict(revision=self.revision, instance=self.instance, channel_type="D",
                     channel_id=sender, sender=sender, members=[self.account, sender],
-                    message_id=digest, text=body, thread=thread)
+                    message_id=digest, text=body, thread=thread, occurred_at=occurred.isoformat())
 
     def receive(self, stanza):
         item = self.parse(stanza.xml)
@@ -97,6 +107,34 @@ class Receiver:
             except asyncio.QueueFull:
                 self.overflow.set()
 
+    async def deliver(self, item):
+        sender = item["sender"]
+        if sender in self.verified:
+            item["verified_email"] = self.verified[sender][1]
+        else:
+            try:
+                email = await discover(self.xmpp, self.config, sender)
+            except IqError as exc:
+                if exc.iq["error"]["type"] == "wait":
+                    raise
+                return
+            if not email:
+                return
+            item["verified_email"] = email
+        reply = await self.post("inbound", item)
+        if (not isinstance(reply, str) or not reply.strip() or len(reply) > 4000
+                or item["channel_type"] != "D" or item["channel_id"] != sender
+                or item["members"] != [self.account, sender] or not self.can_reply()):
+            return
+        # The accepted DM authorizes only this reply. Keep it outside HTTP retries.
+        try:
+            message = self.xmpp.make_message(mto=sender, mbody=reply, mtype="chat")
+            if item["thread"]:
+                message["thread"] = item["thread"]
+            message.send()
+        except Exception:
+            print("Jabber walk-in reply unconfirmed. No retry.", flush=True)
+
     async def post(self, route, data):
         delay = 1
         while True:
@@ -105,8 +143,12 @@ class Receiver:
                 if route == "inbound":
                     if result.status_code in (403, 422):
                         return
-                    if result.status_code == 200 and result.json()["status"] in ("accepted", "duplicate"):
-                        return
+                    if result.status_code == 200:
+                        receipt = result.json()
+                        if receipt["status"] == "accepted":
+                            return receipt.get("walk_in_error")
+                        if receipt["status"] == "duplicate":
+                            return
                 elif result.status_code == 204:
                     return
                 if result.status_code < 500 and result.status_code not in (408, 429):
@@ -150,7 +192,7 @@ class Receiver:
                 return
             for _, item in page:
                 if item:
-                    await self.post("inbound", item)
+                    await self.deliver(item)
             await self.post("cursor", dict(revision=self.revision,
                                            previous=self.cursor, cursor=last))
             self.cursor = last
@@ -176,6 +218,6 @@ class Receiver:
                         item = await self.live.get()
                 except TimeoutError:
                     break
-                await self.post("inbound", item)
+                await self.deliver(item)
                 if asyncio.get_running_loop().time() >= deadline:
                     break

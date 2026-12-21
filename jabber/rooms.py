@@ -2,6 +2,7 @@
 import asyncio
 import hashlib
 import json
+import os
 from datetime import datetime, timezone
 from xml.etree import ElementTree as ET
 
@@ -24,6 +25,24 @@ def address(value):
     if not jid.user or len(jid.bare) > 512:
         raise ValueError()
     return jid
+
+
+def opt_in_rooms():
+    try:
+        values = json.loads(os.getenv("REQUIRE_OPT_IN_CHANNELS", "[]"))
+        if not isinstance(values, list):
+            raise ValueError()
+        rooms = set()
+        for value in values:
+            if not isinstance(value, str) or value != value.strip() or "/" in value:
+                raise ValueError()
+            rooms.add(address(value).bare)
+        return frozenset(rooms)
+    except (InvalidJID, ValueError, TypeError):
+        raise SystemExit("REQUIRE_OPT_IN_CHANNELS must be a JSON array of bare room JIDs") from None
+
+
+OPT_IN_ROOMS = opt_in_rooms()
 
 
 class Rooms:
@@ -194,6 +213,8 @@ class Room:
         return sorted(members)
 
     async def post(self, route, data):
+        if route == "channels":
+            data = dict(data, require_opt_in=self.room in OPT_IN_ROOMS)
         response = await self.receiver.api.post(ROOT + route, json=data)
         if response.status_code == 409:
             self.manager.refresh_config.set()

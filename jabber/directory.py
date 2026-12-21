@@ -1,42 +1,41 @@
-"""Resolve verified directory mail through a trusted XEP-0055 search service."""
+"""Resolve LDAP directory mail through a trusted XEP-0055 search service."""
 import asyncio
-import os
 import re
 from collections import Counter
 from xml.etree import ElementTree as ET
 
+from jarvis_common.codec import normalize_email
 from slixmpp import JID
 from slixmpp.jid import InvalidJID
 
 SEARCH = "{jabber:iq:search}"
-SERVICE = os.getenv("JABBER_SEARCH_JID", "")
 
 
 def mail(value):
-    if not isinstance(value, str) or not re.fullmatch(r"[^@\s*]+@[^@\s*]+", value):
+    value = normalize_email(value)
+    if not re.fullmatch(r"[^@\s*\x00-\x1f\x7f]+@[^@\s*\x00-\x1f\x7f]+", value):
         return None
-    return value.casefold()
+    return value
 
 
-async def lookup(xmpp, config, email):
-    if not SERVICE or not email or config["xmpp_transport"] == "plaintext":
+async def search(xmpp, config, field, value):
+    service = config["search_jid"]
+    if not service or not value or config["xmpp_transport"] == "plaintext":
         return None
-    service = JID(SERVICE)
-    if service.user or service.resource or service.domain != SERVICE:
-        raise ValueError()
-    iq = xmpp.make_iq_set(ito=SERVICE)
+    iq = xmpp.make_iq_set(ito=service)
     query = ET.SubElement(iq.xml, SEARCH + "query")
-    ET.SubElement(query, SEARCH + "email").text = email
+    ET.SubElement(query, SEARCH + field).text = value
     reply = await iq.send(timeout=8)
     queries = reply.xml.findall(SEARCH + "query")
-    if reply.xml.get("from") != SERVICE or len(queries) != 1:
+    if reply.xml.get("from") != service or len(queries) != 1:
         raise ValueError()
     # Only accept complete, single-row legacy results. Never pick a first match.
     rows = list(queries[0])
     if len(rows) != 1 or rows[0].tag != SEARCH + "item":
         return None
     fields = rows[0].findall(SEARCH + "email")
-    if len(fields) != 1 or mail(fields[0].text) != email:
+    email = mail(fields[0].text) if len(fields) == 1 else None
+    if not email:
         return None
     try:
         jid = JID(rows[0].attrib["jid"])
@@ -44,9 +43,31 @@ async def lookup(xmpp, config, email):
         if (not jid.user or jid.resource or jid.domain != account.domain
                 or jid.bare == account.bare or jid.domain in config["muc_domains"]):
             return None
-        return jid.bare
+        return jid.bare, email
     except (InvalidJID, KeyError):
         return None
+
+
+async def lookup(xmpp, config, email):
+    row = await search(xmpp, config, "email", email)
+    return row[0] if row and row[1] == email else None
+
+
+async def discover(xmpp, config, sender):
+    # The localpart is a search key only. Require both directions to agree.
+    local = JID(sender).user
+    if not local or "*" in local:
+        return None
+    row = await search(xmpp, config, "nick", local)
+    if not row or row[0] != sender:
+        return None
+    email = row[1]
+    # A known email excluded by snapshot validation cannot become a walk-in.
+    if any(mail(person["email"]) == email for person in config["directory"]):
+        return None
+    if await lookup(xmpp, config, email) == sender:
+        return email
+    return None
 
 
 async def resolve(xmpp, config):
