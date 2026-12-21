@@ -123,7 +123,7 @@ export async function groups({api, mount, run}) {
     run(async () => {
       await api('onboarding/direct', 'POST', {uid: person.value, preset_id: defaults.value});
       await groups({api, mount, run});
-      return 'Onboarding queued. The user must sign in to LibreChat to receive the chat.';
+      return 'Onboarding queued. The user can sign in to Chat to view the welcome conversation.';
     }, onboard);
   };
   list.append(action('Refresh discovery', button => run(() => groups({api, mount, run}), button)),
@@ -182,7 +182,7 @@ function connectionForm(row, context) {
     run(async () => {
       await api(url, 'PUT', {config: values, credentials});
       await connections(context);
-      return label + ' connected. Start mining here or return to LibreChat.';
+      return label + ' connected. Start mining here or return to Chat.';
     }, save);
   };
   if (configured) {
@@ -222,7 +222,7 @@ export async function connections(context) {
   }
   for (const item of onboarding) {
     const card = node('article');
-    card.append(node('h2', 'Welcome to Jarvis'), node('p', 'Onboarding · ' + item.status));
+    card.append(node('h2', 'Welcome'), node('p', 'Onboarding · ' + item.status));
     if (item.conversation_url && URL.canParse(item.conversation_url)) {
       const url = new URL(item.conversation_url);
       const webLink = url.protocol === 'http:' || url.protocol === 'https:';
@@ -243,7 +243,7 @@ function alfredCard(configured, {api, run}) {
   const card = node('article');
   function draw(token) {
     card.replaceChildren(node('h2', 'Jabber via Alfred'),
-      node('p', 'Alfred imports chats from your device. Jarvis never signs in to your Jabber account.'),
+      node('p', 'Alfred imports chats from your device. The server never signs in to your Jabber account.'),
       node('p', configured ? 'Upload token configured.' : 'No upload token configured.'));
     if (token) {
       const reveal = node('div');
@@ -275,13 +275,13 @@ function alfredCard(configured, {api, run}) {
 
 const services = {
   jabber: {name: 'Cisco Jabber', fields: {jid: 'Service Jabber ID without resource', host: 'Approved XMPP hostname'}},
-  slack: {name: 'Slack', fields: {team_id: 'Workspace ID', user_id: 'Jarvis service user ID'}},
-  mattermost: {name: 'Mattermost', fields: {base_url: 'Approved Mattermost server URL', user_id: 'Jarvis service user ID'}}
+  slack: {name: 'Slack', fields: {team_id: 'Workspace ID', user_id: 'Service account user ID'}},
+  mattermost: {name: 'Mattermost', fields: {base_url: 'Approved Mattermost server URL', user_id: 'Service account user ID'}}
 };
 
 export async function serviceSettings(panel, {api, run}) {
   panel.replaceChildren(node('h2', 'Messaging services'),
-    node('p', 'Connect dedicated Jarvis accounts that use the same identity provider as Jarvis. Replies in linked onboarding channels continue the onboarding chat. Each eligible member gets separate history per channel. Inviting Jarvis enables routing only. Personal imports require a separate connection.'));
+    node('p', 'Connect a dedicated service account for each service. Each connector verifies senders and finds onboarding recipients even if they have never contacted the assistant. Replies in linked onboarding channels continue the onboarding chat. Each eligible member gets separate history per channel. Inviting the assistant enables routing only. Personal imports require a separate connection.'));
   for (const [platform, service] of Object.entries(services)) {
     const details = node('details', undefined, 'service');
     const summary = node('summary', service.name);
@@ -323,10 +323,6 @@ function serviceForm(platform, service, config, {api, run, load}) {
   requireSecret();
   const enabled = toggle(form, 'Enable the ' + service.name + ' service', config.enabled === true);
   const receive = toggle(form, 'Receive direct messages and invited chats', config.receive_enabled === true);
-  const claim = field(form, 'Signed OIDC claim for the platform user ID (optional)', config.identity_claim || '');
-  claim.required = false;
-  claim.placeholder = 'Use SCIM ims';
-  form.append(node('p', 'Use a stable identifier scoped to this service. Leave the claim blank to use the directory’s SCIM instant messaging identifiers.'));
   let recipients, mucDomains;
   function validateRecipients() {
     recipients.required = enabled.checked && !receive.checked;
@@ -354,8 +350,7 @@ function serviceForm(platform, service, config, {api, run, load}) {
   form.onsubmit = event => {
     event.preventDefault();
     if (controls.disabled) return;
-    const data = {enabled: enabled.checked, receive_enabled: receive.checked,
-      identity_claim: claim.value.trim()};
+    const data = {enabled: enabled.checked, receive_enabled: receive.checked};
     for (const [key, input] of identity) data[key] = input.value.trim();
     if (jabber) {
       data.muc_domains = [...new Set(mucDomains.value.toLowerCase().split(/[,\s]+/).filter(Boolean))];

@@ -57,7 +57,7 @@ export function library({api, mount, run}) {
         loaded = false;
         if (error.status === 401) {
           if (personal) throw error;
-          // Catalog credentials may expire before the Jarvis session.
+          // Catalog credentials may expire before the browser session.
           state.textContent = 'Checking your session…';
           try {
             await api('me');
@@ -73,7 +73,7 @@ export function library({api, mount, run}) {
         }
         if (error.status === 404) state.textContent = 'This resource is no longer available. Refresh the list.';
         else if (!personal && [403, 503].includes(error.status)) {
-          state.textContent = 'Jarvis could not verify access to the library. Refresh to try again or open My copies.';
+          state.textContent = 'Could not verify library access. Refresh to try again or open My copies.';
         } else state.textContent = 'Could not confirm the request. Refresh or check My copies before trying again.';
       }
     }, panel);

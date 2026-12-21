@@ -3,13 +3,14 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Jarvis | Management</title>
+<title>Management</title>
+<link rel="icon" type="image/svg+xml" href="/branding/favicon.svg">
 <link rel="stylesheet" href="/style.css">
 <script type="module" src="/app.js"></script>
 </head>
 <body>
 <aside>
-<strong class="brand"><svg width="34" height="34" viewBox="0 0 36 36" aria-hidden="true"><path fill="#67e8c3" d="M4 4h12v12H4zm16 0h12v19L19 35H5V23h15z"/></svg>Jarvis</strong>
+<strong class="brand"><img src="/branding/logo.svg" width="34" height="34" alt=""><span id="siteName">Assistant</span></strong>
 <nav aria-label="Management" hidden>
 <a href="#overview" data-admin>Overview</a>
 <a href="#search">Search</a>
@@ -28,19 +29,29 @@
 <div id="view"></div>
 </main>
 <template id="login">
-<section><h2>Welcome to Jarvis</h2><p>Use your organization account to continue.</p><a class="button" href="/api/v1/auth/login">Sign in with SSO →</a></section>
+<section><h2>Welcome</h2><p>Use your organization account to continue.</p><a class="button" href="/api/v1/auth/login">Sign in with SSO →</a></section>
 </template>
 <template id="overview">
 <div class="line"><span id="updated"></span><button id="refresh">Refresh</button></div>
 <section id="directory">
 <div class="line"><h2>Users</h2><input type="search" aria-label="Search users" placeholder="Search users"></div>
 <fieldset aria-label="Filter users"></fieldset>
-<small>Active users had activity in the last 7 days. Invited users have never been active. Walk-ins contacted Jarvis without a configured group and may also appear in other counts.</small>
+<small>Active users had activity in the last 7 days. Invited users have never been active. Walk-ins contacted the assistant without a configured group and may also appear in other counts.</small>
 <p role="status" id="userCount"></p>
 <table><thead><tr><th><input type="checkbox" aria-label="Select everyone on this page"></th><th>Name</th><th>Last activity</th><th aria-label="Actions"></th></tr></thead><tbody></tbody></table>
 <div class="actions" id="paging"><button class="secondary">Previous</button><button class="secondary">Next</button></div>
 <div class="actions chatBar" hidden><strong></strong><button class="secondary">Clear</button><button>Onboard again</button></div>
 <div id="outcomes" role="status" tabindex="-1"></div>
+<dialog id="deleteUser" aria-labelledby="deleteHeading" aria-describedby="deleteScope">
+<form>
+<h2 id="deleteHeading">Permanently delete this user?</h2>
+<p><strong id="deleteName"></strong><small id="deleteId"></small></p>
+<p id="deleteScope">This revokes sessions and permanently removes the user’s personal data, including Chat history, saved credentials, jobs and search records. This cannot be undone.</p>
+<p>Shared records, other users’ data and external directory, messaging and LiteLLM accounts stay intact.</p>
+<label>Type DELETE to confirm<input required pattern="DELETE" autocomplete="off" spellcheck="false" autocapitalize="characters"></label>
+<div class="actions"><button type="button" class="secondary" autofocus>Cancel</button><button type="submit" class="danger" disabled>Delete permanently</button></div>
+</form>
+</dialog>
 </section>
 <div class="metrics"></div>
 <section><h2>Indexing queue</h2><p id="queue"></p><a href="#search">Search authorized records →</a></section>
@@ -82,10 +93,10 @@
 <section id="chatSettings">
 <fieldset>
 <div class="actions"><h2>Group chats</h2><button id="refreshChats" class="secondary">Refresh</button></div>
-<p>Enable a group chat to have its messages trigger your agent in your own LibreChat conversation. Answers stay in LibreChat. Your choices affect only you, and personal imports are separate.</p>
+<p>Enable a group chat to have its messages trigger your agent in a private conversation. Answers stay in Chat. Your choices affect only you, and personal imports are separate.</p>
 <p role="status"></p>
 <div id="chatChoices" hidden>
-<label>When Jarvis discovers a group chat
+<label>When a new group chat is discovered
 <select><option value="opt_out">Opt out · Enable new chats by default</option>
 <option value="opt_in">Opt in · Keep new chats disabled</option></select>
 <small>Changing this default leaves every discovered chat unchanged.</small></label>
@@ -101,19 +112,19 @@
 </fieldset>
 </section>
 <article>
-<label>Your Jarvis user ID<input id="ownUserId" readonly autocomplete="off" spellcheck="false"></label>
+<label>Your user ID<input id="ownUserId" readonly autocomplete="off" spellcheck="false"></label>
 <button type="button" id="copyUserId" class="secondary">Copy user ID</button>
 <small id="copyResult" role="status"></small>
 </article>
 <form id="promptForm">
 <h2>Personal system prompt</h2>
-<p>New channel chats start with these instructions and a fresh history. Existing chats and your welcome chat stay unchanged. Jarvis safety instructions still apply.</p>
+<p>New channel chats start with these instructions and a fresh history. Existing chats and your welcome chat stay unchanged. Safety instructions still apply.</p>
 <label>Instructions for new chats<textarea name="system_prompt" rows="6" maxlength="16000" autocomplete="off" spellcheck="false" aria-describedby="promptHelp"></textarea></label>
 <p id="promptHelp">Up to 16,000 characters. Leave this blank and save to use the original prompt copied at onboarding. Keep passwords and API keys out of your instructions.</p>
 <button>Save prompt</button>
 </form>
 <form id="keyForm"><h2>Personal LiteLLM API key</h2>
-<p>New channel chats belong to your LibreChat account. Each chat uses your personal LiteLLM credential after it syncs with LibreChat. The key stays out of the conversation.</p>
+<p>Each new channel conversation belongs to your account and uses your personal LiteLLM credential after it syncs with Chat. The key stays out of the conversation.</p>
 <p id="keyState"></p>
 <label>New API key<input type="password" required autocomplete="new-password" name="api_key"></label>
 <button>Save key</button></form>

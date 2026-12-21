@@ -3,6 +3,8 @@
 body {margin:0;background:#f4f6f8;color:#172c39;display:grid;grid-template-columns:240px 1fr;min-height:100vh;font:16px/1.55 system-ui,sans-serif}
 aside {padding:36px 20px;background:#102633;color:white;display:flex;flex-direction:column;gap:48px}
 .brand {display:flex;align-items:center;gap:12px;font-size:26px;letter-spacing:-1px;padding-left:12px}
+.brand img {flex:none;object-fit:contain}
+#siteName {min-width:0;overflow-wrap:anywhere}
 nav {display:grid;gap:6px}
 nav a,footer button {color:#dae4e9;text-decoration:none;padding:11px 14px;border-radius:8px;font-weight:500}
 nav a:hover,footer button:hover {background:#243e4c}
@@ -89,7 +91,7 @@ fieldset.actions {border:0;padding:0;margin:0;min-width:0}
 #directory table {border-collapse:collapse;width:100%;text-align:left;table-layout:fixed;font-size:14px}
 #directory th {color:#516573}
 #directory th:first-child {width:38px}
-#directory th:last-child {width:48px}
+#directory th:last-child {width:100px}
 #directory td,#directory th {padding:8px 4px;border-bottom:1px solid #dce4e9}
 #directory td:nth-child(2) {font-weight:600}
 #directory tbody tr:is(:hover,:focus-within,:has(:checked)) {background:#f0f7f6}
@@ -112,4 +114,18 @@ fieldset.actions {border:0;padding:0;margin:0;min-width:0}
  #directory label {padding:9px}
  #directory table {font-size:13px}
  #directory th:first-child {width:30px}
+}
+.userActions {display:flex;gap:6px}
+.deleteAction {background:#fff0ed;color:#962719}
+.deleteAction:hover {background:#ffded7}
+#deleteUser {max-width:min(480px,94vw);padding:0;border:0;border-radius:14px;color:inherit;overflow-wrap:anywhere}
+#deleteUser::backdrop {background:#10263399}
+#deleteUser form {margin:0;border:0}
+#deleteUser .actions {justify-content:flex-end}
+.danger {background:#ac2c1c}
+.danger:hover {background:#861f12}
+.danger:disabled {cursor:default}
+@media(max-width:480px) {
+ #directory th:last-child {width:52px}
+ .userActions {flex-direction:column}
 }

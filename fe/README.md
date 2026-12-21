@@ -24,11 +24,31 @@ The browser loads GET /api/v1/me using the session cookie. A 401 opens the login
 
 The backend enforces roles and document access. The UI displays only configured flags for existing credentials. New keys and secrets are cleared on submission, including on failure. The browser does not persist credentials in application storage or display API error bodies. Search results and provenance are rendered as text.
 
+## Site branding
+
+The frontend serves three public files under `/branding/`. Override individual files in `/srv/jarvis/branding/` at deployment. Keep the other bundled files in place. No rebuild is needed.
+
+- `site.json` defaults to `{"name":"Assistant","title":"Management"}`. The navigation bar uses `name`. Browser tabs show the current page followed by `title`. Missing or blank values retain neutral defaults.
+- `logo.svg` is the navigation image, displayed at 34 × 34 pixels on a dark background.
+- `favicon.svg` is the browser icon.
+
+Use trusted, self-contained SVG images and public display strings only. The console loads these files from the same origin without delaying sign-in. Reload the page after changing the files.
+
 ## User overview
 
 Search narrows the population before the server counts users. Choose Total, Active (rolling seven days), Inactive (older activity), Invited (never active) or Walk-in (contacted Jarvis without a configured group). Walk-ins can overlap other categories. GET /overview/users takes `q`, `filter`, `offset` and `limit=50`. Search, filter and page changes clear the current page selection. Times use the browser’s local time zone.
 
 Hover over a row or focus its message button to onboard one user again. The button stays visible on touch devices. Select several rows for the floating **Onboard again** action. After confirmation, the browser sends the selected IDs once as `user_ids` to POST /onboarding/again and displays each result, including unmatched users. The backend selects the first enabled matching preset by priority then group ID, preserves personal changes and queues messages for verified direct recipients on administrator-enabled services. A queued result does not confirm delivery.
+
+### Permanent user deletion
+
+In Overview, use the trash button on a single user’s row. Check the name and user ID, type `DELETE` and choose **Delete permanently**. Cancel or Escape closes the dialog without sending a request. There is no bulk delete action. The current administrator’s row has no delete button.
+
+The console sends one `DELETE /overview/users/{uid}` with JSON `{"confirm":"<uid>"}`. The backend authorizes the administrator and rejects self-deletion. HTTP 202 with `status: pending` means cleanup was requested. The refreshed list does not certify completion. The console never retries automatically. Check the account status if the response is uncertain.
+
+Cleanup covers sessions, personal credentials, jobs, Chat data and search records. Other users’ data, shared records and external LDAP, messaging and LiteLLM accounts remain intact.
+
+### First enrollment
 
 The Verified user menu in Group onboarding is for first enrollment. Discovery excludes enrolled users and expired verifications. Refresh after directory sync or sign-in, or use Overview for repeat onboarding.
 
@@ -68,7 +88,7 @@ Verified onboarded users can import Jabber data through Alfred. My connections r
 
 ## Dedicated messaging services
 
-Administrators can expand Cisco Jabber, Slack or Mattermost independently in Settings. Each uses GET, PUT and DELETE /settings/{platform}. Use a dedicated service identity on an instance connected to that provider. Personal connections and Alfred uploads are separate.
+Administrators can expand Cisco Jabber, Slack or Mattermost independently in Settings. Each uses GET, PUT and DELETE /settings/{platform}. Use a dedicated Jarvis account for each service instance. Personal connections and Alfred uploads are separate.
 
 | Service | Instance and identity | Credential |
 | --- | --- | --- |
@@ -80,9 +100,7 @@ Enter a credential on first setup or when changing the service identity or insta
 
 Enable the service and opt in to receiving direct messages and invited chats. Receiving defaults to off. For Jabber, outbound recipients are required only while the service is enabled and receiving is off. Both switches may be off with no recipients.
 
-Leave identity_claim empty for SCIM ims with externalId matching the OIDC subject, or name a signed claim containing the stable platform identifier scoped to the instance. Use a bare Jabber ID, Slack user ID or Mattermost user ID. Email addresses and display names cannot establish ownership.
-
-Jarvis resolves the issuer and subject and checks current membership. Unverified, ambiguous or stale identities cannot be routed. Administrators do not enter per-user mappings.
+Group sync discovers LDAP users and tracks group membership. Each connector verifies incoming senders and group members within its own service instance before forwarding messages. For automatic and repeat onboarding, the connector independently finds the recipient on that instance. Invitations require no previous direct message, active session, personal connection or LibreChat account. Ambiguous or unverified matches are skipped. Administrators do not configure per-user mappings.
 
 ### Group chat choices
 

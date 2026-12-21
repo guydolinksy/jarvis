@@ -1,4 +1,4 @@
-export function userOverview(panel, {api, run, element, signal}) {
+export function userOverview(panel, {api, run, element, signal, adminId}) {
   const find = selector => panel.querySelector(selector);
   const search = find('input[type=search]');
   const filters = find('fieldset');
@@ -50,7 +50,7 @@ export function userOverview(panel, {api, run, element, signal}) {
   function onboard(users) {
     if (sending || !users.length) return;
     const target = users.length === 1 ? users[0].name : users.length + ' users';
-    if (!confirm('Onboard ' + target + ' again? Jarvis will use the first matching enabled group and send messages through all administrator-enabled channels with verified recipients. Personal changes will be kept.')) return;
+    if (!confirm('Onboard ' + target + ' again? The first matching enabled group determines the welcome message. All administrator-enabled channels with verified recipients will receive it. Personal changes will be kept.')) return;
     const refresh = document.querySelector('#refresh');
     refresh.disabled = true;
     sending = true;
@@ -84,6 +84,59 @@ export function userOverview(panel, {api, run, element, signal}) {
     }, again);
   }
 
+  function confirmDeletion(user) {
+    if (sending || !user.id || user.id === adminId || signal.aborted) return;
+    const dialog = find('#deleteUser');
+    const form = dialog.querySelector('form');
+    const input = form.querySelector('input');
+    const submit = form.querySelector('[type=submit]');
+    find('#deleteName').textContent = user.name;
+    find('#deleteId').textContent = 'User ID · ' + user.id;
+    input.value = '';
+    submit.disabled = true;
+    input.oninput = () => { submit.disabled = input.value !== 'DELETE'; };
+    form.querySelector('[type=button]').onclick = () => dialog.close();
+    form.onsubmit = event => {
+      event.preventDefault();
+      if (!dialog.open || sending || input.value !== 'DELETE' || signal.aborted) return;
+      dialog.close();
+      sending = true;
+      sync();
+      outcomes.textContent = 'Requesting permanent deletion…';
+      outcomes.focus();
+      run(async () => {
+        try {
+          const result = await api('overview/users/' + encodeURIComponent(user.id), 'DELETE', {confirm: user.id});
+          if (signal.aborted) return;
+          if (result?.status !== 'pending') throw new Error();
+          outcomes.textContent = 'Deletion requested. Cleanup is pending.';
+          load(0);
+        } catch (error) {
+          if (signal.aborted) return;
+          if (error.status === 401) throw error;
+          const messages = {
+            403: 'You cannot delete this account.',
+            404: 'This user could not be found. Refresh the list.',
+            409: 'The user identity is ambiguous. Resolve the identity before deleting.',
+            422: 'Confirmation failed. Refresh and verify the user ID.',
+            503: 'Cleanup is unavailable. Check the account status before retrying.'
+          };
+          outcomes.textContent = messages[error.status] || 'Could not confirm deletion. Check the account status before retrying.';
+        } finally {
+          sending = false;
+          sync();
+        }
+      }, document.querySelector('#refresh'));
+    };
+    dialog.onclose = () => {
+      form.reset();
+      form.onsubmit = null;
+      find('#deleteName').textContent = '';
+      find('#deleteId').textContent = '';
+    };
+    dialog.showModal();
+  }
+
   function draw({users, counts, total}) {
     for (const [key, value] of counters) value.textContent = counts[key].toLocaleString();
     count.textContent = users.length ? (offset + 1) + '–' + (offset + users.length) + ' of ' + total :
@@ -114,7 +167,19 @@ export function userOverview(panel, {api, run, element, signal}) {
       send.setAttribute('aria-label', send.title);
       send.innerHTML = '<svg aria-hidden="true" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"><path d="M3 4h18v13H9l-6 4zM7 9h10M7 13h6"/></svg>';
       send.onclick = () => onboard([user]);
-      row.insertCell().append(send);
+      const actions = element('div', '');
+      actions.className = 'userActions';
+      actions.append(send);
+      if (user.id !== adminId) {
+        const remove = element('button', '');
+        remove.className = 'deleteAction';
+        remove.title = 'Delete ' + user.name + ' permanently';
+        remove.setAttribute('aria-label', remove.title);
+        remove.innerHTML = '<svg aria-hidden="true" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"><path d="M3 6h18M9 6V3h6v3M6 6l1 15h10l1-15M10 10v7m4-7v7"/></svg>';
+        remove.onclick = () => confirmDeletion(user);
+        actions.append(remove);
+      }
+      row.insertCell().append(actions);
     }
     sync();
   }

@@ -12,6 +12,26 @@ const titles = {
 let user;
 let page;
 let signingOut = false;
+let siteTitle = 'Management';
+
+function updateTitle() {
+  document.title = $('h1').textContent + ' | ' + siteTitle;
+}
+
+async function loadBranding() {
+  try {
+    const response = await fetch('/branding/site.json', {credentials: 'omit', redirect: 'error'});
+    if (!response.ok) return;
+    const site = await response.json();
+    if (typeof site.name === 'string' && site.name.trim()) $('#siteName').textContent = site.name.trim();
+    if (typeof site.title === 'string' && site.title.trim()) {
+      siteTitle = site.title.trim();
+      updateTitle();
+    }
+  } catch {
+    // Keep the neutral defaults when site configuration is unavailable.
+  }
+}
 
 function status(message = '', error = false) {
   $('#status').textContent = message;
@@ -94,7 +114,7 @@ function submit(handler, form = $('form')) {
 async function overview() {
   mount('overview');
   const panel = $('#directory');
-  userOverview(panel, {api, run, element, signal: page.signal});
+  userOverview(panel, {api, run, element, signal: page.signal, adminId: user.id});
   $('#refresh').onclick = render;
   const counts = await api('analytics').catch(error => {
     if (error.status === 401) throw error;
@@ -144,19 +164,19 @@ function settings(config) {
   }, promptForm);
   const keyState = $('#keyState');
   const keyStatus = {
-    pending: 'Waiting for LibreChat to confirm the key.',
-    ready: 'LibreChat reports a saved credential.',
+    pending: 'Waiting for Chat to confirm the key.',
+    ready: 'Chat reports a saved credential.',
     key_required: 'A personal key is required.',
     revoked: 'The key has been revoked.',
-    unavailable: 'LibreChat key status is unavailable.',
+    unavailable: 'Chat key status is unavailable.',
     blocked: 'Key synchronization is blocked.'
   };
-  keyState.textContent = [config.litellm_key_configured ? 'Jarvis has a saved key.' : 'No key saved in Jarvis.',
+  keyState.textContent = [config.litellm_key_configured ? 'A key is saved.' : 'No key saved.',
     keyStatus[config.litellm_status]].filter(Boolean).join(' ');
   submit(async data => {
     await api('settings/litellm', 'PUT', data);
-    keyState.textContent = 'Key saved in Jarvis. Reopen Settings to check LibreChat synchronization.';
-    return 'Key saved in Jarvis.';
+    keyState.textContent = 'Key saved. Reopen Settings to check Chat synchronization.';
+    return 'Key saved.';
   }, $('#keyForm'));
 }
 
@@ -192,7 +212,7 @@ function render() {
   $('#view').replaceChildren();
   $('h1').textContent = titles[name];
   $('h1').focus();
-  document.title = titles[name] + ' | Jarvis';
+  updateTitle();
   status();
   if (!user) {
     mount('login');
@@ -244,4 +264,5 @@ $('#logout').onclick = event => run(async () => {
 }, event.currentTarget);
 window.onhashchange = () => { if (user && !signingOut) render(); };
 window.onpageshow = event => { if (event.persisted) location.reload(); };
+loadBranding();
 start();
