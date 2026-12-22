@@ -34,8 +34,8 @@ Changing the list leaves saved preferences and direct messages unchanged.
 Use distinct random tokens of at least 32 non-whitespace ASCII characters,
 matching the backend. No platform password belongs in environment variables.
 In Jarvis administration, add a separate configuration for each account.
-For each one enter the dedicated username, password and allowlisted
-recipient emails. Use an account whose sign-in name matches
+For each one enter the dedicated username and password.
+Use an account whose sign-in name matches
 its primary work email. Select the Teams Web region in the Teams admin form.
 The default is `emea`. The other options are `amer` and `apac`. Saving a new
 region replaces only that account's session on the next configuration refresh.
@@ -115,7 +115,7 @@ the sender, receives their own result privately. No answer goes to the group.
 The backend routes each result through that member’s primary connection or,
 when none exists, through all eligible onboarding connections.
 A `kind: private` job carries an ID, email, optional native recipient and
-plain answer. Teams checks the allowlist and published binding, resolves the
+plain answer. Teams checks the published binding, resolves the
 email in both directions and requires any supplied MRI to match. A supplied `channel_id` pins the existing DM and forbids creating a replacement.
 An unbound onboarding-route job may open a unique two-person chat. Teams
 rechecks the roster and scoped settings before sending.
@@ -150,7 +150,8 @@ identity or uncertain write reports `unknown`. The connector never retries a
 claimed send or lost callback.
 
 The private MCP endpoint accepts one bearer-authenticated POST without Origin.
-`send_teams_message(recipient, text, thread?)` sends to an allowlisted email.
+`send_teams_message(recipient, text, thread?)` requires a unique Teams work
+email match and rejects the service account itself.
 The optional thread cannot override routing. `send_onboarding_email(email, text,
 instance, account, skills)` additionally checks the directory, instance and service account.
 Both resolve a unique direct chat or create one and recheck its two members.

@@ -345,8 +345,7 @@ random JABBER_MCP_TOKEN and JABBER_CONFIG_TOKEN values of at least 32 characters
 to API and Jabber. Use private HTTP for in-cluster JARVIS_URL and configure XMPP transport on the connector.
 
 Admins create dedicated accounts at `/api/v1/settings/jabber`. Supply a bare
-JID, fully qualified server hostname, password and explicit
-allowed_recipients array of bare JIDs. Changing the host or JID requires
+JID, fully qualified server hostname and password. Changing the host or JID requires
 the password again. The API validates the destination before returning
 the credential ID. The connector checks resolved addresses and verifies TLS.
 
@@ -357,7 +356,7 @@ the domain and includes it in admin and internal configuration. An empty
 value disables directory lookup.
 
 The send_jabber_message tool requires a uniquely linked LibreChat owner,
-a current Jarvis admin session and an approved recipient. Calls submit once
+a current Jarvis admin session and a bare recipient JID. Calls submit once
 with recipient and text (up to 4000 characters). Submission does not establish
 delivery. Never retry an unconfirmed send automatically.
 
@@ -372,8 +371,7 @@ read-only `MONGO_URL` for `connector_credentials`. No personal Teams
 ingestion or account setup tool is exposed.
 
 Administrators manage `/api/v1/settings/teams` using the account endpoints below.
-POST and PUT accept `username` (dedicated work email), `password`, `region`
-and `allowed_recipients` (work email addresses). Omit
+POST and PUT accept `username` (dedicated work email), `password` and `region`. Omit
 the password only when retaining the same account. GET returns
 `configured` and the public fields. The encrypted password is available
 to the connector only through its scoped credential ID.
@@ -395,9 +393,8 @@ advance /cursor per channel only after acknowledgment.
 
 Automatic and repeat invitations use `send_onboarding_email` over private
 MCP. The interactive `send_teams_message` tool requires an active
-administrator session and a unique verified owner. It accepts an allowed
-recipient email and text up to 4,000 characters. The allowlist applies
-to invitations as well. An empty list blocks outbound messages. Inbound
+administrator session and a unique verified owner. It accepts a work
+email and text up to 4,000 characters. Inbound
 automated turns cannot call either send tool.
 
 ## Dedicated Jarvis accounts
@@ -429,15 +426,15 @@ Different accounts can share a native instance.
 Each opaque ID isolates credentials, identity bindings, routes, cursors,
 conversations, invited rooms and invitation jobs. Removing or replacing
 an identity clears its routing state. Jabber and Teams MCP sends accept
-`config_id` and require it when multiple accounts authorize a recipient.
+`config_id` and require it when multiple accounts are available.
 Chat settings identify each room by account and config_id.
 The API stores credentials encrypted, omits secrets on GET and retains an
 omitted secret only for the unchanged service identity.
 
 | Platform | Dedicated account fields | Identity instance | Connector bearer |
 | --- | --- | --- | --- |
-| teams | username, password, region, allowed_recipients | teams | TEAMS_CONFIG_TOKEN |
-| jabber | jid, host, search_jid, password, allowed_recipients | lowercase server host | JABBER_CONFIG_TOKEN |
+| teams | username, password, region | teams | TEAMS_CONFIG_TOKEN |
+| jabber | jid, host, search_jid, password, muc_domains | lowercase server host | JABBER_CONFIG_TOKEN |
 | slack | team_id, user_id, token | exact workspace team_id | WORKER_TOKENS.slack |
 | mattermost | base_url, token | verified admin-entered site | WORKER_TOKENS.mattermost |
 
@@ -894,7 +891,7 @@ in the result. A configuration change still invalidates the unsent invitation.
 Jabber and Teams receive
 `send_onboarding_email` over private MCP with email, text, skills, instance and
 account for independent recipient resolution. Configure `search_jid`
-in Jabber admin settings for trusted XEP-0055 lookup. Its allowlist still applies.
+in Jabber admin settings for trusted XEP-0055 lookup.
 No prior DM, Jarvis session or LibreChat account is required. Existing DM
 bindings are preserved. An uncertain platform write is never retried.
 
@@ -955,11 +952,11 @@ an external service cannot be recalled.
 ### Explicit onboarding sends
 
 An administrator may POST /api/v1/settings/{platform}/{config_id}/onboard with recipient
-(platform user ID, approved Teams email or bare JID) and text of up to 4000 characters.
+(platform user ID, Teams work email or bare JID) and text of up to 4000 characters.
 Select a configured account on a deployed platform.
-Teams resolves an allowed email through its private MCP sender. Other
+Teams resolves a work email through its private MCP sender. Other
 platforms require an unambiguous active onboarding destination.
-Jabber uses its private MCP sender and allowlist. Slack and Mattermost claim
+Jabber uses its private MCP sender. Slack and Mattermost claim
 a single encrypted request from GET /outbound with their current revision,
 verify the two-person DM and POST /outbound/{id} with revision and channel_id.
 Only HTTP 204 authorizes the connector's one send attempt. The grant has no

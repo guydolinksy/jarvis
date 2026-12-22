@@ -12,7 +12,7 @@ type Service = {
   region?:TeamsRegion
   host?:string; search_jid?:string; jid?:string; team_id?:string; user_id?:string
   base_url?:string; username?:string
-  muc_domains?:string[]; allowed_recipients?:string[]
+  muc_domains?:string[]
 } & ServiceIdentity
 const identities = {
   teams: {username:'Dedicated Teams account email'},
@@ -21,7 +21,7 @@ const identities = {
 }
 const setupHelp = {
   jabber: 'Ask your Jabber administrator for the dedicated account, XMPP server and optional XEP-0055 directory domain. Jarvis uses this server for the account’s credentials and the directory for email lookups.',
-  teams: 'Use a dedicated work account that can sign in without interactive prompts. Choose its Teams Web region and list the people Jarvis may contact.',
+  teams: 'Use a dedicated work account that can sign in without interactive prompts. Choose its Teams Web region.',
   slack: 'Choose a dedicated Slack account. Copy its member ID from the profile and the workspace ID from the workspace URL. Use a token for that account in the same workspace.',
 }
 const fieldHelp = {
@@ -36,7 +36,7 @@ type Fields = {
   region?:TeamsRegion
   secret?:string; username?:string
   host?:string; search_jid?:string; jid?:string; team_id?:string; user_id?:string
-  allowed_recipients?:string; muc_domains?:string
+  muc_domains?:string
 }
 function ServiceForm({platform,config,reload}:{platform:Exclude<Platform,'mattermost'>;config:Service;reload:()=>void}) {
   const [form]=Form.useForm()
@@ -55,18 +55,15 @@ function ServiceForm({platform,config,reload}:{platform:Exclude<Platform,'matter
     if ((!config.configured || changed) && !values.secret) {
       form.setFields([{name:'secret',errors:['Enter the new service credential.']}]);return
     }
-    const recipients=split(values.allowed_recipients)
     const body={...account,
       ...(values.name?.trim()?{name:values.name.trim()}:{}),
       ...(teams?{region:values.region}:{}),
       ...(jabber?{search_jid:(values.search_jid ?? '').trim().toLowerCase(),muc_domains:split(values.muc_domains?.toLowerCase())}:{}),
-      ...(jabber || teams?{allowed_recipients:recipients}:{}),
       ...(values.secret?{[password?'password':'token']:values.secret}:{})}
     if (config.configured && !changed && !values.secret &&
         (!teams || values.region===(config.region ?? 'emea')) &&
         (!jabber || (body.search_jid===(config.search_jid ?? '') &&
-          JSON.stringify(body.muc_domains)===JSON.stringify(config.muc_domains ?? []))) &&
-        (!(teams || jabber) || JSON.stringify(recipients)===JSON.stringify(config.allowed_recipients ?? []))) {
+          JSON.stringify(body.muc_domains)===JSON.stringify(config.muc_domains ?? [])))) {
       run(async signal=>{await api(path,'PATCH',{name:body.name},signal,204);reload()},'Connector saved.')
       return
     }
@@ -76,7 +73,7 @@ function ServiceForm({platform,config,reload}:{platform:Exclude<Platform,'matter
   return <Flex vertical gap={12}>
     <details><summary style={{cursor:'pointer'}}>Setup help</summary>{setupHelp[platform]}</details>
     <Form form={form} layout="vertical" autoComplete="off" disabled={busy} onFinish={save}
-      initialValues={{...config,name:config.configured ? config.name || platforms[platform] : undefined,...(teams?{region:config.region ?? 'emea'}:{}),muc_domains:config.muc_domains?.join('\n'),allowed_recipients:config.allowed_recipients?.join('\n')}}>
+      initialValues={{...config,name:config.configured ? config.name || platforms[platform] : undefined,...(teams?{region:config.region ?? 'emea'}:{}),muc_domains:config.muc_domains?.join('\n')}}>
       <Form.Item name="name" label="Connector name" rules={config.configured?required:undefined}><Input placeholder={platforms[platform]} maxLength={100}/></Form.Item>
       {fields.map(([key,label])=><Form.Item key={key} name={key} label={label} tooltip={fieldHelp[key]} rules={required}><Input type={teams?'email':'text'}/></Form.Item>)}
       {jabber && <Form.Item name="search_jid" label="XEP-0055 directory service domain"
@@ -94,13 +91,9 @@ function ServiceForm({platform,config,reload}:{platform:Exclude<Platform,'matter
       <Form.Item name="secret" label={password?'Service password':'Service token'} extra={config.configured?'Leave blank to keep the current credential.':undefined}>
         <Input.Password autoComplete="new-password"/>
       </Form.Item>
-      {teams && <Form.Item name="allowed_recipients" label="Allowed outbound recipients" extra="One email per line. Exclude the service account.">
-        <Input.TextArea rows={4}/>
+      {jabber && <Form.Item name="muc_domains" label="Trusted room service domains" extra="One domain per line. Leave blank to skip room joins.">
+        <Input.TextArea rows={3}/>
       </Form.Item>}
-      {jabber && <>
-        <Form.Item name="muc_domains" label="Trusted room service domains" extra="One domain per line. Leave blank to skip room joins."><Input.TextArea rows={3}/></Form.Item>
-        <Form.Item name="allowed_recipients" label="Allowed outbound recipients" extra="One bare Jabber ID per line. Exclude the service account."><Input.TextArea rows={4}/></Form.Item>
-      </>}
       <IconAction label="Save" icon={<SaveOutlined/>} type="primary" htmlType="submit"/>
     </Form>
   </Flex>

@@ -1,4 +1,5 @@
-"""Explicit, allowlisted administrator sends through private connector MCP."""
+"""Explicit administrator sends through private connector MCP."""
+import re
 from uuid import uuid4
 
 import httpx
@@ -6,7 +7,7 @@ from fastapi import HTTPException
 
 from . import teams
 from .auth import is_admin, issuer_settings
-from .channels import senders, premap_onboarding
+from .channels import PATTERNS, jabber_domain, premap_onboarding, scope, senders
 from .core import cfg, db, now
 from .invitations import sender_config, sender_ready
 
@@ -45,13 +46,18 @@ def submit(platform, args, config_id):
             or len(args['text']) > 4000 or not isinstance(args['recipient'], str)):
         raise HTTPException(422, 'Invalid message')
     recipient = teams.address(args['recipient']) if platform == 'teams' else args['recipient'].lower()
-    matches = [key for key, settings in senders(platform, config_id)
-               if recipient in {v.lower() for v in settings['allowed_recipients']}]
+    if platform == 'jabber' and (len(recipient) > 512 or not re.fullmatch(PATTERNS['jabber'], recipient)
+                                 or not jabber_domain(recipient.split('@')[1])):
+        raise HTTPException(422, 'Expected a bare Jabber JID')
+    matches = list(senders(platform, config_id))
     if not matches:
-        raise HTTPException(403, 'Unauthorized recipient or configuration')
+        raise HTTPException(403, 'Configuration unavailable')
     if len(matches) != 1:
-        raise HTTPException(409, 'Multiple accounts can send to this recipient. Specify config_id.')
-    config_id, = matches
+        raise HTTPException(409, 'Multiple accounts available. Specify config_id.')
+    (config_id, settings), = matches
+    if (recipient == scope(platform, settings)[1]
+            or platform == 'jabber' and recipient.split('@')[1] in settings.get('muc_domains', [])):
+        raise HTTPException(403, 'Expected a direct recipient other than the service account')
     if platform == 'jabber' and args.get('thread') == 'onboarding':
         premap_onboarding(config_id, recipient)
     return call_sender(platform, config_id, dict(args, recipient=recipient))

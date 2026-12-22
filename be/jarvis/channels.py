@@ -314,7 +314,6 @@ class Cisco(AccountSettings):
     search_jid: str = Field(default='', max_length=253)
     password: SecretStr | None = Field(default=None, max_length=8192)
     muc_domains: list[str] = Field(default_factory=list, max_length=1000)
-    allowed_recipients: list[str] = Field(max_length=1000)
 
 
 class Slack(AccountSettings):
@@ -332,7 +331,6 @@ class Teams(AccountSettings):
     region: Literal['emea', 'amer', 'apac'] = 'emea'
     username: str = Field(min_length=1, max_length=254)
     password: SecretStr | None = Field(default=None, min_length=1, max_length=8192)
-    allowed_recipients: list[str] = Field(max_length=1000)
 
 
 MODELS = {'teams': Teams, 'jabber': Cisco, 'slack': Slack, 'mattermost': Mattermost}
@@ -472,10 +470,8 @@ def store_settings(platform, config_id, data, *, create):
                 raise HTTPException(422, 'Invalid Mattermost token')
     if platform == 'teams':
         values['username'] = teams.address(data.username)
-        values['allowed_recipients'] = sorted({teams.address(v) for v in data.allowed_recipients})
-        if (values['username'] in values['allowed_recipients']
-                or data.password is not None and not data.password.get_secret_value().strip()):
-            raise HTTPException(422, 'Invalid Teams credential or recipient')
+        if data.password is not None and not data.password.get_secret_value().strip():
+            raise HTTPException(422, 'Invalid Teams credential')
     if platform == 'jabber':
         values.update(jid=data.jid.lower(), host=data.host.lower(), search_jid=data.search_jid.lower())
         if data.search_jid and not jabber_domain(values['search_jid']):
@@ -490,10 +486,6 @@ def store_settings(platform, config_id, data, *, create):
                for domain in data.muc_domains):
             raise HTTPException(422, 'Invalid Jabber room domain')
         values['muc_domains'] = sorted({domain.lower() for domain in data.muc_domains})
-        if (any(len(j) > 512 or not re.fullmatch(PATTERNS['jabber'], j.lower())
-                for j in [account, *data.allowed_recipients])
-                or account in {j.lower() for j in data.allowed_recipients}):
-            raise HTTPException(422, 'Invalid Jabber account or recipient')
     credential = 'password' if platform in ('jabber', 'teams') else 'token'
     secret = getattr(data, credential)
 
@@ -519,8 +511,6 @@ def store_settings(platform, config_id, data, *, create):
             pending = dict(values, pending_edit=True)
             if platform == 'jabber':
                 pending['previous_search'] = old.get('previous_search', old.get('search_jid', ''))
-            if platform in ('jabber', 'teams'):
-                pending['previous_allowed'] = old.get('previous_allowed', old.get('allowed_recipients', []))
             change = {'name': name, 'settings': encrypt(pending)}
             if not unresolved:
                 change['identity'] = digest(cfg.org_id, platform, instance, account)
@@ -544,7 +534,10 @@ def apply_service(key, values, name, existing, session):
             and instance in mattermost.LOCAL_SITES and prior.get('instance') in mattermost.LOCAL_SITES):
         instance = values['base_url'] = prior['instance']
     previous_search = values.pop('previous_search', '')
-    previous_allowed = values.pop('previous_allowed', [])
+    if platform in ('jabber', 'teams'):
+        # A pending edit saved under an older schema may contain retired fields.
+        for field in values.keys() - MODELS[platform].model_fields.keys():
+            values.pop(field)
     values.pop('pending_edit', None)
     if not trusted(platform, values):
         raise HTTPException(403, 'Configuration unavailable')
@@ -566,8 +559,6 @@ def apply_service(key, values, name, existing, session):
         if platform == 'jabber' and previous_search != values.get('search_jid', ''):
             change['$unset'] = {'identities': '', 'identities_until': ''}
         db.channel_routes.update_one(key, change, session=session)
-        if platform in ('jabber', 'teams') and previous_allowed != values['allowed_recipients']:
-            primary.refresh_allowlist(route, policy, values, session)
     else:
         activation = now().isoformat()
         if route:

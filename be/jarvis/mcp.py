@@ -16,7 +16,7 @@ VERSIONS = ('2025-11-25', '2025-06-18', '2025-03-26')
 NAMES = ['slack', 'jabber', 'mattermost']
 SENDERS = {'send_jabber_message': 'jabber', 'send_teams_message': 'teams'}
 TOOLS = {
-    'send_teams_message': 'Send one explicitly requested Teams DM to an allowed work email. Never retry.',
+    'send_teams_message': 'Send one explicitly requested Teams DM to a work email. Never retry.',
     'connect_platform': 'Return a secure setup link. Never ask for credentials in chat.',
     'mining_status': 'List permitted platforms, connection state and mining status.',
     'enqueue_mining': 'Start Slack or Mattermost mining for this user.',
@@ -46,14 +46,15 @@ def schema(name):
         fields = {'recipient': {'type': 'string', 'format': 'email'},
                   'text': {'type': 'string', 'maxLength': 4000}}
     elif name == 'send_jabber_message':
-        fields = {'recipient': {'type': 'string'}, 'text': {'type': 'string', 'maxLength': 4000},
+        fields = {'recipient': {'type': 'string', 'maxLength': 512, 'description': 'Bare Jabber JID'},
+                  'text': {'type': 'string', 'maxLength': 4000},
                   'thread': {'type': 'string', 'maxLength': 1024,
                              'description': 'Explicit onboarding selects the verified onboarding chat before sending.'}}
     elif name == 'enqueue_mining':
         fields['platform']['enum'] = ['slack', 'mattermost']
     if name in SENDERS:
         fields['config_id'] = {'type': 'string', 'pattern': '^[0-9a-f]{32}$',
-                               'description': 'Account ID from connector settings. Required for ambiguous recipients.'}
+                               'description': 'Account ID from connector settings. Required when multiple accounts are available.'}
     return dict(name=name, description=TOOLS[name],
                 inputSchema={'type': 'object', 'properties': fields,
                              'required': [k for k in fields if k not in ('thread', 'config_id')], 'additionalProperties': False})

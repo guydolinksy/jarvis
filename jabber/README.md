@@ -107,11 +107,11 @@ It takes a bare Jabber address in `recipient`, a nonblank string in `text` and
 an optional `thread` that defaults to `onboarding`.
 
 Each explicit call fetches `GET /api/v1/internal/jabber` with the configuration
-token. The backend returns the selected service account's `jid`, `host`, `credential_id`,
-and `allowed_recipients`. An empty list denies all sends. Only exact
-bare JIDs after XMPP normalization are accepted. The service checks the bound
-identity and configured transport before submitting one chat stanza. Submission does
-not confirm delivery. Never replay a send automatically.
+token. The backend returns the selected service account's `jid`, `host` and
+`credential_id`. The connector normalizes the bare JID and rejects the service
+account itself and addresses in configured room domains. It checks the bound
+identity and configured transport before submitting one chat stanza.
+Submission does not confirm delivery. Never replay a send automatically.
 
 The backend also calls the private `send_onboarding_email` tool with
 `email`, `text`, `skills`, `instance` and `account`. The required `skills` array
@@ -122,7 +122,7 @@ Use an empty array for text alone or blank text for skills alone. If both
 are empty, the tool returns `failure` without sending. Jabber adds no URL,
 suggested connections, bullets or actions.
 The connector checks the configured Cisco host and bound service JID,
-looks up the email again and checks the current recipient allowlist.
+looks up the email again and requires a unique match in the verified directory snapshot.
 No prior direct message, user session or Chat account is required.
 
 For onboarding, the MCP tool returns `success` as soon as Slixmpp's
@@ -262,7 +262,7 @@ Jabber never substitutes another address or creates a replacement chat.
 
 Only claims without `channel_id` use onboarding recipient resolution.
 Both paths check the verified directory snapshot, current email binding,
-service account and recipient allowlist. The message is a plain DM without
+service account and active configuration. The message is a plain DM without
 a room, thread or onboarding content.
 
 Direct, private and verification jobs report `revision` and `status` to
@@ -291,7 +291,7 @@ a null `channel_id`, a successful verification returns the confirmed bare
 peer JID as `channel_id` for the backend to compare with its saved digest.
 
 Jabber requires the same bare peer JID as the DM channel, a unique current
-email binding, an authorized recipient and the current bound service account.
+email binding and the current bound service account.
 It queries up to 50 recent peer archive entries separately from ingestion.
 Success requires a direct message from the peer to that account and, when
 supplied, the matching account-scoped message digest. This read neither
@@ -304,7 +304,7 @@ Only a confirmed empty directory search can report `unreachable`.
 Each connected account announces presence and
 receives direct messages even with no known senders or configured rooms.
 The connector excludes room traffic, echoes, other domains and messages
-addressed to other accounts. The outbound allowlist does not authorize DMs.
+addressed to other accounts.
 
 Known senders use their verified directory email. For a new sender, the
 trusted XEP-0055 service must also support a legacy `nick` query using the

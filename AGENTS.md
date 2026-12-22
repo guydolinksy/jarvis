@@ -71,11 +71,11 @@ Development is local to this Mac. Never route work to Albert or the old remote c
 
 - common `01a29a68-3459-7832-b169-6fa7f0bc6b56`
 - gs `01a29a05-d2e0-76f0-a9e8-2738e7f748e3`
-- be `01a29a57-ea83-7d20-9798-0d96ba7fdae7`
-- fe `01a29a66-bf0e-7911-8fe2-8266aaaa2b02`
+- be `01a29b0d-e8ca-72f1-9b0b-6069518b1260`
+- fe `01a29b0d-ebec-7ee0-8c7a-4ced0ac0ca23`
 - chart `01a29a05-d8b9-7161-87c1-eec825c4719a`
 - slack `01a29a66-454e-7270-954d-5acb9f039a68`
-- jabber `01a29a66-4b4a-7961-86d1-81187de2ef00`
+- jabber `01a29b0d-e5f6-7501-80d1-55e2c59f599c`
 - mattermost `01a29a66-4420-7e92-99ee-2991024b92c8`
 - jibre `01a29a05-da43-7802-ba45-a856adcb1052`
 - teams `01a29a66-4855-74f2-bbdf-4de9e022579c`

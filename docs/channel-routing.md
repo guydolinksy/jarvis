@@ -10,8 +10,8 @@ Use the same OIDC issuer for Jarvis and LibreChat. Configure the shared registra
 | --- | --- | --- |
 | slack | team_id, user_id, token with `im:read`, `im:history`, `users:read` and `users:read.email` | Workspace team_id and stable Slack user ID |
 | mattermost | Public site URL including any path prefix and dedicated account token in Overview → Connectors. Verify the returned account before saving. | Verified HTTPS site URL and stable Mattermost user ID. Local development permits its exact loopback URL. |
-| teams | In the Teams admin UI, enter the dedicated work account username, password and allowed outbound email addresses. Select the Teams Web region here only (`emea` by default, `amer` or `apac`). See the [Teams guide](../teams/README.md). | Service account email and native Teams user ID |
-| jabber | Enter the host, account JID, password, directory search JID and allowed outbound recipients in the admin UI. | Lowercase Cisco host and bare sender JID |
+| teams | In the Teams admin UI, enter the dedicated work account username and password. Select the Teams Web region here only (`emea` by default, `amer` or `apac`). See the [Teams guide](../teams/README.md). | Service account email and native Teams user ID |
+| jabber | Enter the host, account JID, password and directory search JID in the admin UI. | Lowercase Cisco host and bare sender JID |
 
 GS queries members of explicitly configured groups. It does not
 resolve or publish platform account IDs. Each connector checks its own

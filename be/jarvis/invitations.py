@@ -49,7 +49,7 @@ def queue(uid, cohort, session):
                              destination=encrypt(dict(instance=instance, account=account)))
         ready = sender_ready(platform) if platform in ('jabber', 'teams') else cfg.worker_tokens.get(platform)
         if (not email or not ready or not trusted(platform, settings)
-                or platform == 'teams' and email not in settings['allowed_recipients']):
+                or platform == 'teams' and email == settings['username']):
             delivery[key]['status'] = 'failure'
             continue
         db.onboarding_outbox.insert_one(Invitation(

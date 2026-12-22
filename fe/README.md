@@ -154,7 +154,7 @@ Counters reflect saved configuration and settings availability. They do not meas
 
 1. In Add connector, select Cisco Jabber. Enter the dedicated account’s bare JID and XMPP hostname, without a scheme or port.
 2. Enter the XEP-0055 directory service domain (`search_jid`), such as `search.example.org`, and the service password. Leave the directory field blank to disable directory matching. Jarvis uses the configured host and JID for authentication and the optional directory for email lookups. The console submits the directory as a lowercase DNS name or an empty string.
-3. List trusted room service domains and allowed outbound recipients in their separate fields, one per line. Use bare JIDs for recipients. An empty room list disables room joins.
+3. List trusted room service domains, one per line. An empty room list disables room joins.
 4. Select **Save** to connect the account.
 
 ### Slack setup
@@ -165,7 +165,7 @@ Counters reflect saved configuration and settings availability. They do not meas
 
 ### Microsoft Teams setup
 
-With Teams enabled, open Overview → Connectors → Add connector → Microsoft Teams. Enter the dedicated account’s full email address and password. Choose the Teams Web region from EMEA (default), AMER or APAC. Each Teams configuration has its own region, managed in this form. It saves `region` as `emea`, `amer` or `apac` with the service settings. Changing the region alone keeps the saved password. Set allowed outbound recipients by full email address, one per line. Select **Save** to connect the account. Leave the password blank on later edits to retain it unless the username changes. The console uses `/api/v1/settings/teams` and never connects directly to Microsoft. The connector requires Microsoft cloud access and stops when interactive authentication is required.
+With Teams enabled, open Overview → Connectors → Add connector → Microsoft Teams. Enter the dedicated account’s full email address and password. Choose the Teams Web region from EMEA (default), AMER or APAC. Each Teams configuration has its own region, managed in this form. It saves `region` as `emea`, `amer` or `apac` with the service settings. Changing the region alone keeps the saved password. Select **Save** to connect the account. Leave the password blank on later edits to retain it unless the username changes. The console uses `/api/v1/settings/teams` and never connects directly to Microsoft. The connector requires Microsoft cloud access and stops when interactive authentication is required.
 
 Select Microsoft Teams under Suggested connections in a cohort. Users shows invitation delivery by connector. In Settings → Group chats, search for Microsoft Teams and manage routing individually or in bulk. Teams has no personal import or credential form in My connections.
 
@@ -186,7 +186,7 @@ Enter a credential on first setup or when changing the service identity or insta
 
 Saving changes only the server configuration. Chat progress and primary selections stay unchanged. Saving an edit triggers no platform checks or messages. Jarvis verifies the same chat and user when it processes the next message. A matching ID alone is insufficient. If a real delivery attempt confirms that the primary chat no longer exists, Jarvis clears that selection and sends direct messages on all eligible connections until the user chooses a primary or sends a verified DM. Inconclusive checks do not authorize transferring a binding, resending a message or switching to fallback delivery.
 
-Every saved connector account sends and receives. There is no configured-but-disabled or send-only state. Saving activates the account. Remove the account to stop it. Deployment flags determine platform availability. Authorization checks, trusted room domains, recipient restrictions and personal chat routing preferences still apply.
+Every saved connector account sends and receives. There is no configured-but-disabled or send-only state. Saving activates the account. Remove the account to stop it. Deployment flags determine platform availability. Authorization checks, trusted room domains, recipient identity checks and personal chat routing preferences still apply.
 
 GS publishes all available LDAP group names and IDs to MongoDB even before any cohorts exist. It queries members only for configured groups. Directory data is scoped by organization alone. GS requires no OIDC settings or authentication secrets from Jarvis or LibreChat. The backend reads the current catalog from MongoDB for `GET /discovery`. Configure LDAP in Helm values under `gs.ldap`, including `emailAttribute`. Set `gs.directorySecret` to the name of an existing Secret containing `LDAP_BIND_DN` and `LDAP_BIND_PASSWORD`. The browser receives no directory credentials. Each connector verifies incoming senders and group members within its own service instance before forwarding messages. For automatic and repeat onboarding, the connector independently finds the recipient on that instance. Invitations require no previous direct message, active session, personal connection or LibreChat account. Ambiguous or missing matches are skipped. Administrators do not configure per-user mappings.
 

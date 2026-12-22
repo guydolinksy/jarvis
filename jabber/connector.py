@@ -308,9 +308,7 @@ async def send_private(receiver, reply):
             return "unknown"
         address = peer
     latest = await settings(receiver.api)
-    allowed = latest["allowed_recipients"]
-    if (not same_config(receiver.config, latest) or not receiver.can_reply()
-            or not isinstance(allowed, list) or address not in {bare(item) for item in allowed}):
+    if not same_config(receiver.config, latest) or not receiver.can_reply():
         return "unknown"
     body = text if len(text) <= 4000 else text[:3999] + "…"
     message = receiver.xmpp.make_message(mto=address, mbody=body, mtype="chat")
@@ -341,8 +339,6 @@ async def verify_dm(receiver, reply):
         status = "success"
     latest = await settings(receiver.api)
     if not receiver.can_reply() or not same_config(receiver.config, latest):
-        return "unknown"
-    if status == "success" and peer not in {bare(item) for item in latest["allowed_recipients"]}:
         return "unknown"
     return status
 
@@ -559,7 +555,7 @@ async def supervise():
 
 @server.tool()
 async def send_jabber_message(ctx: Context, recipient: str, text: str, thread: str = "onboarding") -> str:
-    """Send one explicit message to an allowed bare address. Never retry."""
+    """Send one explicit message to a bare Jabber address. Never retry."""
     return await submit(ctx, recipient, text, thread)
 
 
@@ -618,12 +614,10 @@ async def submit(ctx, recipient, text, thread, email=None, instance=None, accoun
                 latest = await settings(api)
             else:
                 address = bare(recipient)
-            allowed = latest["allowed_recipients"]
             if (JID(address).domain in latest["muc_domains"] or current is not worker.active
                     or workers.get(worker.config_id) is not worker
                     or stopped.is_set() or not same_config(expected, latest)
-                    or not session_matches(xmpp, sender, config) or not isinstance(allowed, list)
-                    or address == sender or address not in {bare(item) for item in allowed}):
+                    or not session_matches(xmpp, sender, config) or address == sender):
                 raise ValueError()
             message = xmpp.make_message(mto=address, mbody=text, mtype="chat")
             message["thread"] = thread

@@ -10,7 +10,7 @@ from . import continuity
 from .auth import current
 from .core import cfg, db, decrypt, digest, encrypt, mongo, now
 from .enrollment import active_account
-from .identity import bound, connector_namespace, directory_email
+from .identity import bound, connector_namespace
 
 logger = logging.getLogger(__name__)
 router = APIRouter()
@@ -25,12 +25,11 @@ def user_key(uid):
     return {'_id': uid, 'org_id': cfg.org_id}
 
 
-def allowed(platform, settings, email, peer):
+def non_self_target(platform, settings, email, peer):
     if platform == 'teams':
-        return email != settings['username'] and email in settings['allowed_recipients']
+        return email != settings['username']
     if platform == 'jabber':
-        allowed_jids = {jid.lower() for jid in settings['allowed_recipients']}
-        return bool(allowed_jids) and (peer is None or peer.lower() in allowed_jids)
+        return peer is None or peer.lower() != settings['jid'].lower()
     return True
 
 
@@ -39,7 +38,7 @@ def activate(uid, email, sender, row, policy, session):
     if db.users.find_one({**user_key(uid), 'primary_connection': {'$ne': None}}, {'_id': 1}, session=session):
         return
     entry = db.channel_services.find_one({'_id': key, 'org': cfg.org_id}, session=session)
-    if entry and allowed(policy['platform'], decrypt(entry['settings']), email, sender):
+    if entry and non_self_target(policy['platform'], decrypt(entry['settings']), email, sender):
         select(uid, key, session, automatic=True, peer=sender)
 
 
@@ -74,7 +73,7 @@ def connections(uid, email, session, *, selected=None):
                     raise
                 continue
             peer = decrypt(pending['origin']).get('recipient')
-        if allowed(platform, settings, email, peer):
+        if non_self_target(platform, settings, email, peer):
             yield dict(config_id=key, name=connector_name(service), platform=platform), row['since'], peer
 
 
@@ -326,11 +325,11 @@ def claim_destination(item, job, row, policy, settings, session):
         # An ambiguous binding is not a definitive delivery failure.
         fail(item, 'binding_conflict', session, job)
         return None
-    if not allowed(policy['platform'], settings, email, peer):
+    if not non_self_target(policy['platform'], settings, email, peer):
         if 'primary_version' in job:
             schedule(item, session, exclude=key)
         else:
-            fail(item, 'recipient_not_allowed', session, job)
+            fail(item, 'service_account_recipient', session, job)
         return None
     channel = continuity.pinned_channel(item, job, row, policy, peer, session)
     if isinstance(channel, dict) or channel is False:
@@ -396,27 +395,3 @@ def remove(config_id, session):
             schedule(item, session, exclude=config_id)
         else:
             fail(item, 'service_removed', session, removed)
-
-
-def refresh_allowlist(row, policy, settings, session):
-    # A revoked allowlist grant is definitive. Do not wait for a connector
-    # to pick a queued job before removing a now-ineligible preference.
-    key = row['_id']
-    for user in db.users.find({'org_id': cfg.org_id, 'primary_connection': key},
-                              {'primary_version': 1}, session=session):
-        uid = user['_id']
-        email = directory_email(uid, session)
-        if not email:
-            continue
-        try:
-            peer = recipient(uid, email, row, policy, session)
-        except BindingConflict:
-            continue
-        if allowed(policy['platform'], settings, email, peer):
-            continue
-        db.users.update_one({**user_key(uid), 'primary_version': user['primary_version']},
-            {'$unset': {'primary_connection': '', 'primary_version': '', 'primary_peer': ''}}, session=session)
-        for item in db.channel_inbox.find({'org': cfg.org_id, 'private_uid': uid,
-                'private_jobs': {'$elemMatch': {'state': 'queued', 'config_id': key,
-                                   'primary_version': user['primary_version']}}}, session=session):
-            schedule(item, session, exclude=key)

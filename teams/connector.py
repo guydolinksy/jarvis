@@ -264,7 +264,7 @@ async def private_delivery(worker, session, config, verified, claim):
     api, web, account = session
     address = mail(claim["email"])
     recipient, text = claim["recipient"], claim["text"]
-    if (address == account[0] or address not in config["allowed_recipients"]
+    if (address == account[0]
             or not isinstance(text, str) or not text.strip()
             or any(key in claim for key in ("channel_type", "thread", "sender", "message_id"))):
         return "unknown"
@@ -285,7 +285,7 @@ async def private_delivery(worker, session, config, verified, claim):
         latest = await settings(api)
         if (worker.active is not session or workers.get(worker.config_id) is not worker
                 or not latest or identity(latest) != account or latest["revision"] != config["revision"]
-                or latest["directory"] != config["directory"] or address not in latest["allowed_recipients"]):
+                or latest["directory"] != config["directory"]):
             return "unknown"
         if channel not in chats and claim.get("channel_id") is not None:
             return "chat_not_found"
@@ -474,12 +474,12 @@ async def submit(recipient, text, thread, expected=None):
             raise ValueError
         api, web, account = current
         config = await settings(api)
-        if (config is None or identity(config) != account or target not in config["allowed_recipients"]
+        if (config is None or identity(config) != account
                 or target == account[0] or (expected and expected != ("teams", account[0]))):
             raise ValueError
         config, verified = await publish(api, web, config)
         native = (await web.resolve([target]))[target]
-        if expected and verified.get(native) != target:
+        if native == web.owner or (expected and verified.get(native) != target):
             raise ValueError
         channel = await web.direct(native)
         if (await web.chats())[channel][:2] != ("D", sorted([web.owner, native])):
@@ -487,7 +487,7 @@ async def submit(recipient, text, thread, expected=None):
         latest = await settings(api)
         if (workers.get(worker.config_id) is not worker or current is not worker.active
                 or latest is None or identity(latest) != account or latest["revision"] != config["revision"]
-                or target not in latest["allowed_recipients"] or latest["directory"] != config["directory"]):
+                or latest["directory"] != config["directory"]):
             raise ValueError
         try:
             await web.send(channel, text)
@@ -497,7 +497,7 @@ async def submit(recipient, text, thread, expected=None):
 
 @server.tool()
 async def send_teams_message(recipient: str, text: str, thread: str = "onboarding") -> str:
-    """Send once to an authorized email. A thread cannot select a chat."""
+    """Send once to a uniquely resolved Teams work email. A thread cannot select a chat."""
     try:
         await submit(recipient, text, thread)
     except Exception:
