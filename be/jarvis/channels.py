@@ -1,4 +1,5 @@
 """Authenticated service-account intake and durable per-binding conversation routing."""
+import asyncio
 from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import hmac
@@ -8,6 +9,7 @@ from typing import Annotated, Literal
 from datetime import datetime, timedelta
 from uuid import NAMESPACE_URL, uuid4, uuid5
 
+import httpx
 from cryptography.fernet import InvalidToken
 from fastapi import APIRouter, Depends, Header, HTTPException, Request, Response
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
@@ -316,9 +318,16 @@ class Cisco(AccountSettings):
     muc_domains: list[str] = Field(default_factory=list, max_length=1000)
 
 
-class Slack(AccountSettings):
+class SlackToken(Strict):
+    token: SecretStr = Field(min_length=1, max_length=8192)
+
+
+class SlackIdentity(Strict):
     team_id: str = Field(pattern='^T[A-Z0-9]{1,63}$')
     user_id: str = Field(pattern='^[UW][A-Z0-9]{1,63}$')
+
+
+class Slack(AccountSettings, SlackIdentity):
     token: SecretStr | None = Field(default=None, max_length=8192)
 
 
@@ -398,6 +407,32 @@ def senders(platform, config_id=None):
 @router.get('/settings/connectors')
 def connector_catalog(user=Depends(admin)):
     return {'enabled': list(dict.fromkeys(cfg.connectors_enabled))}
+
+
+@router.post('/settings/slack/verify')
+async def verify_slack(data: SlackToken, user=Depends(admin)) -> SlackIdentity:
+    require_deployed('slack')
+    token = data.token.get_secret_value().strip()
+    if not re.fullmatch(r'xox[bp]-[!-~]+', token):
+        raise HTTPException(422, 'Enter a Slack bot or user OAuth token')
+    try:
+        async with asyncio.timeout(10):
+            async with httpx.AsyncClient(timeout=8, follow_redirects=False, trust_env=False) as client:
+                response = await client.post('https://slack.com/api/auth.test',
+                                             headers={'Authorization': f'Bearer {token}'})
+        if response.status_code == 429:
+            raise HTTPException(429, 'Slack rate limit reached. Try again later')
+        response.raise_for_status()
+        result = response.json()
+        if not isinstance(result, dict):
+            raise ValueError
+        if result.get('ok') is False:
+            raise HTTPException(422, 'Slack could not verify this token')
+        if result.get('ok') is not True:
+            raise ValueError
+        return SlackIdentity(team_id=result.get('team_id'), user_id=result.get('user_id'))
+    except (httpx.HTTPError, TimeoutError, ValueError):
+        raise HTTPException(502, 'Could not retrieve account IDs from Slack') from None
 
 
 @router.post('/settings/mattermost/verify')
@@ -1146,7 +1181,7 @@ def inbound(data: Inbound, platform: Platform, config_id: str = Depends(service)
             return {'status': 'duplicate'}
         since, _ = direct_position(row, channel, route['since'], session)
         occurred = walkin.check_time(data.occurred_at, since)
-        reply = walkin.receive(route['uid'], email, policy, data, session, occurred)
+        enrolled_now, reply = walkin.receive(route['uid'], email, policy, data, session, occurred)
         if not reply:
             primary.activate(route['uid'], email, data.sender, row, policy, session)
         if link and link['epoch'] == route['epoch']:
@@ -1158,10 +1193,11 @@ def inbound(data: Inbound, platform: Platform, config_id: str = Depends(service)
             'origin': continuity.remember(policy, data.channel_id, data.sender, data.message_id)}}, session=session)
         sequence = db.dm_sequences.find_one_and_update({'_id': cid}, {'$inc': {'seq': 1}},
             upsert=True, return_document=ReturnDocument.AFTER, session=session)
+        interactive = not enrolled_now and not reply
         receipt = ChannelInbox(_id=key, org=cfg.org_id, platform=platform, config_id=config_id,
-            channel=channel, epoch=route['epoch'], cid=cid, first=first, sequence=sequence['seq'],
-            created=now(), due=now(), pending=not reply)
-        if not reply:
+            channel=channel, epoch=route['epoch'], cid=cid, first=first and interactive, sequence=sequence['seq'],
+            created=now(), due=now(), pending=interactive)
+        if interactive:
             receipt['interactive'] = True
             receipt['payload'] = encrypt(dict(channel_id=data.channel_id, text=data.text, sender=data.sender, thread=data.thread,
                                               message_id=data.message_id))

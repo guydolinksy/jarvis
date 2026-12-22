@@ -135,9 +135,12 @@ def overview(q: str = '', filter: Literal['total', 'active', 'inactive', 'invite
     counts = dict(total=0, active=0, inactive=0, invited=0, initiated=0, failed=0, no_invitation=0, walk_in=0)
     services = {row['_id']: row for row in db.channel_services.find(
         {'org': cfg.org_id}, {'name': 1, 'platform': 1})}
-    deliveries = {u['_id']: invitation_outcomes(u['invitation_delivery'], services)
-                  for u in db.users.find({'org_id': cfg.org_id, 'invitation_delivery': {'$exists': True}},
-                                         {'invitation_delivery': 1})}
+    connections = {key: dict(config_id=key, platform=service['platform'], name=connector_name(service))
+                   for key, service in services.items() if service['platform'] in PLATFORM_NAMES}
+    accounts = {u['_id']: u for u in db.users.find(
+        {'org_id': cfg.org_id, '$or': [{'invitation_delivery': {'$exists': True}},
+                                      {'primary_connection': {'$exists': True}}]},
+        {'invitation_delivery': 1, 'primary_connection': 1})}
     rows = []
     for person in db.people.find({'org': cfg.org_id, 'source': {'$in': ['gs', 'walk_in']}}):
         if not canonical(person):
@@ -146,7 +149,8 @@ def overview(q: str = '', filter: Literal['total', 'active', 'inactive', 'invite
         if needle not in name.casefold():
             continue
         stamp = person.get('last_activity_at')
-        outcomes = deliveries.get(person['_id'], {})
+        account = accounts.get(person['_id'], {})
+        outcomes = invitation_outcomes(account.get('invitation_delivery', {}), services)
         statuses = {item['status'] for item in outcomes.values()}
         if stamp:
             bucket = 'active' if stamp >= cutoff else 'inactive'
@@ -164,7 +168,8 @@ def overview(q: str = '', filter: Literal['total', 'active', 'inactive', 'invite
         counts['walk_in'] += int(walk_in)
         if filter in ('total', category) or (filter == 'walk_in' and walk_in):
             rows.append(dict(id=person['_id'], name=name, last_activity_at=stamp,
-                             status=bucket, invitation_status=outcomes))
+                             status=bucket, invitation_status=outcomes,
+                             primary_connection=connections.get(account.get('primary_connection'))))
     rows.sort(key=lambda row: (row['name'].casefold(), row['id']))
     return dict(counts=counts, users=rows[offset:offset + limit], total=len(rows))
 

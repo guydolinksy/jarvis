@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from 'react'
 import dayjs from 'dayjs'
 import { Alert, Card, Flex, Form, Input, Modal, Popconfirm, Select, Table, Tooltip, Typography } from 'antd'
-import { SaveOutlined, CloseOutlined, ReloadOutlined, EditOutlined, SearchOutlined, CheckCircleFilled, ClockCircleFilled, CloseCircleFilled, ArrowDownOutlined, ArrowUpOutlined, HolderOutlined, DeleteOutlined, MessageOutlined, PlusOutlined, UserAddOutlined } from '@ant-design/icons'
+import { CrownFilled, SaveOutlined, CloseOutlined, ReloadOutlined, EditOutlined, SearchOutlined, CheckCircleFilled, ClockCircleFilled, CloseCircleFilled, ArrowDownOutlined, ArrowUpOutlined, HolderOutlined, DeleteOutlined, MessageOutlined, PlusOutlined, UserAddOutlined } from '@ant-design/icons'
 import { api, errorText, queryClient, platforms, RequestError, required, useAction, useData, type Platform } from './api'
 import { IconAction, closeIcon, deletePrompt, displayTime, rowClick, Actions, DashboardSection, QuickAction, Retry } from './ui'
 import { Skills } from './Library'
@@ -19,21 +19,33 @@ type Person = {
   id:string; name:string; last_activity_at:string|null
   status:keyof typeof userStates|null
   invitation_status:Record<string,Invitation>
+  primary_connection:{config_id:string; platform:Platform; name:string}|null
 }
 function InvitationDetails({user,now}:{user:Person;now:dayjs.Dayjs}) {
   const entries = Object.entries(user.invitation_status)
-  if (!entries.length) return '—'
-  return <Flex vertical align="start" gap={4}>{entries.map(([id,item])=>{
-    const {label,icon:Icon,color}=deliveryStates[item.status]
-    const name=item.name || platforms[item.platform]
-    const updated=dayjs(item.updated_at)
-    const when=updated.isValid()?'Updated '+displayTime(updated,now)+' · '+updated.toDate().toLocaleString():'Update time unavailable'
-    return <Tooltip key={id} trigger={['hover','focus']} title={label+' · '+when}>
-      <span tabIndex={0} style={{overflowWrap:'anywhere'}}>
-        <Icon style={{color}} aria-label={label}/> {name}
-      </span>
-    </Tooltip>
-  })}</Flex>
+  const primary = user.primary_connection
+  const isPrimary = (id:string) => id===primary?.config_id && !Object.hasOwn(platforms,id)
+  const crown = <Tooltip title="Primary" trigger={['hover','focus','click']}>
+    <CrownFilled tabIndex={0} aria-label="Primary" style={{color:'#d4a017',fontSize:16}}/>
+  </Tooltip>
+  return <Flex vertical align="start" gap={4}>
+    {primary && !entries.some(([id])=>isPrimary(id)) && <div style={{overflowWrap:'anywhere'}}>
+      {primary.name || platforms[primary.platform]} {crown}
+      <div><Typography.Text type="secondary">No invitation recorded</Typography.Text></div>
+    </div>}
+    {entries.map(([id,item])=>{
+      const {label,icon:Icon,color}=deliveryStates[item.status]
+      const name=item.name || platforms[item.platform]
+      const updated=dayjs(item.updated_at)
+      const when=updated.isValid()?'Updated '+displayTime(updated,now)+' · '+updated.toDate().toLocaleString():'Update time unavailable'
+      return <div key={id} style={{overflowWrap:'anywhere'}}>
+        <Tooltip trigger={['hover','focus','click']} title={'Invitation · '+label+' · '+when}>
+          <span tabIndex={0}><Icon style={{color}} aria-label={label}/> {name}</span>
+        </Tooltip> {isPrimary(id) && crown}
+      </div>
+    })}
+    {!primary && <Typography.Text type="secondary">No primary set</Typography.Text>}
+  </Flex>
 }
 type Directory = {users:Person[]; total:number; counts:Record<string,number>}
 type Result = {id:string; status:string; message:string}
@@ -116,7 +128,7 @@ function Users({adminId}: {adminId:string}) {
               </time>
             </Tooltip></span>
           }},
-          {title:'Invitation by connector',width:210,render:(_,user)=><InvitationDetails user={user} now={now}/>},
+          {title:'Connections',width:250,render:(_,user)=><InvitationDetails user={user} now={now}/>},
           {title:'Actions',width:116,render:(_,u)=><Flex gap={6}>
             <IconAction label="Onboard again" aria-label={'Onboard '+u.name+' again'} icon={<MessageOutlined/>} disabled={busy} onClick={()=>onboard([u])}/>
             {u.id!==adminId && <IconAction danger label="Delete" aria-label={'Delete '+u.name} icon={<DeleteOutlined/>} disabled={busy} onClick={()=>review([u])}/>}

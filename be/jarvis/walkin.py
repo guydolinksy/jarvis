@@ -70,7 +70,8 @@ def error_override(session=None):
     return message if message.strip() else ''
 
 
-def receive(uid, email, policy, data, session, occurred):
+def receive(uid, email, policy, data, session, occurred) -> tuple[bool, str]:
+    """Return whether this DM created the enrollment and any walk-in error."""
     reserve(uid, connector_namespace(policy['platform'], policy['instance'], policy['config_id']), data.sender, session)
     key = {'_id': uid, 'org': cfg.org_id}
     person = db.people.find_one(key, session=session)
@@ -93,9 +94,9 @@ def receive(uid, email, policy, data, session, occurred):
     if not db.enrollments.find_one(key, {'_id': 1}, session=session):
         cohort = choose(person, session, walk_in_reply=True)
         if not cohort:
-            return error_override(session) or DEFAULT_WALK_IN_ERROR
-        enroll(uid, cohort, session=session, triggered_at=occurred)
-    return ''
+            return False, error_override(session) or DEFAULT_WALK_IN_ERROR
+        return enroll(uid, cohort, session=session, triggered_at=occurred), ''
+    return False, ''
 
 
 def check_time(value, since):

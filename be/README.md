@@ -438,6 +438,12 @@ omitted secret only for the unchanged service identity.
 | slack | team_id, user_id, token | exact workspace team_id | WORKER_TOKENS.slack |
 | mattermost | base_url, token | verified admin-entered site | WORKER_TOKENS.mattermost |
 
+When Slack is deployed, administrators can POST `{"token":"…"}` to
+`/api/v1/settings/slack/verify` with a bot (`xoxb-`) or user (`xoxp-`) OAuth
+token. Jarvis calls Slack's `auth.test` over HTTPS and returns only `team_id`
+and `user_id`. This lookup saves nothing and runs separately from creating
+or editing a connection.
+
 For Mattermost, add the connector in Overview. No site environment variable
 or setup script is required.
 
@@ -556,11 +562,14 @@ have separate channel cursors.
   this field. A lost response can leave the message unanswered. The sender
   receives the configured or fallback error on each new unmatched DM.
   The first matching verified DM enrolls the walk-in and queues the selected
-  welcome once. The existing DM stays bound and earlier unmatched text is
-  never replayed.
+  welcome once. On all four connectors this DM establishes the primary
+  connection and leaves a deduplication receipt without a message payload,
+  LibreChat turn or interactive reply. The DM stays bound. The next verified
+  message can start the conversation, even in the same batch. A sender who
+  was already enrolled can start a conversation on their first DM.
   A current GS record retains its groups. Otherwise a `walk_in` person has
   an encrypted email, label and empty group list. This grants no session,
-  administrator privileges or group delivery access. The pending turn
+  administrator privileges or group delivery access. A queued interactive turn
   waits for fresh connector verification, owner activation and credentials.
   Thread strings and /new text cannot redirect a message.
 * POST /cursor after acknowledgement with revision, previous and cursor,
@@ -803,7 +812,10 @@ means `failed`. Otherwise an outstanding attempt means `initiated`.
 Users with neither activity nor an invitation attempt have `status: null`.
 Use `filter=no_invitation` to select exactly these rows. The API computes
 `counts.no_invitation` after name search and before pagination.
-Each row includes `status` and
+Each row includes `primary_connection`, the saved connector's
+`{config_id, platform, name}` or null if no matching configuration exists
+in the organization. This field is independent of invitation history.
+Each row also includes `status` and
 `invitation_status`, a map keyed by config_id. Each value includes
 the current connector `name`, `platform`, `instance`, `account`, `status` and
 `updated_at`. Renaming also updates the display name for prior attempts.

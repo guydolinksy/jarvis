@@ -2,6 +2,59 @@
 
 The worker polls Slack for conversations involving the service account, handles explicit one-to-one onboarding requests and runs separate personal mining jobs. It has no inbound listener, persistent volume or local credential store. Build from the repository root with `docker build -f slack/Dockerfile .` to include jarvis-common. Run as UID/GID 10001 with outbound access to the backend and HTTPS access to slack.com.
 
+## Connect a Slack bot without Terminal
+
+### Create and install the app
+
+1. Open [Your Apps](https://api.slack.com/apps) and choose **Create New App** → **From a manifest**. Select the workspace where Jarvis will run.
+2. Choose **YAML**, replace the sample with the manifest below, review the permissions and create the app.
+3. Open **OAuth & Permissions** and select **Install to Workspace**. Approve the permissions or request approval from a workspace administrator. Reinstall the app if you change its scopes later.
+4. Copy the **Bot User OAuth Token** (`xoxb-…`) from **OAuth & Permissions**. Keep it private and paste it only into the matching field in Jarvis.
+
+```yaml
+display_information:
+  name: Jarvis
+  description: Personal AI assistant
+  background_color: "#16213E"
+features:
+  bot_user:
+    display_name: Jarvis
+    always_online: true
+  app_home:
+    home_tab_enabled: false
+    messages_tab_enabled: true
+    messages_tab_read_only_enabled: false
+oauth_config:
+  scopes:
+    bot:
+      - users:read
+      - users:read.email
+      - channels:read
+      - channels:history
+      - groups:read
+      - groups:history
+      - im:read
+      - im:history
+      - im:write
+      - mpim:read
+      - mpim:history
+      - chat:write
+settings:
+  org_deploy_enabled: false
+  socket_mode_enabled: false
+  token_rotation_enabled: false
+```
+
+### Fetch the IDs and save
+
+1. In Jarvis, open **Connectors**, choose **Add connector**, then select **Slack**. In **Add Slack**, paste the token into **Bot User OAuth Token** and choose **Fetch IDs**.
+2. Jarvis calls `POST /api/v1/settings/slack/verify` to look up the token's workspace and bot user with Slack `auth.test`. Review the populated **Workspace ID** (`team_id`) and **Service account user ID** (`user_id`). Fetching IDs does not save the connector.
+3. Select **Save** to activate sending and receiving. Users can DM Jarvis in the app's **Messages** tab. Invite the app to each channel it should monitor. The worker polls Slack, so no event subscription, public callback or Socket Mode connection is needed.
+
+**Manual fallback.** If **Fetch IDs** is unavailable, open the workspace in Slack's web client. Copy the `T…` segment from `https://app.slack.com/client/T…/…`. Open the Jarvis bot's profile in that workspace and use **More** → **Copy member ID** if available. Enter that `U…` or `W…` value as the service account user ID. Your own member ID, the app ID (`A…`) and the bot ID (`B…`) cannot identify the bot user. If Slack rejects the token, check the installation and recopy the token. Manual IDs cannot fix an invalid token.
+
+**Bot limitations.** Slack can deny bot access to `conversations.replies` in public and private channels. The worker collects replies before advancing the channel cursor, so a denied thread read can stall the entire channel. For full channel thread coverage, use a dedicated user token with reply access. Personal mining separately requires a user token (`xoxp-…`). The bot manifest grants no personal mining access.
+
 ## Deployment
 
 The deployment supplies the private backend origin in `JARVIS_URL` and a Slack-scoped backend bearer secret in `JARVIS_WORKER_TOKEN`. Never put a Slack token in these settings. Each process handles one lease at a time. Scale through backend job claims.

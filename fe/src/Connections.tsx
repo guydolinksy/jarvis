@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react'
 import { Alert, Button, Card, Modal, Empty, Flex, Form, Input, Popconfirm, Select, Typography } from 'antd'
 import { api, queryClient, servicePath, type ServiceIdentity, isPersonalPlatform, platforms, requested, required, split, useAction, useData, type Platform } from './api'
 import { ArrowLeftOutlined, ArrowRightOutlined, SaveOutlined, ReloadOutlined, DeleteOutlined, EditOutlined, PlusOutlined } from '@ant-design/icons'
+import { SlackSetup, useSlackLookup } from './SlackSetup'
 import { MattermostSetup } from './MattermostSetup'
 import { IconAction, closeIcon, deletePrompt, rowClick, DashboardSection, LastUpdated, QuickAction, Retry } from './ui'
 
@@ -22,13 +23,13 @@ const identities = {
 const setupHelp = {
   jabber: 'Ask your Jabber administrator for the dedicated account, XMPP server and optional XEP-0055 directory domain. Jarvis uses this server for the account’s credentials and the directory for email lookups.',
   teams: 'Use a dedicated work account that can sign in without interactive prompts. Choose its Teams Web region.',
-  slack: 'Choose a dedicated Slack account. Copy its member ID from the profile and the workspace ID from the workspace URL. Use a token for that account in the same workspace.',
+  slack: <SlackSetup/>,
 }
 const fieldHelp = {
   jid:'Enter the bare account address, for example jarvis@example.org. Omit the resource suffix.',
   host:'Enter the trusted server that will receive the account credentials, for example xmpp.example.org. Omit the scheme and port.',
   team_id:'The ID begins with T, as in app.slack.com/client/T12345678/…',
-  user_id:'Use the member ID beginning with U or W. A display name will not work.',
+  user_id:'Copy the bot’s member ID from its Slack profile. The member ID starts with U or W.',
   username:'Enter the full sign-in address, for example jarvis@example.org.',
 }
 type Fields = {
@@ -46,10 +47,12 @@ function ServiceForm({platform,config,reload}:{platform:Exclude<Platform,'matter
   const {busy,run}=useAction()
   const jabber=platform==='jabber'
   const teams=platform==='teams'
-  const password=jabber || teams
+  const slack=platform==='slack'
+  const lookup=useSlackLookup(form)
   const path=servicePath(platform,config)
   const fields=Object.entries(identities[platform]) as ['host'|'jid'|'team_id'|'user_id'|'username',string][]
   function save(values: Fields) {
+    if (slack) lookup.cancel()
     const account=Object.fromEntries(fields.map(([key])=>[key,(values[key]??'').trim()]))
     const changed=fields.some(([key])=>account[key]!==config[key])
     if ((!config.configured || changed) && !values.secret) {
@@ -59,7 +62,7 @@ function ServiceForm({platform,config,reload}:{platform:Exclude<Platform,'matter
       ...(values.name?.trim()?{name:values.name.trim()}:{}),
       ...(teams?{region:values.region}:{}),
       ...(jabber?{search_jid:(values.search_jid ?? '').trim().toLowerCase(),muc_domains:split(values.muc_domains?.toLowerCase())}:{}),
-      ...(values.secret?{[password?'password':'token']:values.secret}:{})}
+      ...(values.secret?{[slack?'token':'password']:values.secret}:{})}
     if (config.configured && !changed && !values.secret &&
         (!teams || values.region===(config.region ?? 'emea')) &&
         (!jabber || (body.search_jid===(config.search_jid ?? '') &&
@@ -73,8 +76,18 @@ function ServiceForm({platform,config,reload}:{platform:Exclude<Platform,'matter
   return <Flex vertical gap={12}>
     <details><summary style={{cursor:'pointer'}}>Setup help</summary>{setupHelp[platform]}</details>
     <Form form={form} layout="vertical" autoComplete="off" disabled={busy} onFinish={save}
+      onValuesChange={slack ? lookup.onChange : undefined}
       initialValues={{...config,name:config.configured ? config.name || platforms[platform] : undefined,...(teams?{region:config.region ?? 'emea'}:{}),muc_domains:config.muc_domains?.join('\n')}}>
       <Form.Item name="name" label="Connector name" rules={config.configured?required:undefined}><Input placeholder={platforms[platform]} maxLength={100}/></Form.Item>
+      {slack && <>
+        <Form.Item name="secret" label="Bot User OAuth Token" normalize={(value:string)=>value.trim()}
+          extra={config.configured?'Leave blank to keep the current token. Paste a token to fetch IDs.':undefined}>
+          <Input.Password autoComplete="new-password" placeholder="xoxb-…"/>
+        </Form.Item>
+        <Form.Item extra="You can also enter both IDs manually." help={lookup.error || undefined} validateStatus={lookup.error?'error':undefined}>
+          <Button htmlType="button" loading={lookup.loading} onClick={lookup.fetchIds}>Fetch IDs</Button>
+        </Form.Item>
+      </>}
       {fields.map(([key,label])=><Form.Item key={key} name={key} label={label} tooltip={fieldHelp[key]} rules={required}><Input type={teams?'email':'text'}/></Form.Item>)}
       {jabber && <Form.Item name="search_jid" label="XEP-0055 directory service domain"
         rules={[{validator:async (_,raw?:string)=>{
@@ -88,9 +101,9 @@ function ServiceForm({platform,config,reload}:{platform:Exclude<Platform,'matter
       {teams && <Form.Item name="region" label="Teams Web region" rules={required}>
         <Select options={teamsRegions.map(value=>({value,label:value.toUpperCase()}))}/>
       </Form.Item>}
-      <Form.Item name="secret" label={password?'Service password':'Service token'} extra={config.configured?'Leave blank to keep the current credential.':undefined}>
+      {!slack && <Form.Item name="secret" label="Service password" extra={config.configured?'Leave blank to keep the current credential.':undefined}>
         <Input.Password autoComplete="new-password"/>
-      </Form.Item>
+      </Form.Item>}
       {jabber && <Form.Item name="muc_domains" label="Trusted room service domains" extra="One domain per line. Leave blank to skip room joins.">
         <Input.TextArea rows={3}/>
       </Form.Item>}

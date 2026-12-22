@@ -71,10 +71,10 @@ Development is local to this Mac. Never route work to Albert or the old remote c
 
 - common `01a29a68-3459-7832-b169-6fa7f0bc6b56`
 - gs `01a29a05-d2e0-76f0-a9e8-2738e7f748e3`
-- be `01a29b0d-e8ca-72f1-9b0b-6069518b1260`
-- fe `01a29b0d-ebec-7ee0-8c7a-4ced0ac0ca23`
+- be `01a29d11-64fe-7d83-a92a-23f5f9404c05`
+- fe `01a29d11-5ee0-7343-b58d-b4629039edac`
 - chart `01a29a05-d8b9-7161-87c1-eec825c4719a`
-- slack `01a29a66-454e-7270-954d-5acb9f039a68`
+- slack `01a29d11-6211-7351-b040-ae2ff1e8de61`
 - jabber `01a29b0d-e5f6-7501-80d1-55e2c59f599c`
 - mattermost `01a29a66-4420-7e92-99ee-2991024b92c8`
 - jibre `01a29a05-da43-7802-ba45-a856adcb1052`
@@ -84,6 +84,8 @@ Development is local to this Mac. Never route work to Albert or the old remote c
 - local (Compose only) `01a29a03-299e-7380-87bd-6c0125fd1e6c`
 
 ## Walk-in onboarding
+
+On Slack, Jabber, Mattermost and Teams, the direct message that triggers enrollment is for onboarding only. Record activity and deduplication, establish the primary connection and send the welcome. Do not queue that message for LibreChat or generate an interactive reply for it. Subsequent verified messages follow normal processing. This applies to the enrollment trigger, not every first message in a chat.
 
 When no saved read position exists, initialize it to the current time. Persist that starting point so subsequent polls can receive new messages. Do not fall back to historical messages or retain a deleted user's cursor to prevent replay.
 
@@ -118,6 +120,8 @@ Do not hold failed inbound turns or let one failure block later messages. Fail t
 Relay only a completed answer or safe generation error (including HTTP 429) from the exact turn submitted for a verified connector message. Never relay responses generated directly in the LibreChat UI. A one-to-one trigger replies in the original DM, thread and service configuration. A group trigger replies privately to each eligible member, including the original sender, through that member's primary Jarvis connection. Never publish a group-triggered answer in the group. Preserve authorization, deduplication and echo suppression. Do not repeat uncertain sends. This supersedes earlier sender-in-group and LibreChat-only reply rules.
 
 ## Primary Jarvis connection
+
+In the admin user overview, show the saved primary connection independently of invitation history. Match by exact organization-scoped configuration ID. Never infer a primary from platform-only history.
 
 Each eligible member with the group active under opt-out defaults or an explicit choice gets their own LibreChat conversation for that group. Let the user select a primary in My Connections. Set the primary from the verified connection that triggers activation. If the primary is definitively unreachable, clear it. When no primary exists, use all eligible configured connections as for onboarding. The default route is a direct message on Mattermost, Teams, Jabber and Slack. The next verified user DM when no primary exists sets the primary. Preserve account and configuration scope.
 
