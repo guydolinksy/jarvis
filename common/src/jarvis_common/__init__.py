@@ -1,1 +1,1 @@
-"""Shared persistence contracts. Import document types from jarvis_common.mongo."""
+"""Shared persistence contracts (mongo) and connector credential orchestration (sessions)."""

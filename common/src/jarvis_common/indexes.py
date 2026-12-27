@@ -9,6 +9,10 @@ def api_indexes(db: JarvisDatabase) -> None:
         unique=True, partialFilterExpression={'identity': {'$exists': True}},
     )
     db.channel_services.create_index([('org', 1), ('platform', 1)])
+    db.connector_credentials.create_index('expires_at', expireAfterSeconds=0)
+    db.connector_credentials.create_index([('org', 1), ('uid', 1)])
+    db.mcp_credentials.create_index([('org', 1), ('digest', 1)], unique=True)
+    db.mcp_credentials.create_index([('org', 1), ('owner', 1)], unique=True)
     db.channel_inbox.create_index('config_id')
     db.dm_channels.create_index('config_id')
     db.group_events.create_index('config_id')
@@ -20,14 +24,30 @@ def api_indexes(db: JarvisDatabase) -> None:
     db.chat_choices.create_index([('room', 1), ('present', 1), ('active', 1)])
     db.chat_choices.create_index([('org', 1), ('uid', 1), ('present', 1)])
     db.alfred.create_index('token_hash', unique=True)
+    db.alfred_devices.create_index('expires', expireAfterSeconds=0)
+    db.alfred_devices.create_index('token_hash', unique=True)
+    db.alfred_devices.create_index('state_hash', unique=True, sparse=True)
+    db.alfred_devices.create_index([('org', 1), ('uid', 1)])
     db.mining.create_index([('org', 1), ('platform', 1), ('status', 1), ('due', 1)])
     db.memberships.create_index('expires', expireAfterSeconds=0)
     db.sessions.create_index('expires', expireAfterSeconds=0)
     db.logins.create_index('expires', expireAfterSeconds=0)
+    db.telegram_links.create_index('expires', expireAfterSeconds=0)
+    db.telegram_links.create_index([('org', 1), ('uid', 1)])
+    db.telegram_links.create_index([('org', 1), ('config_id', 1)])
+    db.telegram_keyboards.create_index('expires', expireAfterSeconds=0)
+    db.telegram_keyboards.create_index([('org', 1), ('uid', 1), ('config_id', 1)])
+    db.telegram_keyboards.create_index([('org', 1), ('config_id', 1)])
+    db.onboarding_actions.create_index('expires', expireAfterSeconds=0)
+    db.onboarding_actions.create_index([('org', 1), ('uid', 1), ('config_id', 1)])
+    db.onboarding_actions.create_index([('org', 1), ('config_id', 1)])
     db.onboarding_outbox.create_index([('service', 1), ('state', 1), ('created', 1)])
     db.enrollments.create_index([('org', 1)],
                                 partialFilterExpression={'pending_invitation': {'$exists': True}},
                                 name='pending_invitations_by_org')
+    db.enrollments.create_index([('org', 1), ('skills_due', 1)],
+                                partialFilterExpression={'skills_due': {'$exists': True}},
+                                name='pending_skills_by_org_due')
 
 
 def credential_indexes(db: JarvisDatabase) -> None:
@@ -41,7 +61,3 @@ def onboarding_indexes(db: JarvisDatabase) -> None:
     db.cohorts.create_index([('org', 1), ('priority', 1)])
     db.onboarding.create_index([('org', 1), ('owner', 1)])
     db.channel_inbox.create_index([('org', 1), ('pending', 1), ('cid', 1), ('sequence', 1)])
-
-
-def ingestion_indexes(db: JarvisDatabase) -> None:
-    db.records.create_index([('org', 1), ('pending', 1), ('due', 1)])

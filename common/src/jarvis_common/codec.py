@@ -1,7 +1,10 @@
 """Storage encoding. Consumers own the configured Fernet key."""
 import hashlib
 import json
+import re
 from typing import Any, Protocol
+
+_TELEGRAM_SUFFIX = "@telegram.jarvis.invalid"
 
 
 class Cipher(Protocol):
@@ -24,10 +27,31 @@ def ldap_uid(org: str, email: str) -> str:
     address = normalize_email(email)
     if not isinstance(org, str) or not org.strip():
         raise ValueError("Missing organization")
-    if (address.count("@") != 1 or not all(address.split("@"))
+    if (is_telegram_address(address) or address.count("@") != 1 or not all(address.split("@"))
             or any(c.isspace() or ord(c) < 32 or ord(c) == 127 for c in address)):
         raise ValueError("Invalid directory email")
     return digest(org, "email", address)
+
+
+def telegram_uid(org: str, peer: str) -> str:
+    """Key a standalone user across bots by their verified Telegram user ID."""
+    if not isinstance(org, str) or not org.strip():
+        raise ValueError("Missing organization")
+    if not isinstance(peer, str) or not re.fullmatch(r"[1-9][0-9]*", peer):
+        raise ValueError("Invalid Telegram user ID")
+    return digest(org, "telegram", peer)
+
+
+def telegram_address(uid: str) -> str:
+    """Internal address for email-only APIs, never a delivery destination."""
+    if not isinstance(uid, str) or not re.fullmatch(r"[a-f0-9]{64}", uid):
+        raise ValueError("Invalid Telegram UID")
+    return uid + _TELEGRAM_SUFFIX
+
+
+def is_telegram_address(value: object) -> bool:
+    """Reserve the entire domain regardless of the local part."""
+    return normalize_email(value).endswith(_TELEGRAM_SUFFIX)
 
 
 def encrypt(cipher: Cipher, value: Any) -> bytes:

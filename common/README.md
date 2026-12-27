@@ -61,7 +61,7 @@ Store each forward and reverse slot in `identity_bindings` with a unique
 `_id`, organization, canonical UID and opaque binding fingerprint in `key`.
 Write both slots atomically and reject conflicting entries.
 
-Scope onboarding, invitations and delivery by organization and the UID
+Scope domain onboarding, invitations and delivery by organization and the UID
 from `ldap_uid(org, email)`. The worker needs no OIDC configuration or
 claims. Keep the exact LibreChat owner and native account bindings.
 Standalone Jibre exposes only `POST /v1/token`. Send only the normalized
@@ -82,7 +82,7 @@ a suggestion without changing the configured cohort.
 
 On receipt of a verified direct message, record `last_activity_at` even
 before LibreChat is ready. For a new walk-in, create the Jarvis user and
-start onboarding when a cohort matches. Use the same organization and
+start onboarding when a cohort matches. For email-based walk-ins, use the same organization and
 normalized email UID as GS. Store `source="walk_in"`, encrypted email and label, an encrypted
 empty list in `groups`, and a BSON datetime in `expires`.
 
@@ -120,8 +120,9 @@ Each document in `cohorts` has a generated string `_id`, organization
 `org`, a nonempty `group_ids` list, numeric `priority`, encrypted `prompt`,
 suggested `platforms` and encrypted `onboarding_message`. A concrete group
 matches current membership. Automatic LDAP onboarding considers only
-matching concrete group IDs. Default (`null`) applies only to replies to
-new verified walk-in DMs. It triggers no LDAP query and grants no membership or access.
+matching concrete group IDs. For enrollment, Default (`null`) applies only
+to new verified walk-in DMs. A Default skill rule can apply to directory
+users without changing enrollment or granting LDAP membership.
 
 On each new verified DM from an unenrolled walk-in, retry onboarding with
 the cohorts available at receipt. If Default is available, enroll the
@@ -137,6 +138,98 @@ Manual invitations identify the chosen cohort by `cohort_id`.
 delete with `PUT /cohorts/{id}` or `DELETE /cohorts/{id}`. Request bodies
 use `group_ids`, `priority`, `system_prompt`, `platforms` and
 `onboarding_message`. Responses also include the generated `id`.
+
+## Outbound restrictions
+
+In Restrictions, users add category, connection or channel rows and
+choose Drop, Ask or Allow independently for Send as Me and Send as 🧞.
+These settings are saved only. Connectors do not enforce them yet.
+
+`GET` and `PUT` at `/api/v1/settings/restrictions` return `{"rules": [...]}`.
+PUT accepts the same shape with 0–200 rows. Each row has `scope`, `me`
+and `assistant`. Both sender decisions use `drop`, `ask` or `allow`.
+
+| Scope | Additional fields |
+| --- | --- |
+| `category` | `name` and `description` for future classification |
+| `connection` | `platform` and `connection` (exact configuration ID) |
+| `channel` | `platform`, `connection` and `channel` (exact channel ID) |
+
+The intended priority is channel, then connection, then category.
+Within the highest matching scope, Drop takes precedence over Ask,
+then Allow, for the selected sender.
+
+BE derives the organization and owner from the authenticated session.
+Accept no client-supplied owner fields. Store one `Restrictions` document
+in `restrictions` with the owner's UID as `_id`, organization `org` and
+the entire rule list encrypted in `rules`. Scope reads, updates and
+user deletion by both `org` and `_id`. Each save increments the integer
+`users.restrictions_revision` in the same transaction as the rules update
+to serialize saves with user deletion. The first save creates the field.
+
+## Personal MCP credentials
+
+Onboarding manages each user's personal Jarvis credential in LibreChat.
+Generate a 43-character token with `secrets.token_urlsafe(32)`. In
+`jarvis.mcp_credentials`, store one `MCPCredential` per Jarvis UID as
+`_id`, with organization `org`, the 24-hex-character LibreChat ID in
+`owner`, `digest = sha256(raw_token.encode("ascii")).hexdigest()` and
+boolean `active`. Never persist the raw token in this collection. BE API
+startup creates unique indexes on `(org, digest)` and `(org, owner)`.
+
+LibreChat sends `Authorization: Bearer {{JARVIS_USER_KEY}}` to the dedicated
+`jarvis` MCP gateway at `http://mcp:8000/api/mcp`. Give the gateway read-only
+access to this collection and match its `ORG_ID` to BE (default `default`).
+For each request the gateway requires exactly one bearer, looks up the
+active row by organization and digest, and ignores caller identity headers.
+
+For tool listing and calls, the gateway forwards the same personal bearer
+to private BE at `POST /internal/tools` on port 8002. Send the verified
+`uid`, `owner`, `org` and `operation` (`list` or `call`), plus the tool
+`name` and `arguments` for calls. BE independently checks the proof,
+organization, owner binding, enrollment and access flags on every operation.
+Only the gateway serves `/api/mcp`. No service token is involved.
+
+## Private personal sending
+
+Each standalone connector installs `jarvis_common` and starts
+`jarvis_common.personal.start_personal_server(platform, handler=None)` with
+its literal platform name. The daemon listens privately on port 8091.
+Keep this port off public ingress. No internal service bearer is used.
+Connectors use the private BE origin in `JARVIS_URL` on port 8000 for
+`/api/v1/internal/*` and `/api/v1/workers/*`.
+Public BE serves the other routes, including health, on port 8001.
+
+Send `POST /send` with exactly four nonblank UTF-8 JSON string fields,
+`user_id`, `config_id`, `channel` and `text`. Limit text to 4,000 characters.
+Supply a single Content-Length up to 256 KiB. The socket read timeout is
+10 seconds. The listener rejects extra fields, including credentials.
+
+For a supported platform, the session broker posts only `user_id`, `config_id`
+and `channel` to `/api/v1/workers/{platform}/personal`. BE checks current
+owner, configuration, account binding and permission and returns only
+`credential_id`. The broker resolves the temporary MongoDB record
+described below. Its encrypted JSON contains those same three fields plus
+`allow_send`, `config` and `credentials`. Require exact matching values
+and boolean true for `allow_send` before adding the three authorized
+fields to the handler payload. Missing or disabled access returns 403.
+
+The synchronous handler receives the decoded dictionary once and returns
+`(status, body)`. Verify the personal account and destination before sending.
+Never substitute a service identity or log credentials or request bodies.
+Return 200 with `{"message_id":"…"}` on confirmed success. Errors contain
+only `error` with the corresponding value below.
+
+| Status | Error |
+| --- | --- |
+| 403 | `forbidden` |
+| 501 | `unsupported` (returned when no handler is installed) |
+| 422 | `invalid` |
+| 503 | `unavailable` |
+| 502 | `uncertain` |
+
+Handler exceptions and invalid results count as uncertain. Do not retry
+an uncertain send. The listener does not evaluate Restrictions or approvals.
 
 ## Connector identity
 
@@ -163,7 +256,7 @@ Saving an account immediately activates sending and receiving. Removing
 it stops both. Deployment controls, authorization and individual chat
 preferences still apply independently.
 
-`GET /api/v1/internal/{platform}/configs` lists all configured accounts as
+For chat connectors, `GET /api/v1/internal/{platform}/configs` lists all configured accounts as
 `{"configs":[{"config_id":"…","revision":"…"}]}`. All other internal
 connector requests and BE invitation and send calls require
 `X-Jarvis-Config-Id`. Check the configuration against the authorized
@@ -179,14 +272,158 @@ Require an unambiguous native account and normalized email within the
 organization. A verified direct message can precede GS discovery.
 Keep account binding and current group membership checks for group routing.
 A proactive invitation can precede a first login, direct chat or LibreChat account.
-Store encrypted email for proactive invitations and encrypted recipient
+For these four platforms, store encrypted email for proactive invitations and encrypted recipient
 for explicit native sends. A connector must reject
 missing or ambiguous matches. An invitation grants no inbound access.
 
-ChannelRoute stores the connector's encrypted identities snapshot and
+For directory-backed platforms, ChannelRoute stores the encrypted identities snapshot and
 its BSON datetime expiry in identities_until. Require a fresh snapshot
 for inbound routing, scoped to service instance, account and revision.
-Only the connector resolves a directory email to a native member ID.
+For directory-backed platforms, only the connector resolves a directory
+email to a native member ID.
+
+### Telegram private messages
+
+Each Telegram configuration identifies one bot on `api.telegram.org`.
+Use the numeric bot ID from the token prefix for account identity.
+Rotating a token for the same bot preserves the configuration and read
+position. Store long-poll progress in `channel_routes.cursor`, independently
+of per-user bindings.
+
+A private message or plain `/start` can enroll a walk-in through Default
+without sign-in or email. Ignore group updates. Keep the enrollment
+message and linking commands out of LibreChat. For standalone users,
+`telegram_uid(org, peer)` computes `digest(org, "telegram", peer)` from the
+verified, canonical positive decimal user ID string. The UID spans bots
+within the organization. Store `source="telegram"`, encrypted `telegram_peer`,
+no email and an encrypted empty group list on the person. Telegram
+invitation jobs use the UID without email. Resolve delivery only through
+a verified peer for the destination bot and configuration.
+
+Use `telegram_address(uid)` only for downstream APIs requiring an email.
+It produces `<uid>@telegram.jarvis.invalid`. The entire domain is reserved.
+`is_telegram_address(value)` checks the normalized suffix. GS skips these
+addresses and `ldap_uid` rejects them. Never use them for sign-in,
+directory membership or message delivery.
+
+Link Accounts in My Connections is optional, including for existing
+standalone users. Store a short-lived challenge in `telegram_links` with
+the nonce digest as `_id`, organization `org`, `config_id`, domain `uid`,
+bot ID digest `account`, encrypted `email` and UTC BSON datetime `expires`.
+A private start link can claim the challenge once. Record `claim_id`,
+encrypted `peer`, `code_hash` and `attempts` for confirmation. Keep the raw
+nonce and confirmation code out of storage. Check expiry and bot scope
+explicitly. The TTL index only cleans up expired records. Indexes on
+`(org, uid)` and `(org, config_id)` support user and configuration removal.
+
+Require proof of both accounts and explicit confirmation of the Telegram
+ID in the signed-in UI before granting domain access. Serialize changes
+with `users.telegram_link_version`. Keep verified peers in encrypted
+`channel_routes.identities` and reserve both directions in `identity_bindings`.
+Reject conflicting domain bindings. Apply confirmed links only to future
+messages. Leave previous conversations and credentials isolated.
+
+## Alfred device pairing
+
+Alfred opens My Connections so the signed-in user can review the device
+name and explicitly confirm pairing within ten minutes. Only the owner
+can list or revoke their devices. The desktop keeps its credential in
+the OS credential store and checks status with that bearer. A pending
+device receives 202, an active device receives 200, and an invalid,
+expired or revoked credential receives 403.
+
+Store devices in `alfred_devices`, separate from Alfred upload tokens.
+Both states have an opaque string `_id`, `org`, `name` and a unique
+`token_hash`. Store only hashes of the credential and pairing state.
+
+- `PendingAlfredDevice` adds a unique `state_hash` and UTC BSON date
+  `expires`. Check expiry explicitly when previewing or registering.
+  The TTL index handles cleanup.
+- `ActiveAlfredDevice` adds the signed-in owner's `uid` and UTC BSON date
+  `created_at`. Registration atomically consumes the unexpired state by
+  unsetting both `state_hash` and `expires` while setting the owner and
+  creation time. Preserve the device ID and credential hash.
+
+The sparse unique state index excludes active devices. Scope listing and
+revocation by the indexed pair `(org, uid)` and include the device ID
+when revoking.
+
+## Email and Outlook
+
+In My Connections, each administrator-defined email site has its own
+IMAP password and Allow send setting (off by default). SMTP inherits
+the IMAP password by default. Owners can set a separate SMTP password.
+Both logins use the signed-in email address. Only administrators set
+hosts and ports. Keep service SMTP for onboarding separate from personal
+sending. Outlook uploads remain independent of Jabber uploads.
+
+`GET /api/v1/platforms` includes one email entry per configuration,
+including saved stale entries. Return `platform=email`, `name`,
+`configured`, `status`, `continuous` and `config` with `config_id`,
+`allow_send` and `smtp_inherit`. Names can repeat. Never return passwords.
+`PUT /api/v1/platforms/email` accepts only that config and a
+`credentials` object with optional `password` and `smtp_password`.
+Retain omitted secrets only for unchanged bindings. Require passwords for
+new or changed bindings and a new SMTP override. Inheritance clears
+the override. Use `DELETE /api/v1/platforms/email?config_id=…` to revoke
+one site and supply a configuration ID query parameter for individual sync.
+
+### Import grant lifetime
+
+The optional `grant_epoch` string in `alfred` and `mining` identifies one
+continuous grant. Preserve it through credential rotation and checkpoint
+updates. Issue a fresh value when the owner reconnects after revocation.
+
+### Alfred upload tokens
+
+Keep both upload tokens in `alfred` as separate documents with unique
+`token_hash` values. Jabber uses the user's UID as `_id` and omits
+`platform` and `uid`. Outlook uses `digest(org, uid, "outlook")` as `_id`
+and stores `uid` and `platform="outlook"`. Verify the organization and
+upload platform before accepting records. Remove both tokens on user
+deletion.
+
+### Personal inbox mining
+
+Store the email service in `channel_services` with `platform="email"` and
+encrypted settings. As with Mattermost, pin the selected service in
+`mining.config_id` and keep the personal configuration, credentials and
+checkpoint encrypted. Use the verified user's email as the IMAP username.
+Keep the personal app password separate from the SMTP service password.
+Store any generated personal access token ID inside encrypted
+`credentials`. The optional `continuous` flag controls recurring mining.
+
+Enable `email` in `CONNECTORS_ENABLED`. Validate the current site and
+SMTP binding before sending. Personal sends resolve only `smtp_host`,
+`smtp_port` and the owner's email as `username` in config, plus the
+effective SMTP `password` in credentials. Never include the SMTP override
+in a mining claim.
+
+Use `POST /api/v1/workers/email/claim` for inbox work. The claim includes
+`config` with `config_id`, `imap_host`, `imap_port` and `username`, plus
+`credential_id`. Resolve only the IMAP password via `claim_credentials`.
+Read INBOX using implicit TLS. Use the
+existing `/{job_id}/heartbeat`, `/{job_id}/page` and `/{job_id}/finish`
+routes under the same worker prefix. Advance the checkpoint only after
+BE accepts the page. BE schedules the next run five minutes after success.
+
+### SMTP onboarding
+
+Reuse `onboarding_outbox` with the selected email service ID in `service`.
+On claim, set `state` to `granted` and store only the lease digest in
+`lease`. Match the result to that job and lease.
+
+Post `{}` to `/api/v1/workers/email/outbound/claim`.
+BE returns 204 when idle. A claim includes `job_id`, `lease`, `config_id`,
+`smtp_host`, `smtp_port`, `username`, `credential_id`, `recipient`, `subject`,
+`text` and the ordered `skills` array of `{name, message}` objects.
+When supplied, pair each `skill_urls` entry with the skill at the same
+position for the HTML part only.
+Resolve the service SMTP password via `claim_credentials`. Use implicit
+TLS and the service username as From. Report a definitive
+outcome to `POST /api/v1/workers/email/outbound/{job_id}/result` with
+`lease` and boolean `success`. Do not replay an uncertain send or infer
+failure from a missing result.
 
 ## Interactive channel replies
 
@@ -218,7 +455,7 @@ to the group. Group membership alone grants no access.
 Users can select a primary in My Connections. The verified connection that
 triggers activation becomes primary. If the primary is definitively
 unreachable, clear it. With no primary, use onboarding-style DMs across all
-eligible Mattermost, Teams, Jabber and Slack configurations. The user's
+eligible Mattermost, Teams, Jabber, Slack and Telegram configurations. The user's
 next verified DM establishes the primary. An uncertain send does not
 justify fallback or another attempt.
 
@@ -312,12 +549,14 @@ For automatic invitations, use the Onboarding Message from the matching
 cohort with the lowest numeric priority. Manual invitations use the
 explicitly selected cohort.
 
-BE sends Slack, Jabber, Mattermost and Teams the same invitation content.
+BE sends Slack, Jabber, Mattermost, Teams, Telegram and email the same invitation content.
 `text` contains the raw cohort message. `skills` is an ordered array of
 `{"name": "...", "message": "..."}` objects, empty when none qualify.
 Each connector renders the text followed by the skills in the supplied
 order. Neither BE nor the connectors append a sign-in URL or suggested
-connections. Only Mattermost renders bullets and native action buttons.
+connections. Mattermost uses bullets and native action buttons. Telegram
+attaches an inline keyboard to the final welcome chunk when skills are
+present, with one button per skill in the supplied order.
 
 `enrollments.pending_invitation` snapshots only the encrypted
 `onboarding_message`. Keep `enrollments.suggestions` for the separate
@@ -325,31 +564,102 @@ LibreChat greeting. For proactive invitations, encrypt the complete
 `InvitationBody` object in `onboarding_outbox.body`. Explicit native
 recipient sends still encrypt a plain string in that field.
 
+### Slack buttons and labeled invitation links
+
+BE stores one `OnboardingActions` document in `onboarding_actions` keyed
+by invitation job ID. Bind it to `org`, `uid`, `platform`, `config_id` and
+`configuration`. Encrypt the ordered `actions` and any `peer` and `channel`
+bindings. Use `version` for concurrent changes. API startup indexes
+`(org, uid, config_id)` and `(org, config_id)` for cleanup and creates a
+zero-delay TTL index on the UTC BSON date `expires`. Check the 24-hour
+expiry on every use, even if MongoDB has yet to delete the record.
+
+Slack receives opaque `callback_data` in skill order and handles Block Kit
+actions through Socket Mode. Bind each button to the actual welcome post in
+the intended DM. Check the current configuration, workspace, recipient,
+DM and post before atomically consuming a button. Submit its stored skill
+name once as the verified user's reply. Update the original post with
+the remaining buttons in order, guarding against stale updates.
+
+Teams, Jabber and HTML email use the parallel `skill_urls` array to link
+each skill name. Preserve authored links and omit generated action URLs
+from plain text. Opening or previewing a link does not consume it. Only
+the authenticated intended owner can confirm an unexpired action once.
+Teams and Jabber submit the stored name as a private reply. Email opens
+the corresponding setup information in Jarvis.
+
 ### Skill access and onboarding
 
-Saving a skill activates it for its allowed groups. The admin editor uses
-a group dropdown and a table with one row per selected group. Skill
-requests and responses contain 1–100 unique group IDs in `groups`, each
-represented by an object with `group_id`, `show_in_onboarding` and
-`onboarding_message`. Skills have no publication switch or skill-wide
-onboarding fields. Default (`null`) cannot grant access.
+Resources shows the owner's native LibreChat skills. Manual pulls and all
+three automatic installation modes match skills by native name and add
+missing skills to the owner's account.
+If checksums differ, offer an explicit pull and preserve personal edits
+until the owner chooses to replace them. Jarvis keeps catalog definitions
+in `resource_catalog`. Personal agents and prompt templates continue to
+use `resource_copies`.
+
+When `push` or `always` wins, add only the catalog ID to the owner's
+`enrollments.pending_skills` list. Deduplicate IDs with `$addToSet`.
+Keep skill content and credentials out of the queue. Set `skills_due`
+to the current UTC BSON datetime and generate a fresh `skills_revision`
+string when queuing work. The API worker claims the earliest due enrollment
+in its organization by advancing the due time two minutes. It matches
+the revision when removing processed IDs and unsets all three queue
+fields once the list is empty. A stale worker cannot clear a newer batch.
+
+Each row in Allowed groups, including Default, has one dropdown. Choosing
+`option`, `push` or `always` on Default includes the skill in the
+priority decision for everyone at onboarding, including directory users.
+
+| Choice | Mode | What happens |
+| --- | --- | --- |
+| Available in UI | `pull` | Eligible users can pull the skill from Resources. Onboarding takes no action. |
+| Auto install | `push` | Silently install a personal copy. |
+| Highlight in onboarding | `option` | Automatically install a personal copy before sending the welcome, then highlight the skill with its required message. |
+| Auto use | `always` | Silently install a personal copy and enable native LibreChat `alwaysApply`. |
+
+Only Highlight in onboarding enables the message editor and requires a nonblank
+message. Preserve the text when changing modes. Allow saving the mode
+and message before a cohort lists a directory group. For such groups,
+show a warning icon with a tooltip explaining that onboarding actions
+require a configured cohort. Keep the settings when the group leaves all
+cohorts. All three automatic modes work on Default even without a Default cohort.
+
+A verified button click or confirmed action link submits `Onboard skill <name>`
+as a visible, normal LibreChat user turn using the stored skill name.
+Typed replies pass through unchanged. Neither action nor a typed reply
+installs a skill.
+
+On import, retain explicit group rules and honor an explicit Default row.
+If Default is absent, copy the imported `option`, `push` or `always` mode and message
+to Default. When several distinct choices qualify, let the administrator
+choose in the import draft. Export each mode and its saved message unchanged.
+Preserve existing selections and personal edits.
+
+Skill requests and responses contain 1–100 rows with unique group IDs in
+`groups`. Each row contains `group_id`, `mode` and a string
+`onboarding_message`. LDAP groups require current membership. A Default
+row uses `group_id: null`. Keep offered skills accessible to their
+recipients. Default pull alone remains limited to Default walk-ins with
+a configured Default cohort. Default grants no access to other groups'
+skills, agents or prompt templates.
 
 In `resource_catalog`, use the generated `_id` as the resource ID. Store
 `kind` and the list of allowed group IDs in `groups` for indexed access
 checks. Omit `enabled` for skills. Encrypt `ResourceContent` in `content`,
 including kind, name, description, the `skills.md` body and the per-group
 rows in `skill_groups`. Derive the indexed IDs from those same rows.
+An indexed null alone cannot authorize access. Check the Default row
+and its eligibility conditions before granting the skill.
 
-Require a nonblank message for each group with onboarding turned on.
-For each skill, consider only current memberships with
-`show_in_onboarding=true` whose concrete group ID appears explicitly in
-at least one cohort. Default (`null`) cannot qualify a group. Omit the
-skill from the message list if no group qualifies.
-
-Each eligible group takes the lowest numeric priority of the cohorts
-that list it. Choose one message per skill from the group with the lowest
-number. Sort the selected messages by their winning groups' priorities,
-lowest first. Equal priorities have no tie-breaker for selection or ordering.
+For onboarding, ignore directory groups without a configured cohort.
+Each matching row uses the lowest numeric priority of the cohorts that
+list its group. Default `option`, `push` and `always` rank last if no cohort lists
+Default. Select one matching row per skill by lowest numeric priority,
+including `pull`. A winning `pull` suppresses lower-priority offers and
+automatic pushes. Only winning `option` rows add messages to the welcome.
+Order them by ascending priority. Equal priorities have no tie-breaker
+for selection or ordering.
 
 Agents and prompt templates retain their `enabled` flag and list of
 string group IDs.
@@ -390,17 +700,38 @@ accounts, conversations and files untouched. Members of configured groups
 are eligible for fresh discovery and onboarding on the next sync.
 
 Mining page receipts and scrapers can carry an optional `uid` for cleanup.
-A missing UID does not establish ownership. A record's `purging` list
-identifies users awaiting search index refresh and never grants access.
+A missing UID does not establish ownership.
+
+## Imported content and retention
+
+Use `search_conversations` for keyword searches and paginated chronological
+reviews over a time range. Check current owner and source authorization on
+every read. Use storage time so reviews include late imports.
+
+Store originals in private RustFS separately from durable personal files
+and task state. Elasticsearch holds searchable content, source identity,
+owner grants, the object key, storage time and the same expiry instant as
+the original. BE reconciles partial writes, revocations, deletions and
+expiry across both stores. `JARVIS_RECORD_RETENTION_DAYS` is a positive
+integer defaulting to 90 and applies only to new imports.
+
+MongoDB holds operational state, including credentials, grants, collector
+checkpoints and mining page hashes for deduplication. Keep imported content,
+per-message ingestion receipts, source metadata and object keys out of
+MongoDB. The organization’s `analytics.record_clock` orders writes and
+review cutoffs. The owner's `onboarding.expired_records_through` tracks
+coverage lost to expiry. Both are aggregate UTC BSON dates.
 
 ## Index ownership
 
 Call the functions in `jarvis_common.indexes` at the original consumer
 startup points. BE uses api_indexes, credential_indexes when Jibre is
-configured, onboarding_indexes and ingestion_indexes. GS needs no index setup.
+configured and onboarding_indexes. GS needs no index setup.
 Worker reconciliation uses full indexes on enrollments by organization
 and ID and on people by organization, source and expiry. The partial
 invitation index covers only enrollments with pending invitations.
+API startup also indexes `(org, skills_due)` on enrollments with a
+`skills_due` field for the native skill push worker.
 API startup indexes service discovery by organization and platform.
 A unique index on organization, platform and identity applies only
 to documents with an identity. Configuration cleanup uses `config_id`
@@ -416,34 +747,91 @@ the string `_id` and keep the raw token out of storage. Bind the action to
 Store `created_at` as a UTC BSON Date. The connector can extend
 `MattermostAction` with additional binding fields.
 
-## Dedicated connector service credentials
+## Telegram onboarding buttons
 
-Build connectors from the repository root and install ./common including
-its cryptography dependency. BE calls jarvis_common.connector_credentials.seal(
-platform, credential_id, bearer, secret) with strings and writes the resulting
-ConnectorCredential to jarvis.connector_credentials. Its string _id is the
-credential_id and ciphertext is BSON binary. Store the optional credential_id
-on the selected ChannelService. Keep credential IDs distinct across
-configurations. Replace or remove the previous projection atomically with
-service updates, deletion and bearer rotation.
+BE owns the actions. The connector needs only its existing read access
+to service credentials. It receives `callback_query` updates through long
+polling and acknowledges them with `answerCallbackQuery`.
 
-For Teams, store the dedicated username and password in encrypted service
-settings supplied through the admin UI. Publish only the password in the
-encrypted credential document. Both `seal` and `open_credential` use
-platform `teams` and the configuration bearer `TEAMS_CONFIG_TOKEN`.
-Reserve `TEAMS_MCP_TOKEN` for MCP authentication. Teams has no personal
-ingestion credentials.
+Store one `TelegramKeyboard` in `telegram_keyboards` per welcome with skills.
+Use the digest of a random keyboard ID as `_id`. Store `org`, `config_id`,
+Jarvis `uid`, the bot and activation digest in `account`, and the Telegram
+user ID digest in `peer`. Encrypt the ordered remaining skill names and
+tokens in `buttons`. Advance `version` when consuming a button. Bind
+`message_id` to the digest of the final message ID returned by Telegram.
+Reject clicks until that binding exists.
 
-After each configuration or identities response, use MONGO_URL with only
-find permission on jarvis.connector_credentials. Fetch by the returned
-credential_id using the default _id index. Call
-`open_credential(platform, credential_id, bearer, document)` with the exact
-configuration bearer. On lookup failure or ValueError, stop using the
-credential and discard stale secrets. Never log credentials or send service
-secrets in metadata.
+BE API startup creates the TTL index on the UTC BSON date `expires` and
+cleanup indexes on `(org, uid, config_id)` and `(org, config_id)`. Check
+expiry on each click even if MongoDB has yet to remove the document.
 
-Use a distinct high-entropy bearer per platform. HKDF-SHA256 derives a
-Fernet key from that bearer with a versioned platform and ID context.
-Connectors need no global encryption key. Anyone with the bearer and
-matching document can recover the secret. Keep existing authorization
-and policy checks in place.
+Use opaque `callback_data`. Check the 24-hour expiry, organization,
+configuration, bot, Telegram user, current Jarvis binding, private chat
+and exact welcome message before consuming an action. Invalid, expired
+or duplicate clicks must leave other actions untouched. Atomically
+consume the selected action and submit its stored skill name once as
+the verified user's ordinary reply. Never use callback text as input
+or add a command prefix.
+
+Update the original welcome using the remaining buttons in their
+original order. Prevent stale edits from restoring consumed buttons.
+Clear the keyboard when no buttons remain.
+
+## Connector credentials in MongoDB
+
+BE reads `CONNECTOR_CREDENTIAL_KEYS` as a JSON object mapping each enabled
+platform, including email, to a distinct random secret of at least 32 ASCII
+characters. Give each connector's orchestration runtime only its own `CREDENTIAL_KEY` and a
+`MONGO_URL` with find permission on `jarvis.connector_credentials`.
+These keys encrypt data at rest. Keep them out of headers, requests and
+logs. Connectors do not receive the global encryption key.
+
+BE uses `jarvis_common.connector_credentials.seal(platform, credential_id, key, secret)`.
+Only the trusted `jarvis_common.sessions` broker reads MongoDB and opens
+grants in connector runtimes. Keep database access and encryption keys
+out of protocol adapters. HKDF-SHA256
+derives a Fernet key bound to the version, platform and credential ID.
+Store the string ID as `_id` and BSON binary as `ciphertext`. Look up the
+exact ID and discard stale secrets on any failure.
+
+For service credentials, store the selected ID on `ChannelService`. Keep
+IDs distinct per configuration and replace or remove old records on
+updates, deletion and key rotation. Teams projects only the service
+password and Telegram only the bot token. On configuration fetch, BE issues
+or refreshes the sealed service record with UTC BSON `expires_at` 60 seconds
+after issuance. Service records omit `uid` entirely.
+
+When establishing a session from fresh configuration, promptly call
+`jarvis_common.sessions.service_credential(platform, credential_id)` or
+await `jarvis_common.sessions.service_credential_async(platform, credential_id)`.
+Both return a native secret string. Each lookup checks expiry and rejects
+owner grants. The broker caches only the MongoDB client. On failure, stop
+session setup and obtain fresh configuration before trying again.
+
+Every Slack service requires both a bot token (`xoxb-`) and a Socket Mode
+app token (`xapp-` with `connections:write`). Keep both in encrypted settings.
+On edit, retain an omitted token and reject attempts to clear either one.
+A configuration missing either token cannot run until corrected.
+
+Publish separate encrypted credential records. The Slack worker requires
+both references in `SlackServiceCredentials`, `credential_id` for the bot
+and `app_credential_id` for the app. BE derives the app reference from
+the bot reference stored on `ChannelService`. Revoke both records on
+rotation or removal. Keep personal send credentials separate.
+
+For each personal send or worker claim, BE generates a fresh random ID,
+seals the JSON payload and adds `org`, `uid` and UTC BSON `expires_at`
+60 seconds after issuance. Delete records by organization and UID during
+user cleanup. API startup indexes those fields and creates a zero-delay
+TTL index on `expires_at`. The broker checks expiry on every lookup because
+MongoDB can remove expired rows later.
+
+Mining claims at `POST /api/v1/workers/{platform}/claim` and service email
+outbound claims return `credential_id` in place of plaintext secrets.
+Keep job IDs, leases and outcome handling unchanged. Call
+`jarvis_common.sessions.claim_credentials(platform, job)` to resolve the
+encrypted JSON containing exactly `job_id` and `credentials`. The helper
+checks the job ID and mining owner and returns the credentials dictionary.
+Outbound SMTP claims omit `user_id` but still require an owner grant. Email returns
+only `password` for the applicable job. Never reuse a stale credential,
+log a secret or repeat an uncertain send.

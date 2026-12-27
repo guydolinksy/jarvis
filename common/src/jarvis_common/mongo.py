@@ -41,6 +41,8 @@ class InvitationDelivery(TypedDict):
 
 class User(Document):
     org_id: str
+    restrictions_revision: NotRequired[int]  # Created on first save.
+    telegram_link_version: NotRequired[int]
     primary_connection: NotRequired[str]
     primary_peer: NotRequired[Ciphertext]
     primary_version: NotRequired[str]
@@ -85,11 +87,12 @@ class IdentityBinding(Document):
 
 
 class Person(OrganizationDocument):
-    """Key by ldap_uid(org, email). Only expired rows may clear email."""
+    """Key domain users by ldap_uid and standalone Telegram users by telegram_uid."""
 
-    email: Ciphertext | None
+    email: NotRequired[Ciphertext | None]  # Absent or null for standalone Telegram users.
+    telegram_peer: NotRequired[Ciphertext]
     label: Ciphertext
-    source: Literal["gs", "walk_in"]
+    source: Literal["gs", "walk_in", "telegram"]
     discovered_at: datetime  # UTC start of this person's current lifecycle.
     expires: datetime
     groups: Ciphertext
@@ -114,7 +117,7 @@ class WalkInError(Document):
 
 
 class Cohort(OrganizationDocument):
-    """Generated string _id. None matches everyone without conferring membership."""
+    """None selects walk-in enrollment and can supply a Default skill priority."""
 
     group_ids: list[str | None]
     priority: int
@@ -129,15 +132,20 @@ class PendingInvitation(TypedDict):
 
 class Enrollment(OrganizationDocument):
     enrolled_at: datetime  # UTC start of this enrollment.
+    default_walk_in: NotRequired[bool]
     prompt: Ciphertext
     suggestions: NotRequired[list[str]]  # Separate LibreChat greeting only.
     pending_invitation: NotRequired[PendingInvitation]
+    pending_skills: NotRequired[list[str]]  # Catalog IDs only.
+    skills_due: NotRequired[datetime]
+    skills_revision: NotRequired[str]
 
 
 class Onboarding(OrganizationDocument):
     uid: str
     owner: str
     prompt: Ciphertext
+    expired_records_through: NotRequired[datetime]
     sync_pending: NotRequired[bool]
     verified_until: NotRequired[datetime]
     url: str
@@ -161,6 +169,8 @@ class Invitation(Document):
     service: str  # Stable config_id.
     created: datetime
     state: str
+    contact: NotRequired[bool]
+    lease: NotRequired[str]  # Digest of the SMTP worker lease for a granted send.
     email: NotRequired[Ciphertext]
     recipient: NotRequired[Ciphertext]
     body: NotRequired[Ciphertext]  # InvitationBody or a string for explicit native sends.
@@ -169,6 +179,14 @@ class Invitation(Document):
     configuration: NotRequired[str]
     uid: NotRequired[str]
     org: NotRequired[str]
+
+
+class MCPCredential(OrganizationDocument):
+    """Key by Jarvis UID. Never store the raw personal token."""
+
+    owner: str  # LibreChat owner ID, 24 hexadecimal characters.
+    digest: str  # SHA-256 hex digest of the ASCII token.
+    active: bool
 
 
 class CredentialSync(Document):
@@ -190,12 +208,50 @@ class UserPrompt(Document):
     prompt: Ciphertext
 
 
+RestrictionDecision = Literal["drop", "ask", "allow"]
+
+
+class _SenderDecisions(TypedDict):
+    me: RestrictionDecision
+    assistant: RestrictionDecision
+
+
+class CategoryRestriction(_SenderDecisions):
+    scope: Literal["category"]
+    name: str
+    description: str
+
+
+class ConnectionRestriction(_SenderDecisions):
+    scope: Literal["connection"]
+    platform: str
+    connection: str
+
+
+class ChannelRestriction(_SenderDecisions):
+    scope: Literal["channel"]
+    platform: str
+    connection: str
+    channel: str
+
+
+RestrictionRule = CategoryRestriction | ConnectionRestriction | ChannelRestriction
+
+
+class Restrictions(OrganizationDocument):
+    """Key by owner UID. Encrypt the entire list of 0–200 RestrictionRule rows."""
+
+    rules: Ciphertext
+
+
 ResourceKind = Literal["skill", "agent", "prompt_template"]
 
 
 class SkillGroup(TypedDict):
-    group_id: str
-    show_in_onboarding: bool
+    """Default option, push and always compete at every onboarding. A winning pull suppresses them."""
+
+    group_id: str | None  # None selects Default.
+    mode: Literal["pull", "option", "push", "always"]
     onboarding_message: str
 
 
@@ -211,12 +267,14 @@ class ResourceContent(TypedDict):
 
 class Resource(Scoped):
     kind: ResourceKind
-    groups: list[str]
+    groups: list[str | None]  # A null entry alone never grants access.
     enabled: NotRequired[bool]  # Required for agents and prompt templates only.
     content: Ciphertext
 
 
 class ResourceCopy(Scoped):
+    """Personal agent or prompt template. LibreChat owns personal skills."""
+
     owner: str
     content: Ciphertext
 
@@ -225,32 +283,42 @@ class Analytics(Document, total=False):
     accepted: int
     duplicates: int
     searches: int
+    record_clock: datetime
 
 
 class Alfred(Document):
+    """Jabber uses the UID as _id. Outlook uses digest(org, uid, "outlook")."""
+
     org: str
+    token_hash: str
+    grant_epoch: NotRequired[str]
+    uid: NotRequired[str]
+    platform: NotRequired[Literal["outlook"]]
+
+
+class _AlfredDevice(OrganizationDocument):
+    name: str
     token_hash: str
 
 
-class Receipt(Document):
-    hash: str
+class PendingAlfredDevice(_AlfredDevice):
+    state_hash: str
+    expires: datetime
 
 
-class Page(Receipt):
+class ActiveAlfredDevice(_AlfredDevice):
+    uid: str
+    created_at: datetime
+
+
+AlfredDevice = PendingAlfredDevice | ActiveAlfredDevice
+
+
+class Page(Document):
     """Mining page deduplication receipt."""
 
+    hash: str
     uid: NotRequired[str]
-
-
-class Record(Document):
-    org: str
-    version: int
-    users: list[str]
-    purging: NotRequired[list[str]]
-    body: Ciphertext
-    pending: bool
-    due: NotRequired[datetime]
-    lease: NotRequired[str]
 
 
 class Scraper(Document):
@@ -260,8 +328,6 @@ class Scraper(Document):
     lease: NotRequired[str]
     refresh: NotRequired[Ciphertext]
     checkpoint: NotRequired[Ciphertext]
-    pending: NotRequired[Ciphertext | None]
-    version: NotRequired[int]
     blocked: NotRequired[int]
 
 
@@ -269,7 +335,9 @@ class Mining(Document):
     org: str
     uid: str
     platform: str
-    config_id: NotRequired[str]  # Pinned Mattermost site for personal import cleanup.
+    grant_epoch: NotRequired[str]
+    config_id: NotRequired[str]  # Selected Mattermost or email service for personal imports.
+    continuous: NotRequired[bool]
     config: Ciphertext
     credentials: Ciphertext
     checkpoint: Ciphertext
@@ -290,8 +358,94 @@ class ChannelService(OrganizationDocument):
     credential_id: NotRequired[str]
 
 
+class SlackServiceCredentials(TypedDict):
+    """Required worker references. BE derives the app ID from the stored bot ID."""
+
+    credential_id: str  # Bot token.
+    app_credential_id: str  # Socket Mode app token with connections:write.
+
+
 class ConnectorCredential(Document):
+    """BE adds expires_at before publishing. Only owner grants carry uid and require org."""
+
     ciphertext: Ciphertext
+    org: NotRequired[str]
+    uid: NotRequired[str]
+    expires_at: NotRequired[datetime]
+
+
+class PersonalSendCredential(TypedDict):
+    """Encrypted JSON inside a short-lived connector credential."""
+
+    user_id: str
+    config_id: str
+    channel: str
+    allow_send: bool
+    config: dict[str, object]
+    credentials: dict[str, object]
+
+
+class WorkerClaimCredential(TypedDict):
+    """Encrypted JSON for one mining or outbound worker job."""
+
+    job_id: str
+    credentials: dict[str, object]
+
+
+class PersonalEmailConfig(TypedDict):
+    """Owner settings. Service endpoints come from the selected admin configuration."""
+
+    config_id: str
+    allow_send: bool
+    smtp_inherit: bool
+
+
+class PersonalEmailCredentials(TypedDict, total=False):
+    """Omitted passwords may be retained on an unchanged binding."""
+
+    password: str
+    smtp_password: str
+
+
+class TelegramLink(OrganizationDocument):
+    """Pending account link keyed by nonce digest, awaiting signed-in confirmation."""
+
+    config_id: str
+    uid: str
+    account: str  # Bot ID digest.
+    email: Ciphertext
+    expires: datetime
+    claim_id: NotRequired[str]
+    peer: NotRequired[Ciphertext]
+    code_hash: NotRequired[str]
+    attempts: NotRequired[int]
+
+
+class TelegramKeyboard(OrganizationDocument):
+    """Key by random keyboard ID digest. Only a bound welcome can accept clicks."""
+
+    config_id: str
+    uid: str
+    account: str  # Bot and activation digest.
+    peer: str  # Telegram user ID digest.
+    buttons: Ciphertext  # Ordered remaining skill names and opaque tokens.
+    expires: datetime
+    version: int
+    message_id: NotRequired[str]  # Final welcome message ID digest after sending.
+
+
+class OnboardingActions(OrganizationDocument):
+    """One invitation job, keyed by job ID. BE owns the encrypted action list."""
+
+    uid: str
+    config_id: str
+    platform: Literal["slack", "teams", "jabber", "email"]
+    configuration: str
+    expires: datetime
+    actions: Ciphertext
+    version: int
+    peer: NotRequired[Ciphertext]
+    channel: NotRequired[Ciphertext]
 
 
 class MattermostAction(Document):
@@ -473,18 +627,22 @@ class JarvisDatabase(Protocol):
     onboarding: Collection[Onboarding]
     onboarding_outbox: Collection[Invitation]
     credential_sync: Collection[CredentialSync]
+    mcp_credentials: Collection[MCPCredential]
     user_prompts: Collection[UserPrompt]
+    restrictions: Collection[Restrictions]
     resource_catalog: Collection[Resource]
     resource_copies: Collection[ResourceCopy]
     analytics: Collection[Analytics]
     alfred: Collection[Alfred]
-    receipts: Collection[Receipt]
+    alfred_devices: Collection[AlfredDevice]
     pages: Collection[Page]
-    records: Collection[Record]
     scrapers: Collection[Scraper]
     mining: Collection[Mining]
     channel_services: Collection[ChannelService]
     connector_credentials: Collection[ConnectorCredential]
+    telegram_links: Collection[TelegramLink]
+    telegram_keyboards: Collection[TelegramKeyboard]
+    onboarding_actions: Collection[OnboardingActions]
     actions: Collection[MattermostAction]
     channel_routes: Collection[ChannelRoute]
     dm_offsets: Collection[DMOffset]
