@@ -69,13 +69,23 @@ prefix=${IMAGE_PREFIX:-$(yq -er '.global.imagePrefix' "$base/values.yaml")}
     die "Set IMAGE_PREFIX to a real registry path ending in /"
 [[ $(yq -er '.name' "$base/Chart.yaml") == jarvis ]] || die "Expected Jarvis chart"
 release=$(next_patch "$(yq -er '.version' "$base/Chart.yaml")")
-components=(be fe jibre gs slack jabber mattermost teams)
+components=(be fe jibre gs mcp slack jabber mattermost teams telegram email)
 [[ -d common ]] || die "Missing common build context"
+[[ -d connector/alfred ]] || die "Missing connector/alfred build context"
+if ! "$test_run"; then
+    [[ -f alfred/build-release.sh ]] || die "Missing alfred/build-release.sh"
+fi
+dockerfiles=()
 images=()
 tags=()
 files=(Chart.yaml)
 for component in "${components[@]}"; do
-    [[ -f $component/Dockerfile ]] || die "Missing $component/Dockerfile"
+    case "$component" in
+        slack|jabber|mattermost|teams|telegram|email) dockerfile="connector/$component/Dockerfile" ;;
+        *) dockerfile="$component/Dockerfile" ;;
+    esac
+    [[ -f $dockerfile ]] || die "Missing $dockerfile"
+    dockerfiles+=("$dockerfile")
     dir=charts/$component
     values=$dir/values.yaml
     repo=$(yq -er '.image.repository' "$base/$values")
@@ -98,13 +108,47 @@ for component in "${components[@]}"; do
     images+=("$prefix$repo:$next")
 done
 
+if ! "$test_run"; then
+    # Never allow output from an earlier attempt to satisfy the release checks.
+    desktop="$PWD/$lock/alfred"
+    mkdir "$desktop"
+    printf 'Building Alfred %s\n' "$release"
+    bash alfred/build-release.sh "$release" "$desktop"
+    package_alfred() {
+        local name=$1 versioned=$2 artifact="$desktop/$1"
+        [[ -f $artifact && -s $artifact && ! -L $artifact ]] ||
+            die "Missing or empty Alfred artifact: $name"
+        mv "$artifact" "$lock/downloads/$versioned"
+        ln -s "$versioned" "$lock/downloads/$name"
+    }
+    mkdir "$lock/downloads"
+    package_alfred Alfred.dmg "Alfred-$release.dmg"
+    package_alfred alfred-linux "alfred-linux-$release"
+    if [[ $OSTYPE == darwin* && -z ${ALFRED_WINDOWS_BUILDER:-} ]]; then
+        printf 'Skipping Alfred for Windows. ALFRED_WINDOWS_BUILDER is unset on macOS.\n'
+    else
+        package_alfred Alfred-Setup.exe "Alfred-Setup-$release.exe"
+    fi
+    output="$PWD/dist/alfred"
+    mkdir -p "$output"
+    # Install each target before switching its stable download link.
+    for link in "$lock/downloads/"*; do
+        [[ -L $link ]] || continue
+        target=$(readlink "$link")
+        mv -f "$lock/downloads/$target" "$output/$target"
+        mv -f "$link" "$output/${link##*/}"
+    done
+    printf 'Alfred packages ready in %s\n' "$output"
+fi
+
 for i in "${!components[@]}"; do
     component=${components[i]}
     case "$component" in
-        be) docker build --target production --tag "${images[i]}" --build-context common=./common "$component" ;;
+        be) docker build --target production --tag "${images[i]}" \
+            --build-context common=./common --build-context alfred_connector=./connector/alfred "$component" ;;
         jibre) docker build --tag "${images[i]}" --build-context common=./common "$component" ;;
-        gs|slack|jabber|mattermost|teams) docker build --tag "${images[i]}" --file "$component/Dockerfile" . ;;
-        *) docker build --tag "${images[i]}" "$component" ;;
+        fe|mcp) docker build --tag "${images[i]}" "$component" ;;
+        *) docker build --tag "${images[i]}" --file "${dockerfiles[i]}" . ;;
     esac
 done
 if ! "$test_run"; then
