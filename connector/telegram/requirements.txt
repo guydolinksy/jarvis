@@ -1,0 +1,5 @@
+httpx>=0.28,<1
+pydantic>=2,<3
+starlette>=0.41,<2
+uvicorn>=0.31,<1
+pymongo>=4.13,<5
