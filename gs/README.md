@@ -45,7 +45,9 @@ A changed normalized email creates a new identity. GS never transfers bindings t
 
 GS reads the organization’s cohorts from MongoDB and queries each distinct concrete ID in their `group_ids` lists once. GS publishes all observed memberships. For LDAP onboarding, BE selects the lowest numeric priority among cohorts matching an observed group ID.
 
-Default (`null`) applies only when an unenrolled walk-in sends a new verified direct message. Adding Default alone sends no welcome. Default triggers no LDAP membership search, takes no part in LDAP cohort selection and grants no access.
+Default (`null`) supports walk-in onboarding and explicitly assigned Default skills. Adding Default alone sends no welcome. Default triggers no LDAP membership search, takes no part in LDAP cohort selection and grants no group membership.
+
+GS skips addresses ending in `@telegram.jarvis.invalid` before deriving LDAP user IDs. These internal Telegram addresses cannot establish directory membership. GS still publishes the group catalog and other eligible members.
 
 For each group it escapes the exact configured ID as an LDAP filter value, substitutes it for `{group}` in `LDAP_USER_FILTER` and searches under `LDAP_BASE_DN`. The filter must restrict results to members of that group. Put any account exclusions in the same filter. GS trusts the email attribute on the returned user object and performs no separate user lookup. A person returned by multiple groups receives the combined memberships.
 

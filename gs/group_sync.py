@@ -9,7 +9,7 @@ from pymongo import MongoClient, UpdateOne
 from pymongo.read_concern import ReadConcern
 from pymongo.write_concern import WriteConcern
 
-from jarvis_common.codec import digest, encrypt, ldap_uid
+from jarvis_common.codec import digest, encrypt, is_telegram_address, ldap_uid
 from jarvis_common.mongo import JarvisDatabase, Person
 
 
@@ -99,6 +99,8 @@ def synchronize(cfg, scan):
         people = {}
         catalog, members = scan(sorted(allowed))
         for member in members:
+            if is_telegram_address(member.email):
+                continue
             uid = ldap_uid(cfg.org_id, member.email)
             if uid in people or not member.groups <= allowed:
                 raise ValueError('Duplicate email or unexpected group')
