@@ -1,12 +1,14 @@
 # Mattermost connector
 
 Run one replica as UID/GID 10001. Build from the repository root with
-`docker build -f mattermost/Dockerfile .` to include the shared Python package.
-Set `JARVIS_WORKER_TOKEN` from the Mattermost worker Secret and supply
+`docker build -f connector/mattermost/Dockerfile .` to include the shared Python package.
+Set `CREDENTIAL_KEY` to the Mattermost-specific random secret (at least
+32 ASCII characters) matching the backend's Mattermost entry in
+`CONNECTOR_CREDENTIAL_KEYS`. Supply only this platform's key and
 `MONGO_URL` from a Secret with only the MongoDB `find` privilege on
 `jarvis.connector_credentials`. Restrict egress to MongoDB, the private backend
-and the approved Mattermost sites. Redirects are disabled. The only incoming
-route is the skill button callback described below.
+and the approved Mattermost sites. Redirects are disabled. Keep the private
+personal send listener separate from the skill button callback described below.
 
 One worker process serves multiple sites and multiple dedicated accounts on
 the same site. Saving an account in the management app activates both sending
@@ -23,18 +25,47 @@ identity cache and locks. The worker sends `X-Jarvis-Config-Id` on every other
 internal Mattermost request, including cursor updates, outbound claims, grants
 and results. The native instance remains the site URL. The header is never
 sent to Mattermost or the personal mining API. Invitations are pulled from
-the backend. There is no incoming send endpoint.
+the backend. The personal send listener cannot issue service-account sends.
 
-For every configuration or identity sync response, the worker looks
-up the dedicated service account's `credential_id` by MongoDB `_id`. The shared
-helper opens the encrypted token using the Mattermost worker bearer, platform
-and ID. No global encryption key is needed. Missing or invalid credentials stop
-that operation until a subsequent poll. Personal ingestion still uses backend
-leases and never reads this collection.
+## Trusted workflow host
+
+The image and the Compose source mount both run `python -Bu worker.py`.
+The host reconciles configuration revisions, owns the per-account threads
+and cancellation signals, and handles collection leases. The shared personal
+listener and the native callback listener keep their independent HTTP contracts.
+The host imports the following trusted Python scripts directly. Each linked
+policy describes when its script can act and how to handle an incomplete result.
+
+- [Directory](skills/directory/SKILL.md) verifies service accounts, people and membership.
+- [Inbound](skills/inbound/SKILL.md) refreshes discovery and delivers messages in order.
+- [Onboarding](skills/onboarding/SKILL.md) claims and sends welcomes.
+- [Callbacks](skills/callbacks/SKILL.md) stores and consumes native button actions.
+- [Replies](skills/replies/SKILL.md) verifies existing conversations and sends private replies.
+- [Personal](skills/personal/SKILL.md) sends as the authenticated owner.
+- [Collection](skills/collection/SKILL.md) reads authorized personal history.
+
+`transport.py` handles HTTP, cancellation and site-bound Mattermost REST calls.
+`actions.py` formats native posts. Neither adapter reads credentials from storage.
+Only `backend.py` adds the configuration header. The callback workflow uses
+the separate action collection described below.
+
+Configuration and identity responses reference a service grant issued for
+60 seconds. The backend can reuse a still-fresh grant.
+The host immediately resolves its `credential_id` through
+`jarvis_common.sessions.service_credential` and supplies a site-bound session.
+The shared resolver checks expiry and rejects personal grants. The expiry
+limits when the host may open the grant. It does not truncate a history scan.
+A failed resolution stops that operation until a subsequent poll. The host
+uses `claim_credentials` from the same module for leased collection jobs.
+The platform encryption key stays local to the shared resolver.
+
+## Deployment and network
 
 Open the management app at `/` and Chat at `/chat` on the configured gateway.
 Public HTTPS terminates at ingress. Backend calls use HTTP over private
 Service DNS in Kubernetes and directly at `http://be:8000` in Compose.
+Restrict access to this private listener. Calls to `/api/v1/internal/*`
+and `/api/v1/workers/*` have no caller authentication.
 
 The deployment supplies `JARVIS_URL` for the backend. The connector uses the
 configured Mattermost URL directly. HTTP exposes tokens and message content
@@ -152,7 +183,7 @@ ties. A conflict triggers a fresh poll.
 ## Interactive replies
 
 Every three seconds each account polls `POST /api/v1/internal/mattermost/replies/claim`
-with the worker bearer, configuration header and current `revision`. HTTP 204
+with the configuration header and current `revision`. HTTP 204
 means empty. After HTTP 409 the next poll reloads the configuration. HTTP 200
 consumes one reply. The worker never
 retries an uncertain write.
@@ -283,6 +314,13 @@ message with a Markdown bullet list (`- skill name - onboarding message`)
 and one native button per skill, labeled with its name. No automatic URL or
 suggested connections are added. Without skills, only the cohort message is
 sent. With a blank cohort message, the list and buttons stand alone.
+
+Skill messages support inline Markdown links to absolute HTTP and HTTPS
+URLs, for example `[Alfred for Windows](https://jarvis.example/static/alfred/Alfred-Setup.exe)`
+or `[Connect](http://localhost:8080/?platform=mattermost#connections)`.
+Following a link leaves the skill button available. The worker escapes
+literal skill text and labels and prevents accidental mentions.
+
 Each button sends just its own random token in the integration context.
 MongoDB stores its SHA-256 digest and the skill, account, recipient, DM,
 onboarding post and UTC creation time. Each click rechecks the account,
@@ -290,24 +328,62 @@ recipient binding, original post, DM membership and backend routing before
 atomically consuming the matching record. The 24-hour limit applies even
 before MongoDB removes expired records. Other buttons remain available.
 
-Jarvis posts the stored skill name in the DM and forwards it to the backend
-as the verified user's reply using the new post ID. Polling ignores service
-posts. A consumed button cannot retry a platform write, even if the response
-is lost. If delivery fails, the user can type the skill name in the DM.
+Jarvis posts the stored skill name in the DM and uses the new post ID for
+deduplication. Clicking **Email** submits `Onboard skill Email` as the verified
+user's visible message in LibreChat. Manually typed replies pass through
+unchanged. Polling ignores service posts. A consumed button cannot retry a
+platform write, even if the response is lost.
+
+## Personal sending
+
+Allow only the backend to reach `POST /send` on port 8091.
+Do not expose it through ingress. This private listener has no caller
+authentication. It accepts only the Jarvis `user_id`, service `config_id`,
+native `channel` ID and `text` (1–4000 characters, nonblank).
+
+The listener sends only the first three fields to
+`POST /api/v1/workers/mattermost/personal`. The backend checks the owner,
+current site binding (`config_id`, `base_url`, `identity`) and permission
+to send. It returns only a `credential_id`. The shared listener reads the
+encrypted MongoDB record, checks its 60-second expiry, verifies the exact
+owner, configuration and channel, and requires `allow_send` to be true
+before passing the personal configuration and token to the connector.
+
+The connector requires the same configuration ID, a pinned Mattermost
+`config.user_id` and an exact match in `config.channel_ids`. It checks the
+personal token against `/users/me`, reads the active channel and verifies
+membership before posting once with that token. It never substitutes the
+service account. A confirmed post returns HTTP 200 with `message_id` after
+checking the author and channel. Errors use `error` with `invalid` (422),
+`forbidden` (403), `unavailable` (503) or `uncertain` (502). Do not retry
+an uncertain write or a lost response. Request bodies and credentials stay
+out of logs.
 
 ## Personal mining
 
-The backend issues a job with the approved config.base_url (verified site
-root), config.channel_ids (nonempty list of 26-character Mattermost channel IDs)
-and credentials.token (user's personal access token from the secure backend
-credential flow). Never paste tokens into chat. The worker resolves the token
+In My Connections, select the Mattermost site and channels and authorize
+creation of a personal access token for continuous sync. The backend handles
+the sign-in, verifies ownership, stores the token and schedules repeat jobs.
+The worker receives no login password or MFA code. Manually supplied personal
+tokens use the same worker.
+
+The backend issues a job with the approved `config.base_url` (verified site
+root), `config.channel_ids` (nonempty list of 26-character Mattermost channel IDs)
+and a `credential_id`. The shared helper retrieves the encrypted record from
+`jarvis.connector_credentials`, checks its 60-second expiry and exact job ID,
+and supplies the personal token locally. Never paste tokens into chat.
+The worker resolves the token
 owner through /users/me and checks membership in requested channels.
 
 The worker POSTs to /api/v1/workers/mattermost/claim and uses the returned
-job ID and lease for heartbeat, page and finish. Each job scans channel history
-newest first, up to 50 posts per page. Checkpoints identify the job, account,
-channel scope and pagination position. Retry resumes acknowledged pages within
-that job. Fresh jobs rescan to capture edits. The backend must accept empty pages to
+job ID and lease for heartbeat, page and finish. The first scan reads history
+newest first in pages of 50. A retry resumes from the last acknowledged page
+of the same job. A new job starts at the first selected channel and asks for
+changes since each channel's saved timestamp, including edits. Large change
+sets fall back to paged history because Mattermost caps the change feed.
+Positions are scoped to the Jarvis user, site, Mattermost account and selected
+channels. Membership is checked again before each page.
+The backend must accept empty pages to
 advance past empty channels and filtered posts. HTTP 409 from the backend stops the
 current lease. Only status codes and exception classes are logged.
 

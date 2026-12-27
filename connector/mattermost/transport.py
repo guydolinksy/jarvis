@@ -1,4 +1,4 @@
-"""HTTP and verified HTTPS transport for Jarvis and Mattermost."""
+"""Shared HTTP transport and Mattermost REST operations."""
 from concurrent.futures import CancelledError
 from contextvars import ContextVar
 from http.client import HTTPConnection
@@ -26,8 +26,8 @@ def build_context():
 
 tls = build_context()
 http = build_opener(NoRedirect, HTTPSHandler(context=tls))
-# Stop long scans between requests when the service configuration is retired.
-worker_stop = ContextVar("worker_stop", default=None)
+# Optional per-thread cancellation between HTTP operations.
+cancel_event = ContextVar("cancel_event", default=None)
 
 
 def origin(value):
@@ -48,16 +48,18 @@ def origin(value):
     return value.rstrip("/")
 
 
-def request(url, token, body=None, *, expected_status=None, config_id=None):
-    stop = worker_stop.get()
-    if stop is not None and stop.is_set():
-        raise CancelledError
+def request(url, token, body=None, *, expected_status=None):
     if not isinstance(token, str) or not token.strip() or "\n" in token or "\r" in token:
         raise ValueError("Missing or malformed token")
+    return exchange(url, body, {"Authorization": "Bearer " + token}, expected_status)
+
+
+def exchange(url, body, headers, expected_status):
+    stop = cancel_event.get()
+    if stop is not None and stop.is_set():
+        raise CancelledError
     req = Request(url, data=None if body is None else json.dumps(body).encode(),
-                  headers={"Authorization": "Bearer " + token, "Content-Type": "application/json"})
-    if config_id is not None:
-        req.add_header("X-Jarvis-Config-Id", config_id)
+                  headers={"Content-Type": "application/json", **headers})
     with http.open(req, timeout=20) as response:
         if expected_status is not None and response.status != expected_status:
             raise ValueError("Unexpected HTTP status")
@@ -73,8 +75,8 @@ def identifier(value):
     return value
 
 
-def posts(base, token, channel, before=None):
-    params = {"per_page": 50}
+def posts(base, token, channel, before=None, *, since=None):
+    params = {"per_page": 50} if since is None else {"since": since}
     if before:
         params["before"] = identifier(before)
     page = request(f"{base}/api/v4/channels/{identifier(channel)}/posts?{urlencode(params)}", token)
@@ -100,13 +102,17 @@ def allowed_destination(address):
     return ip.is_global or any(ip in network for network in PRIVATE)
 
 
-def pending_account(base, token):
-    """Pin the normal account read to an approved address before trusting an edited site."""
+class RejectedRequest(ValueError):
+    """Mattermost explicitly denied access to the requested resource."""
+
+
+def pinned_request(base, token, path, body=None):
+    """Send once to a validated address without following redirects."""
     parts = urlsplit(origin(base))
     host = parts.hostname
     port = parts.port or 443
     if not re.fullmatch(r"[!-~]+", token):
-        raise ValueError("Invalid service token")
+        raise ValueError("Invalid token")
     if base in LOCAL_SITES:
         targets = [(socket.AF_INET, socket.SOCK_STREAM, 0, "", ("127.0.0.1", port))]
     else:
@@ -119,7 +125,7 @@ def pending_account(base, token):
         if not targets or not all(allowed_destination(item[4][0]) for item in targets):
             raise ValueError("Unsupported Mattermost destination")
     family, kind, proto, _, address = targets[0]
-    stop = worker_stop.get()
+    stop = cancel_event.get()
     if stop is not None and stop.is_set():
         raise CancelledError
     with socket.socket(family, kind, proto) as sock:
@@ -129,15 +135,79 @@ def pending_account(base, token):
         connection.auto_open = False
         try:
             connection.sock = sock if base in LOCAL_SITES else tls.wrap_socket(sock, server_hostname=host)
-            connection.request("GET", parts.path + "/api/v4/users/me",
+            connection.request("GET" if body is None else "POST", parts.path + "/api/v4/" + path,
+                               body=None if body is None else json.dumps(body).encode(),
                                headers={"Host": parts.netloc, "Authorization": "Bearer " + token,
+                                        "Content-Type": "application/json",
                                         "Connection": "close"})
             with connection.getresponse() as response:
-                if response.status != 200:
-                    raise ValueError("Mattermost account unavailable")
+                if response.status in (401, 403, 404):
+                    raise RejectedRequest
+                if response.status != (200 if body is None else 201):
+                    raise ValueError("Unexpected Mattermost response")
                 data = response.read(1024 * 1024 + 1)
                 if len(data) > 1024 * 1024:
-                    raise ValueError("Oversized account response")
+                    raise ValueError("Oversized Mattermost response")
                 return json.loads(data)
         finally:
             connection.close()
+
+
+class Session:
+    """A single native site and bearer. Never refresh or retry requests here."""
+
+    def __init__(self, site, token):
+        self.site = origin(site)
+        self._token = token
+
+    def same_token(self, other):
+        return self._token == other._token
+
+    def _read(self, path):
+        return request(self.site + "/api/v4/" + path, self._token)
+
+    def account(self, *, pinned=False):
+        if pinned:
+            return pinned_request(self.site, self._token, "users/me")
+        return self._read("users/me")
+
+    def user(self, path):
+        return self._read("users/" + path)
+
+    def channels(self, user):
+        return self._read(f"users/{identifier(user)}/channels")
+
+    def channel(self, channel, *, pinned=False):
+        path = f"channels/{identifier(channel)}"
+        return pinned_request(self.site, self._token, path) if pinned else self._read(path)
+
+    def members(self, channel, page):
+        return self._read(f"channels/{identifier(channel)}/members?page={page}&per_page=200")
+
+    def member(self, channel, user, *, pinned=False):
+        path = f"channels/{identifier(channel)}/members/{identifier(user)}"
+        return pinned_request(self.site, self._token, path) if pinned else self._read(path)
+
+    def direct(self, service, recipient):
+        return request(self.site + "/api/v4/channels/direct", self._token, [service, recipient])
+
+    def post(self, post_id):
+        return self._read("posts/" + identifier(post_id))
+
+    def posts(self, channel, before=None, *, since=None):
+        return posts(self.site, self._token, channel, before, since=since)
+
+    def publish(self, body, *, pinned=False):
+        if pinned:
+            return pinned_request(self.site, self._token, "posts", body)
+        return request(self.site + "/api/v4/posts", self._token, body, expected_status=201)
+
+
+def native_error_id(error):
+    try:
+        detail = json.loads(error.read(8192))
+    except (ValueError, OSError):
+        return ""
+    if isinstance(detail, dict) and detail.get("status_code") == error.code:
+        return str(detail.get("id", ""))
+    return ""
