@@ -1,5 +1,6 @@
 slixmpp>=1.10,<2
 httpx>=0.28,<1
-mcp>=1.18,<2
+starlette>=0.40,<2
+pydantic>=2,<3
 uvicorn>=0.31,<1
 pymongo>=4.13,<5

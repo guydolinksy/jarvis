@@ -4,27 +4,15 @@ import hashlib
 import json
 import os
 from datetime import datetime, timezone
-from xml.etree import ElementTree as ET
 
 import httpx
-from slixmpp import JID
 from slixmpp.jid import InvalidJID
 from slixmpp.exceptions import IqError, IqTimeout
 
-from inbound import CLIENT, DELAY, SID
+from muc import ADMIN, INFO, USER, address, join, query
+from transport import CLIENT, DELAY, SID
 
-MUC = "{http://jabber.org/protocol/muc}"
-USER = "{http://jabber.org/protocol/muc#user}"
-ADMIN = "{http://jabber.org/protocol/muc#admin}"
-INFO = "{http://jabber.org/protocol/disco#info}"
 ROOT = "/api/v1/internal/jabber/"
-
-
-def address(value):
-    jid = JID(value)
-    if not jid.user or len(jid.bare) > 512:
-        raise ValueError()
-    return jid
 
 
 def opt_in_rooms():
@@ -177,19 +165,8 @@ class Room:
         except asyncio.QueueFull:
             self.manager.refresh_config.set()
 
-    async def query(self, namespace, affiliation=None):
-        iq = self.xmpp.make_iq_get(ito=self.room)
-        query = ET.SubElement(iq.xml, namespace + "query")
-        if affiliation:
-            ET.SubElement(query, ADMIN + "item", affiliation=affiliation)
-        reply = await iq.send(timeout=10)
-        payload = reply.xml.find(namespace + "query")
-        if reply.xml.get("from") != self.room or payload is None:
-            raise ValueError()
-        return payload
-
     async def verify_room(self):
-        info = await self.query(INFO)
+        info = await query(self.xmpp, self.room, INFO)
         features = {node.get("var") for node in info.findall(INFO + "feature")}
         if not {"muc_membersonly", "muc_nonanonymous"} <= features:
             raise ValueError()
@@ -203,7 +180,7 @@ class Room:
         await self.verify_room()
         members = set()
         for role in ("member", "admin", "owner"):
-            payload = await self.query(ADMIN, role)
+            payload = await query(self.xmpp, self.room, ADMIN, role)
             for item in payload:
                 if item.tag != ADMIN + "item" or item.get("affiliation") != role:
                     raise ValueError()
@@ -256,9 +233,7 @@ class Room:
         try:
             await self.verify_room()
             nickname = "Assistant-" + hashlib.sha256(self.receiver.account.encode()).hexdigest()[:10]
-            presence = self.xmpp.make_presence(pto=self.room + "/" + nickname)
-            ET.SubElement(ET.SubElement(presence.xml, MUC + "x"), MUC + "history", maxstanzas="0")
-            presence.send()
+            join(self.xmpp, self.room, nickname)
             await asyncio.wait_for(self.joined.wait(), 30)
             if not self.lost:
                 await self.process(None)

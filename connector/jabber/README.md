@@ -11,10 +11,38 @@ It does not log in as a person or start agents. It returns completed assistant
 answers and safe generation errors to Cisco. Unmatched walk-ins receive the
 configured or default error directly.
 
+## Trusted workflows
+
+`connector.py` runs the private listeners and supervises one worker per configuration.
+It loads trusted Python modules directly from each workflow’s `scripts/` directory.
+The policies and implementations ship together in the image and the existing
+Compose source mount. Incoming requests cannot select arbitrary modules.
+
+- [Directory](skills/directory/SKILL.md) verifies bindings and walk-in identities.
+- [Inbound](skills/inbound/SKILL.md) orders direct events and checkpoints archive pages.
+- [Rooms](skills/rooms/SKILL.md) handles invitations, membership and group events.
+- [Replies](skills/replies/SKILL.md) consumes claims and reports delivery results.
+- [Continuity](skills/continuity/SKILL.md) checks existing DMs without sending.
+- [Service messages](skills/service_message/SKILL.md) validates explicit submissions.
+- [Onboarding](skills/onboarding/SKILL.md) prepares the private welcome.
+
+`configuration.py` validates backend snapshots. The local XMPP adapters
+`transport.py` and `muc.py` handle sockets, stanzas, receipts, archive reads,
+directory queries and room protocol operations. They have no backend client,
+credential lookup or scheduling loop.
+
+## Personal sending
+
+The backend calls private `POST /send` on port 8091 with only
+`user_id`, `config_id`, `channel` and `text` in JSON. Valid requests return
+HTTP 501 with `{"error":"unsupported"}`. Jabber has no verified personal
+sending session. The connector neither signs in as the user nor sends the
+message from a Jarvis service account.
+
 ## Account selection
 
-Every 15 seconds the connector reads `GET /api/v1/internal/jabber/configs`
-with its configuration bearer. Each saved entry supplies a stable opaque
+Every 15 seconds the connector reads `GET /api/v1/internal/jabber/configs`.
+Each saved entry supplies a stable opaque
 `config_id` and an admin settings revision. Saving an account activates sending and receiving.
 Changed entries reconnect independently. Removing an account stops its session.
 If discovery fails, sessions close until a valid list is available.
@@ -23,13 +51,13 @@ Each account uses a separate HTTP client with `X-Jarvis-Config-Id` on
 settings, identity publication, room discovery, inbound and cursor requests.
 Those operations use the route revision from settings or identity publication.
 The native Cisco instance remains the host. The backend supplies the same
-header on every MCP request, including invitations and explicit sends.
+header on every invitation and explicit send.
 Missing, duplicate, malformed or unknown IDs are rejected. The connector
 does not select an account by host or fall back to another session.
 
 ## Deployment
 
-Build from the repository root with `docker build -f jabber/Dockerfile .`
+Build from the repository root with `docker build -f connector/jabber/Dockerfile .`
 to include `common/`. Enable `jabber.enabled` in Helm.
 In Kubernetes, ingress terminates public HTTPS. Internal API calls use
 private Kubernetes Service DNS over HTTP by default. The connector requires
@@ -48,18 +76,19 @@ Supply these settings in Helm or Compose.
   startup. Restart the connector after replacing the bundle.
 - `MONGO_URL` is a MongoDB URI supplied through a Secret. Grant only
   `find` on `jarvis.connector_credentials`.
-- `JABBER_CONFIG_TOKEN` authenticates the service to the internal configuration API.
-- `JABBER_MCP_TOKEN` authenticates the backend proxy to this service.
+- `CREDENTIAL_KEY` is a random secret of at least 32 ASCII characters matching
+  the backend's `jabber` entry in `CONNECTOR_CREDENTIAL_KEYS`. Provide only
+  this platform's key through a Secret. It is used solely for local decryption.
 
-Use distinct random ASCII tokens of at least 32 characters without whitespace.
-Supply them through a Secret shared with the backend. Keep credentials out of
+Internal HTTP calls use no caller authentication. Keep credentials out of
 model context, logs and Helm values. Redirects are disabled. For an explicitly
 configured HTTPS API, certificate verification remains enabled and
 `SSL_CERT_FILE` can supply additional roots for the backend alone.
 
-Restrict TCP 8000 to the backend. Use TCP readiness and no public
-ingress for Jabber. The backend uses the deployment-provided `JABBER_MCP_URL`
-ending in `/mcp` and checks administrator privileges before proxying requests.
+Restrict TCP 8000 and 8091 to the backend. Use TCP readiness on 8000 and no public
+ingress for Jabber. Set `JABBER_URL` on the backend to the private origin
+without a path, such as `http://jabber:8000`. The backend checks administrator
+privileges before an explicit send.
 Limit egress to DNS, MongoDB, the backend API and approved XMPP hosts.
 Enter each server’s fully qualified DNS name in admin settings.
 The connector resolves the DNS name before each connection, rejects unsafe
@@ -67,13 +96,14 @@ answers including loopback, link-local and metadata addresses, and connects
 to the first validated address. Private LAN addresses are supported.
 The service JID remains the XMPP identity for certificate verification.
 
-After every settings or identities response, the connector looks up the
-dedicated account by `_id = credential_id` in `jarvis.connector_credentials`.
-The shared `open_credential` helper decrypts the password using the Jabber
-configuration token, platform and credential ID. Keep the global encryption
-key on the backend. A missing or invalid credential or database failure
-denies the send or ends the session on refresh. There is no cached fallback.
-Rotate the configuration token together with the backend projection.
+At connection time the trusted host immediately resolves the fresh backend
+`credential_id` through `jarvis_common.sessions.service_credential_async`.
+The shared resolver uses the deployment secrets above to open a Jabber service
+grant with a 60-second lifetime and no user ID. Only the XMPP client receives
+the password. A missing, expired or invalid grant prevents connection.
+A connected session keeps its protocol state while settings checks compare
+the credential ID, account, revision and transport. Each reconnect fetches
+fresh settings. Rotate the key together with the backend's Jabber key.
 
 ## Cisco transport
 
@@ -94,44 +124,66 @@ Unencrypted connections can expose messages and credentials on the network.
 ## Local Compose
 
 Open the app at `/` and Chat at `/chat` on the configured gateway.
-Compose supplies the private gateway origin. The connector polls the backend
+Compose sets `JARVIS_URL=http://be:8000`. The connector polls the backend
 every 15 seconds. It makes no XMPP connection until an administrator saves
 an account in Jabber settings.
 
 ## Send contract
 
-Use stateless Streamable HTTP POST `/mcp` with bearer authentication, JSON
-content type and Accept covering application/json and text/event-stream.
-Browser Origin headers are rejected. The administrator tool is `send_jabber_message`.
-It takes a bare Jabber address in `recipient`, a nonblank string in `text` and
+On private port 8000, send an `application/json` object with exactly one
+`X-Jarvis-Config-Id` header. The connector rejects browser Origin headers,
+unknown configurations and extra JSON fields. Both endpoints return HTTP 200
+with a single JSON field, `status`, set to `success`, `failure` or `unconfirmed`.
+
+`POST /message` takes a bare Jabber address in `recipient`, a nonblank string in `text` and
 an optional `thread` that defaults to `onboarding`.
 
-Each explicit call fetches `GET /api/v1/internal/jabber` with the configuration
-token. The backend returns the selected service account's `jid`, `host` and
+Each explicit call fetches `GET /api/v1/internal/jabber` with
+`X-Jarvis-Config-Id`. The backend returns the selected service account's `jid`, `host` and
 `credential_id`. The connector normalizes the bare JID and rejects the service
 account itself and addresses in configured room domains. It checks the bound
 identity and configured transport before submitting one chat stanza.
 Submission does not confirm delivery. Never replay a send automatically.
 
-The backend also calls the private `send_onboarding_email` tool with
+The backend calls `POST /onboarding` with
 `email`, `text`, `skills`, `instance` and `account`. The required `skills` array
 contains ordered objects with string fields `name` and `message`. Jabber sends
 the raw cohort text followed by one plain `name - message` line per skill
 in the supplied order. Line breaks within skill fields become spaces.
+For invitations, BE also supplies `skill_urls`, one absolute HTTP or HTTPS
+URL per skill in the same order. Jabber preserves the full
+`/#onboarding_action=<token>` destination in the XHTML-IM link. The 76-character
+URL-safe token stays in the fragment so the initial HTTP request omits it.
+Jabber rejects mismatched counts or invalid
+URLs before sending. Other messages may omit the array. XHTML-IM clients
+show each skill name as a link to Jarvis. Opening or previewing the link
+does nothing until the intended owner signs in and confirms. Jarvis accepts
+each action once within 24 hours. The plain body omits generated action URLs.
+
+For authored inline Markdown links with absolute HTTP or HTTPS destinations
+in skill messages, the XHTML-IM version in the same stanza keeps the clickable
+label. The plain body keeps the authored URL. For example,
+`[Alfred for Windows](https://jarvis.example/static/alfred/Alfred-Setup.exe)` becomes
+`Alfred for Windows - https://jarvis.example/static/alfred/Alfred-Setup.exe`.
+The URL keeps its query string and fragment. The connector escapes text and link attributes
+and sends no mention metadata. Welcomes without links use plain text alone.
 Use an empty array for text alone or blank text for skills alone. If both
-are empty, the tool returns `failure` without sending. Jabber adds no URL,
-suggested connections, bullets or actions.
+are empty, the connector returns `failure` without sending. Jabber adds no
+suggested connections or bullets.
 The connector checks the configured Cisco host and bound service JID,
 looks up the email again and requires a unique match in the verified directory snapshot.
 No prior direct message, user session or Chat account is required.
 
-For onboarding, the MCP tool returns `success` as soon as Slixmpp's
-`message.send()` returns normally, even if the stanza is still queued
-locally. The connector waits for neither server nor recipient acknowledgment.
-A missing or ambiguous recipient, denied send, or immediate send exception
-returns `failure`. A later disconnect or bounce can prevent delivery after
-success. Never retry automatically. The backend associates each result with
-the current Jabber invitation job.
+Both routes return `success` when Slixmpp’s `message.send()` returns normally.
+For a welcome with nonempty `skill_urls`, the success response includes
+`recipient` and `channel_id` (both the verified peer's bare JID) and
+`message_id` (the outgoing XMPP message's `id` attribute). This identifies
+the submitted welcome, without requiring a server archive ID or delivery receipt.
+The stanza may still be queued locally. A missing or ambiguous recipient,
+invalid request or denial before submission returns `failure`. An exception
+during submission returns `unconfirmed` because the stanza may have been
+queued. A lost response is also uncertain. Never retry automatically.
+The backend associates each onboarding result with its current invitation job.
 
 ## Directory requirements
 
@@ -229,7 +281,7 @@ member, including the original sender, receives their own result privately.
 ## Interactive replies
 
 Each active session polls `POST /api/v1/internal/jabber/replies/claim` with
-the configuration bearer, `X-Jarvis-Config-Id` and `{"revision":"…"}`.
+`X-Jarvis-Config-Id` and `{"revision":"…"}`.
 A 204 means no work and 409 triggers a settings refresh. A 200 consumes
 one job. A one-to-one reply contains `id`, `channel_id`, `channel_type`, `sender`, `message_id`,
 nullable `thread` and `text`. The backend authorizes the sender and supplies
@@ -266,7 +318,7 @@ service account and active configuration. The message is a plain DM without
 a room, thread or onboarding content.
 
 Direct, private and verification jobs report `revision` and `status` to
-`POST /api/v1/internal/jabber/replies/{id}/result` with the same bearer and
+`POST /api/v1/internal/jabber/replies/{id}/result` with the same
 configuration header. Direct and private sends request a delivery receipt
 (XEP-0184). A matching receipt from the target peer gives `success`.
 An authoritative empty directory search or a correlated permanent server
@@ -360,7 +412,7 @@ Threads are metadata and `/new` is ordinary text. Neither changes the destinatio
 Activation times come from verified service and directory eligibility, so
 discovering a channel later does not exclude its first eligible message.
 
-Both POST routes below use the configured API origin and config bearer under
+Both POST routes below use the private backend origin under
 `/api/v1/internal/jabber`.
 
 - `/inbound` receives revision, instance, channel_type D, channel_id, both members, sender, verified_email, UTC occurred_at, message_id, text and thread. The backend

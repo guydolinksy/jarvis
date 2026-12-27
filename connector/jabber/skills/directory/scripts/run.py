@@ -2,13 +2,13 @@
 import asyncio
 import re
 from collections import Counter
-from xml.etree import ElementTree as ET
 
 from jarvis_common.codec import normalize_email
 from slixmpp import JID
 from slixmpp.jid import InvalidJID
 
-SEARCH = "{jabber:iq:search}"
+from configuration import validate_settings
+from transport import SEARCH, bare, search_rows
 
 
 def mail(value):
@@ -26,16 +26,10 @@ async def search(xmpp, config, field, value, *, report_empty=False):
     service = config["search_jid"]
     if not service or not value or config["xmpp_transport"] == "plaintext":
         return None
-    iq = xmpp.make_iq_set(ito=service)
-    query = ET.SubElement(iq.xml, SEARCH + "query")
-    ET.SubElement(query, SEARCH + field).text = value
-    reply = await iq.send(timeout=8)
-    queries = reply.xml.findall(SEARCH + "query")
-    if reply.xml.get("from") != service or len(queries) != 1:
-        raise ValueError()
+    query = await search_rows(xmpp, service, field, value)
     # Only accept complete, single-row legacy results. Never pick a first match.
-    rows = list(queries[0])
-    if report_empty and not rows and not (queries[0].text or "").strip():
+    rows = list(query)
+    if report_empty and not rows and not (query.text or "").strip():
         raise NoDirectoryMatch()
     if len(rows) != 1 or rows[0].tag != SEARCH + "item":
         return None
@@ -89,3 +83,29 @@ async def resolve(xmpp, config):
                 matches.setdefault(address, []).append((uid, email))
     return {address: rows[0] for address, rows in matches.items()
             if len(rows) == 1 and users[rows[0][0]] == emails[rows[0][1]] == 1}
+
+
+async def publish(worker, api, xmpp, config):
+    async with worker.publish_lock:
+        return await publish_snapshot(worker, api, xmpp, config)
+
+
+async def publish_snapshot(worker, api, xmpp, config):
+    account = bare(config["jid"])
+    verified = await resolve(xmpp, config)
+    proposed = {(config["instance"], jid): uid for jid, (uid, _) in verified.items()}
+    if any(worker.bindings.get(key, uid) != uid for key, uid in proposed.items()):
+        raise ValueError()
+    response = await api.post("/api/v1/internal/jabber/identities", json={
+        "revision": config["revision"], "instance": config["instance"], "account": account,
+        "identities": [{"uid": uid, "member_id": jid}
+                       for jid, (uid, _) in verified.items()],
+    })
+    latest = validate_settings(response.raise_for_status().json())
+    if any(config.get(k) != latest.get(k) for k in (
+            "jid", "host", "instance", "credential_id", "directory", "muc_domains", "search_jid",
+            "xmpp_transport", "xmpp_port")):
+        raise ValueError()
+    worker.bindings.update(proposed)
+    latest["verified"] = verified
+    return latest

@@ -3,8 +3,6 @@ import asyncio
 import hashlib
 import json
 import time
-from uuid import uuid4
-from xml.etree import ElementTree as ET
 from datetime import datetime, timezone
 
 import httpx
@@ -12,15 +10,8 @@ from slixmpp import JID
 from slixmpp.jid import InvalidJID
 from slixmpp.exceptions import IqError, IqTimeout
 
-from directory import discover
-
-CLIENT = "{jabber:client}"
-MAM = "{urn:xmpp:mam:2}"
-SID = "{urn:xmpp:sid:0}"
-DELAY = "{urn:xmpp:delay}delay"
-RECEIPTS = "{urn:xmpp:receipts}"
-STANZAS = "{urn:ietf:params:xml:ns:xmpp-stanzas}"
-RSM = "{http://jabber.org/protocol/rsm}"
+from skills.directory.scripts.run import discover
+from transport import CLIENT, DELAY, MAM, SID, Receipts, archive, chat
 
 
 def timestamp(value):
@@ -59,48 +50,7 @@ class Receiver:
         self.live = asyncio.Queue(maxsize=512)
         self.overflow = asyncio.Event()
 
-        self.pending_reply = None
-        self.xmpp.add_filter("in", self.reply_outcome)
-
-    def reply_outcome(self, stanza):
-        if self.pending_reply is None or stanza.xml.tag != CLIENT + "message":
-            return stanza
-        token, peer, outcome = self.pending_reply
-        xml = stanza.xml
-        if outcome.done() or xml.get("to") not in (self.account, self.xmpp.boundjid.full):
-            return stanza
-        source = xml.get("from", "")
-        if xml.get("type") == "error" and xml.get("id") == token:
-            if source not in (peer, self.domain):
-                return stanza
-            error = xml.find(CLIENT + "error")
-            # Only a server's permanent rejection of this new bare-JID
-            # message identifies a missing destination. No reply references.
-            missing = (error is not None and error.get("type") == "cancel"
-                       and error.get("by", source) == self.domain
-                       and error.find(STANZAS + "item-not-found") is not None)
-            outcome.set_result("chat_not_found" if missing else "unknown")
-        elif (xml.get("type", "normal") in ("chat", "normal")
-              and source.split("/", 1)[0] == peer):
-            receipt = xml.find(RECEIPTS + "received")
-            if receipt is not None and receipt.get("id") == token:
-                outcome.set_result("success")
-        return stanza
-
-    async def submit_reply(self, message, peer):
-        # The session's claim loop processes one job at a time.
-        token = uuid4().hex
-        message["id"] = token
-        ET.SubElement(message.xml, RECEIPTS + "request")
-        outcome = asyncio.get_running_loop().create_future()
-        self.pending_reply = (token, peer, outcome)
-        try:
-            message.send()
-            return await asyncio.wait_for(outcome, 5)
-        except TimeoutError:
-            return "unknown"
-        finally:
-            self.pending_reply = None
+        self.receipts = Receipts(xmpp, account)
 
     def parse(self, msg, forwarded=None, archive_id=None, *, evidence_only=False):
         if msg.get("type", "normal") not in ("chat", "normal"):
@@ -175,10 +125,7 @@ class Receiver:
             return
         # The accepted DM authorizes only this reply. Keep it outside HTTP retries.
         try:
-            message = self.xmpp.make_message(mto=sender, mbody=reply, mtype="chat")
-            if item["thread"]:
-                message["thread"] = item["thread"]
-            message.send()
+            chat(self.xmpp, sender, reply, item["thread"]).send()
         except Exception:
             print("Jabber walk-in reply unconfirmed. No retry.", flush=True)
 
@@ -205,99 +152,31 @@ class Receiver:
             await asyncio.sleep(delay)
             delay = min(delay * 2, 30)
 
-    async def existing_dm(self, peer, message_id):
-        # Read only the peer's recent archive. Never feed these stanzas to
-        # delivery or advance the account-wide ingestion cursor.
-        iq = await self.xmpp["xep_0313"].retrieve(
-            with_jid=JID(peer), rsm={"before": "", "max": 50}, timeout=10)
-        fin = iq.xml.find(MAM + "fin")
-        if (iq.xml.get("from") not in (None, self.account) or fin is None
-                or fin.get("stable") in ("false", "0")):
-            return False
-        results = iq["mam"]["results"]
-        if not results or len(results) > 50:
-            return False
-        seen = set()
-        matched = False
-        for envelope in results:
-            result = envelope.xml.find(MAM + "result")
-            if (envelope.xml.get("from") not in (None, self.account) or result is None
-                    or not result.get("id") or result.get("id") in seen):
-                return False
-            uid = result.get("id")
-            seen.add(uid)
-            forwarded = result.find("{urn:xmpp:forward:0}forwarded")
-            messages = forwarded.findall(CLIENT + "message") if forwarded is not None else []
-            if len(messages) != 1:
-                return False
-            original = messages[0]
-            item = self.parse(original, forwarded, uid, evidence_only=True)
-            if not item or item["sender"] != peer:
-                continue
-            if message_id is None or item["message_id"] == message_id:
-                matched = True
-            # Live messages without a service stanza ID use the client ID.
-            elif not any(node.get("by") == self.account and node.get("id")
-                         for node in original.findall(SID + "stanza-id")):
-                origin = original.find(SID + "origin-id")
-                client_id = (origin.get("id") if origin is not None else None) or original.get("id")
-                if client_id:
-                    identity = [self.account, peer, ["client", client_id]]
-                    if hashlib.sha256(json.dumps(identity).encode()).hexdigest() == message_id:
-                        matched = True
-        return matched and fin.findtext(RSM + "set/" + RSM + "last") == uid
-
     async def catch_up(self):
         while True:
-            paging = {"max": 50}
-            if self.cursor:
-                paging["after"] = self.cursor
-            iq = await self.xmpp["xep_0313"].retrieve(
-                start=self.start, rsm=paging, timeout=30)
-            fin = iq.xml.find(MAM + "fin")
-            if fin is None or fin.get("stable") in ("false", "0"):
+            page = await archive(self.xmpp, self.account, start=self.start, cursor=self.cursor)
+            if not page or page.last == self.cursor or len(page.last) > 4096:
                 return
-            results = iq["mam"]["results"]
-            if not results:
-                return
-            page = []
-            for envelope in results:
-                source = envelope.xml.get("from")
-                if source and source != self.account:
-                    return
-                result = envelope.xml.find(MAM + "result")
-                if result is None or not result.get("id"):
-                    return
-                forwarded = result.find("{urn:xmpp:forward:0}forwarded")
-                if forwarded is None:
-                    return
-                message = forwarded.find(CLIENT + "message")
-                if message is None:
-                    return
-                page.append((result.get("id"), self.parse(message, forwarded, result.get("id"))))
-            last = fin.findtext(RSM + "set/" + RSM + "last")
-            if (last != page[-1][0] or last == self.cursor or len(last) > 4096
-                    or len(page) > 50 or len(set(key for key, _ in page)) != len(page)):
-                return
-            for _, item in page:
+            items = [self.parse(message, forwarded, uid) for uid, message, forwarded in page.entries]
+            for item in items:
                 if item:
                     await self.deliver(item)
             await self.post("cursor", dict(revision=self.revision,
-                                           previous=self.cursor, cursor=last))
-            self.cursor = last
-            if fin.get("complete") in ("true", "1"):
+                                           previous=self.cursor, cursor=page.last))
+            self.cursor = page.last
+            if page.complete:
                 return
 
     async def run(self):
-        archive = True
+        use_archive = True
         while True:
-            if archive:
+            if use_archive:
                 try:
                     await self.catch_up()
                 except IqError as exc:
                     if exc.condition in ("feature-not-implemented", "service-unavailable",
                                          "forbidden", "item-not-found"):
-                        archive = False
+                        use_archive = False
                 except (IqTimeout, TimeoutError):
                     pass
             deadline = asyncio.get_running_loop().time() + 60
