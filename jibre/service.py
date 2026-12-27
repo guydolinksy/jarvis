@@ -1,6 +1,5 @@
 """Private native LibreChat access-token issuer."""
 import os
-import secrets
 from datetime import datetime, timezone
 from functools import lru_cache
 from time import time_ns
@@ -9,30 +8,29 @@ import jwt
 from bson import ObjectId
 from fastapi import FastAPI, HTTPException, Request, Response
 from fastapi.exceptions import RequestValidationError
-from jarvis_common.codec import normalize_email
+from jarvis_common.codec import is_telegram_address, normalize_email, telegram_address
 from pydantic import BaseModel, ConfigDict, Field
 from pymongo import MongoClient
 from pymongo.collation import Collation
 from pymongo.errors import DuplicateKeyError, PyMongoError
 
-TOKEN = os.environ["JIBRE_TOKEN"].encode()
-if len(TOKEN) < 32 or TOKEN.strip() != TOKEN:
-    raise RuntimeError("Invalid Jibre configuration")
 JWT_SECRET = os.environ["JWT_SECRET"]
-if not JWT_SECRET.strip() or secrets.compare_digest(JWT_SECRET.encode(), TOKEN):
+if not JWT_SECRET.strip():
     raise RuntimeError("Invalid LibreChat signing secret")
 TTL = 60
+GUEST_PROVIDER = "jarvis-telegram"
+SIGN_IN_FIELDS = (
+    "openidId", "openidIssuer", "idOnTheSource", "googleId", "facebookId",
+    "samlId", "ldapId", "githubId", "discordId", "appleId", "password",
+    "emailChangedAt", "twoFactorEnrolledAt", "totpSecret", "pendingTotpSecret",
+)
 client = MongoClient(os.environ["MONGO_URI"], connect=False, timeoutMS=8000, tz_aware=True)
 db = client.get_default_database()
 app = FastAPI(openapi_url=None, docs_url=None, redoc_url=None, redirect_slashes=False)
 
 
 @app.middleware("http")
-async def authorize(request: Request, call_next):
-    supplied = request.headers.get("authorization", "").encode()
-    if ("cookie" in request.headers or len(request.headers.getlist("authorization")) != 1
-            or not secrets.compare_digest(supplied, b"Bearer " + TOKEN)):
-        return Response(status_code=401)
+async def prevent_caching(request: Request, call_next):
     response = await call_next(request)
     response.headers["Cache-Control"] = "no-store"
     return response
@@ -77,35 +75,55 @@ def ensure_user_indexes():
     return email_index["name"], binding_index["name"]
 
 
-def find_or_create_owner(address: str, index: str):
+def find_or_create_owner(address: str, index: str, guest_uid: str | None):
+    projection: dict[str, object] = {
+        "provider": 1, "openidId": 1, "openidIssuer": 1, "idOnTheSource": 1,
+        "email": 1, "tenantId": 1, "jibreProvisioned": 1, "banned": 1,
+        "disabled": 1, "expiresAt": 1, "jibreTelegramUid": 1,
+    }
+    if guest_uid:
+        # Check credential presence in MongoDB without retrieving credentials.
+        projection["guestEligible"] = {"$and": [
+            {"$eq": ["$role", "USER"]},
+            {"$eq": ["$emailVerified", False]},
+            {"$eq": ["$twoFactorEnabled", False]},
+            {"$eq": ["$refreshToken", []]},
+            *({"$eq": [{"$type": f"${field}"}, "missing"]} for field in SIGN_IN_FIELDS),
+        ]}
+
     def lookup():
         return list(db.users.find(
-            {"email": address},
-            {"provider": 1, "openidId": 1, "openidIssuer": 1, "idOnTheSource": 1,
-             "email": 1, "tenantId": 1, "jibreProvisioned": 1, "banned": 1,
-             "disabled": 1, "expiresAt": 1},
+            {"email": address}, projection,
             collation=Collation("simple"),
         ).hint(index).limit(2))
 
     matches = lookup()
     if not matches:
         now = datetime.now(timezone.utc)
-        # Stock OpenID email fallback binds the real subject on first login.
+        # Only domain accounts participate in stock OpenID email fallback.
         user = {
             "_id": ObjectId(), "email": address, "emailVerified": False,
-            "provider": "openid", "role": "USER", "jibreProvisioned": True,
-            "username": "", "name": address, "plugins": [], "refreshToken": [],
+            "provider": GUEST_PROVIDER if guest_uid else "openid",
+            "role": "USER", "jibreProvisioned": True,
+            "username": "", "name": "Telegram guest" if guest_uid else address,
+            "plugins": [], "refreshToken": [],
             "twoFactorEnabled": False, "termsAccepted": False,
             "createdAt": now, "updatedAt": now, "__v": 0,
         }
+        if guest_uid:
+            user["jibreTelegramUid"] = guest_uid
         try:
             db.users.insert_one(user)
-            return user
         except DuplicateKeyError:
             # Another token request or native sign-in may have won the insert.
             matches = lookup()
             if not matches:
                 raise
+        else:
+            if not guest_uid:
+                return user
+            # Apply the same eligibility checks to newly inserted guests.
+            matches = lookup()
     if len(matches) != 1:
         raise HTTPException(409, "Ambiguous Chat owner")
     return matches[0]
@@ -116,16 +134,32 @@ def resolve_owner(email: str):
     if (address.count("@") != 1 or not all(address.split("@"))
             or any(c.isspace() or ord(c) < 32 or ord(c) == 127 for c in address)):
         raise HTTPException(422, "Invalid email")
+    guest_uid = None
+    if is_telegram_address(address):
+        guest_uid = address.split("@")[0]
+        try:
+            canonical = telegram_address(guest_uid)
+        except ValueError:
+            raise HTTPException(422, "Invalid email") from None
+        if email != canonical:
+            raise HTTPException(422, "Invalid email")
     email_index, binding_index = ensure_user_indexes()
-    user = find_or_create_owner(address, email_index)
+    user = find_or_create_owner(address, email_index, guest_uid)
     tenant = user.get("tenantId")
     if (not isinstance(user["_id"], ObjectId) or user.get("email") != address
-            or user.get("provider") != "openid"
+            or user.get("provider") != (GUEST_PROVIDER if guest_uid else "openid")
+            or (not guest_uid and "jibreTelegramUid" in user)
             or (tenant is not None and not isinstance(tenant, ObjectId)
                 and not (isinstance(tenant, str) and tenant.strip()))):
         raise HTTPException(409, "Unverified Chat owner")
 
-    if "openidId" not in user:
+    if guest_uid:
+        if (user.get("jibreProvisioned") is not True or tenant is not None
+                or user.get("jibreTelegramUid") != guest_uid
+                or user.get("guestEligible") is not True):
+            raise HTTPException(409, "Unverified Chat binding")
+        account = user
+    elif "openidId" not in user:
         if (user.get("jibreProvisioned") is not True or tenant is not None
                 or "openidIssuer" in user or "idOnTheSource" in user):
             raise HTTPException(409, "Unverified Chat binding")

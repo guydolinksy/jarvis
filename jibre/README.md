@@ -1,9 +1,10 @@
 # Jibre
 
 Jibre issues native LibreChat access tokens to the trusted Jarvis backend and
-onboarding worker. Keep port 8000 private and use encrypted transport between
-hosts. Anyone with the service secret can request a bearer for an eligible
-owner. Keep request bodies, authorization headers and responses out of logs.
+onboarding worker. Jibre does not authenticate callers. Anyone who can reach
+port 8000 can request a bearer for an eligible owner. Restrict network access
+to those two callers and keep Jibre off public ingress. Use encrypted transport
+between hosts. Keep request bodies and responses out of logs.
 
 ## Configuration
 
@@ -11,7 +12,6 @@ Build from the repository root with `docker build --build-context common=./commo
 The common package supplies email normalization. For local Python development,
 install with `python -m pip install -r jibre/requirements.txt ./common`.
 
-- Set `JIBRE_TOKEN` to an independent random service secret of at least 32 bytes.
 - Set `JWT_SECRET` to the same strong HS256 signing secret used by stock
   LibreChat v0.8.9. Share it only between LibreChat and Jibre. Keep refresh
   and encryption secrets exclusively in LibreChat. Synchronize both clocks.
@@ -37,14 +37,14 @@ normalization before enabling this integration.
 
 ## Token contract
 
-The only route is `POST /v1/token`. Send `Authorization: Bearer <JIBRE_TOKEN>`
-without cookies and a JSON body containing only `{"email":"user@example.org"}`.
+The only route is `POST /v1/token`. Send a JSON body containing only
+`{"email":"user@example.org"}`. No service credentials are required.
 The response contains `access_token`, `expires_in` (60) and `owner_id` (the
 LibreChat ObjectId string). The reusable HS256 JWT carries that ID as `id`,
 the issuance time in seconds as `iat` and milliseconds as `issuedAtMs`, and
-`exp = iat + 60`. Rotating the service secret does not invalidate issued JWTs.
+`exp = iat + 60`. Responses carry `Cache-Control: no-store`.
 
-On an indexed email miss Jibre inserts a passwordless OpenID USER with
+On an indexed domain email miss Jibre inserts a passwordless OpenID USER with
 emailVerified false and no subject or issuer. A competing insert triggers
 a fresh lookup of the winner. Only Jibre-created accounts marked
 `jibreProvisioned: true` can receive tokens before binding. LibreChat's
@@ -58,6 +58,29 @@ against LibreChat's native APIs. Reject mismatches and never transfer a
 binding based on the response. The bearer has the owner's native permissions
 until expiry, subject to LibreChat's own access checks.
 
-Errors include 401 for service authentication, 403 for inactive accounts,
+Errors include 403 for inactive accounts,
 409 for ambiguous owners or invalid bindings, 422 for invalid
 input and 503 for database or index failures.
+
+## Standalone Telegram owners
+
+For a verified standalone Telegram user, the caller sends the result of
+`telegram_address(telegram_uid(org, verified_peer))` in the same `email`
+field. The local part is exactly 64 lowercase hexadecimal characters followed
+by `@telegram.jarvis.invalid`. Whitespace, uppercase and malformed addresses
+in this reserved domain return 422. Reserve the entire domain at the identity
+provider and in Jarvis. Never accept it as domain sign-in input or use it for
+delivery. Only the caller can verify the organization and Telegram peer.
+
+Jibre creates a passwordless USER with provider `jarvis-telegram`,
+`jibreProvisioned: true` and the exact UID in `jibreTelegramUid`.
+[LibreChat v0.8.9 OpenID email fallback](https://github.com/danny-avila/LibreChat/blob/v0.8.9/packages/api/src/auth/openid.ts#L249-L260)
+rejects this provider. Jibre checks the provider, markers, default tenant,
+role, unverified email and absence of sign-in bindings and credentials on
+every request, including after a competing insert. An incompatible record
+returns 409 and stays untouched. The ordinary account status checks and
+60-second token contract still apply.
+
+Pin this owner separately from domain owners. After confirmed linking, use
+the domain account for future messages. Leave the guest account, history
+and credentials in place. Jibre performs no account merge or reassignment.
