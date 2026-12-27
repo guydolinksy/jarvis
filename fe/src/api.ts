@@ -1,3 +1,4 @@
+import './alfredState'
 import { useEffect, useRef, useState } from 'react'
 import { QueryClient, useQuery } from '@tanstack/react-query'
 import { App } from 'antd'
@@ -15,8 +16,9 @@ export class RequestError extends Error {
 }
 
 export async function api<T = void>(path: string, method = 'GET', data?: unknown, signal?: AbortSignal, expectedStatus?: number): Promise<T> {
-  const response = await fetch('/api/v1/' + path, {
-    method, credentials: 'same-origin', cache: 'no-store', redirect: 'error', signal,
+  const url=path.startsWith('/api/alfred/') ? path : '/api/v1/'+path
+  const response = await fetch(url, {
+    method, credentials: 'same-origin', cache: 'no-store', redirect: 'error', referrerPolicy:'origin', signal,
     headers: data === undefined ? {} : {'Content-Type': 'application/json'},
     body: data === undefined ? undefined : JSON.stringify(data),
   })
@@ -101,18 +103,18 @@ export function useAction() {
   return { busy, run }
 }
 
-export const platforms = { jabber: 'Cisco Jabber', slack: 'Slack', mattermost: 'Mattermost', teams: 'Microsoft Teams' }
+export const platforms = { jabber: 'Cisco Jabber', slack: 'Slack', mattermost: 'Mattermost', teams: 'Microsoft Teams', telegram: 'Telegram', email: 'Email' }
 export type Platform = keyof typeof platforms
 export type ServiceIdentity = {configured:false;config_id?:never} | {configured:true;config_id:string}
 export function servicePath(platform:Platform,config:ServiceIdentity) {
   const collection='settings/'+platform
   return config.configured ? collection+'/'+encodeURIComponent(config.config_id) : collection
 }
-export function isPersonalPlatform(value:string|null): value is Exclude<Platform,'teams'> {
-  return value==='jabber' || value==='slack' || value==='mattermost'
+export function isPersonalPlatform(value:string|null): value is Exclude<Platform,'teams'|'telegram'> {
+  return value==='jabber' || value==='slack' || value==='mattermost' || value==='email'
 }
 const target = new URLSearchParams(location.search).get('platform')
-export const requested = isPersonalPlatform(target) ? target : undefined
+export const requested = isPersonalPlatform(target) || target==='outlook' ? target : undefined
 if (requested) history.replaceState(null, '', '/#connections')
 export const split = (value = '') => [...new Set(value.split(/[\s,]+/).filter(Boolean))]
 export const required = [{required: true, whitespace: true}]

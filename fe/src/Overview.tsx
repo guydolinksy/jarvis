@@ -4,6 +4,7 @@ import { Alert, Card, Flex, Form, Input, Modal, Popconfirm, Select, Table, Toolt
 import { CrownFilled, SaveOutlined, CloseOutlined, ReloadOutlined, EditOutlined, SearchOutlined, CheckCircleFilled, ClockCircleFilled, CloseCircleFilled, ArrowDownOutlined, ArrowUpOutlined, HolderOutlined, DeleteOutlined, MessageOutlined, PlusOutlined, UserAddOutlined } from '@ant-design/icons'
 import { api, errorText, queryClient, platforms, RequestError, required, useAction, useData, type Platform } from './api'
 import { IconAction, closeIcon, deletePrompt, displayTime, rowClick, Actions, DashboardSection, QuickAction, Retry } from './ui'
+import { GroupPicker, groupLabel, type GroupId } from './GroupPicker'
 import { Skills } from './Library'
 import { Connectors } from './Connections'
 
@@ -16,7 +17,7 @@ const deliveryStates = {
 }
 type Invitation = {platform:Platform; name:string; status:keyof typeof deliveryStates; updated_at:string|null}
 type Person = {
-  id:string; name:string; last_activity_at:string|null
+  id:string; name:string; last_activity_at:string|null; telegram_id?:string
   status:keyof typeof userStates|null
   invitation_status:Record<string,Invitation>
   primary_connection:{config_id:string; platform:Platform; name:string}|null
@@ -117,7 +118,8 @@ function Users({adminId}: {adminId:string}) {
       {error ? <Retry reload={reload}/> : <Table<Person> rowKey="id" size="middle" loading={!data} dataSource={data?.users} scroll={{x:680}}
         rowSelection={{selectedRowKeys:keys,onChange:select,getCheckboxProps:()=>({disabled:busy})}}
         pagination={{current:page,pageSize:50,total:data?.total,showSizeChanger:false,showTotal:n=>n+' users',onChange:n=>{go(n);select([])}}}
-        columns={[{title:'Name',dataIndex:'name'},
+        columns={[{title:'Name',dataIndex:'name',render:(name,user)=>user.telegram_id ?
+            <Flex vertical><span>Telegram {user.telegram_id}</span><Typography.Text type="secondary">Standalone account</Typography.Text></Flex> : name},
           {title:'Status',render:(_,user)=>{
             const status=user.status ? userStates[user.status] : labels.no_invitation
             const activity=dayjs(user.last_activity_at)
@@ -153,38 +155,13 @@ function Users({adminId}: {adminId:string}) {
 }
 
 type Discovery = {groups:{id:string;name:string}[];people:{id:string;label:string}[]}
-type GroupId = string|null
 type CohortFields = {
   group_ids:GroupId[]; priority:number; system_prompt:string; platforms:Platform[]; onboarding_message:string
 }
 type Cohort = CohortFields & {id:string}
 const byPriority=(a:Cohort,b:Cohort)=>a.priority-b.priority
 const cohortPath=(id:string)=>'cohorts/'+encodeURIComponent(id)
-const defaultLabel='Default (walk-ins only)'
-const groupLabel=(id:GroupId)=>id===null?defaultLabel:id==='Default' || id===defaultLabel?'LDAP · '+id:id
 const cohortLabel=(row:Cohort)=>row.group_ids.map(groupLabel).join(', ')
-
-// Encode both kinds of option so a real directory ID can never be mistaken for the walk-in option.
-const groupKey=(id:GroupId)=>id===null?'default':'ldap:'+id
-function GroupPicker({value=[],onChange,groups,id}:{
-  value?:GroupId[];onChange?:(ids:GroupId[])=>void;groups:Discovery['groups'];id?:string
-}) {
-  const [search,setSearch]=useState('')
-  const term=search.trim()
-  const labels=new Map<string,string>(groups.map(group=>[group.id,group.name && group.name!==group.id ?
-    group.name+' · '+group.id : groupLabel(group.id)]))
-  for (const group of value) if (group!==null && !labels.has(group)) labels.set(group,groupLabel(group))
-  const options=[{value:groupKey(null),label:groupLabel(null)},
-    ...Array.from(labels,([key,label])=>({value:groupKey(key),label}))]
-  if (term && !labels.has(term)) options.push({value:groupKey(term),label:'Add exact LDAP ID · '+term})
-  return <Select id={id} mode="multiple" showSearch searchValue={search} onSearch={setSearch}
-    onBlur={()=>setSearch('')} placeholder="Choose Default or search by group name or ID"
-    value={value.map(groupKey)} options={options} optionFilterProp="label"
-    onChange={(keys:string[])=>{
-      onChange?.(keys.map(key=>key==='default'?null:key.slice('ldap:'.length)))
-      setSearch('')
-    }}/>
-}
 
 type WalkInReply = {message:string; default_message:string}
 
@@ -344,7 +321,7 @@ function Cohorts({enabledPlatforms}:{enabledPlatforms:Platform[]}) {
     <Modal closeIcon={closeIcon} open={edit!==undefined} title={edit?'Edit cohort':'Add cohort'} footer={null} destroyOnHidden onCancel={()=>setEdit(undefined)}
       width={640} styles={{body:{maxHeight:'72vh',overflowY:'auto',paddingInline:4}}}>
       <Form<Omit<CohortFields,'priority'>> key={edit?.id??'new'} layout="vertical" disabled={locked}
-        initialValues={edit??{group_ids:[],platforms:[],onboarding_message:'Welcome! Sign in to get started at'}}
+        initialValues={edit??{group_ids:[],platforms:[],onboarding_message:'Welcome! Send a message to get started.'}}
         onFinish={({group_ids,system_prompt,onboarding_message,platforms})=>run(async signal=>{
           const fields={group_ids,system_prompt,onboarding_message,platforms}
           if (edit) {
@@ -370,7 +347,7 @@ function Cohorts({enabledPlatforms}:{enabledPlatforms:Platform[]}) {
         </Form.Item>
         {discovery.error && <Alert type="warning" message="Enter a group ID or retry the directory." action={<IconAction label="Retry" icon={<ReloadOutlined/>} onClick={discovery.reload}/>}/>}
         <Form.Item name="system_prompt" label="System prompt" rules={required}><Input.TextArea rows={5} maxLength={16000}/></Form.Item>
-        <Form.Item name="onboarding_message" label="Onboarding message" extra="Selected skill names and messages follow this text. Only Mattermost uses bullets and buttons.">
+        <Form.Item name="onboarding_message" label="Onboarding message" extra="Highlighted skills are installed before the welcome. Their names and messages follow this text. Mattermost uses bullets and buttons. Telegram and Slack add a button for each highlighted skill.">
           <Input.TextArea rows={3}/>
         </Form.Item>
         <Form.Item name="platforms" label="Suggested connections">

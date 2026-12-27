@@ -1,10 +1,15 @@
+import { clearOnboardingAction, onboardingAction } from './onboardingActionState'
+import { OnboardingAction } from './OnboardingAction'
+import { clearPairing } from './alfredState'
 import { QueryClientProvider } from '@tanstack/react-query'
 import { createRoot } from 'react-dom/client'
 import { useEffect, useState } from 'react'
 import { App, Button, ConfigProvider, Flex, Grid, Layout, Menu, Result, Spin, Tooltip } from 'antd'
-import { AppstoreOutlined, BookOutlined, DashboardOutlined, LinkOutlined, LogoutOutlined, SearchOutlined, SettingOutlined } from '@ant-design/icons'
+import { SafetyOutlined, CalendarOutlined, AppstoreOutlined, BookOutlined, DashboardOutlined, LinkOutlined, LogoutOutlined, SearchOutlined, SettingOutlined } from '@ant-design/icons'
 import { api, queryClient, requested, type Profile } from './api'
 import { IconAction } from './ui'
+import { Restrictions } from './Restrictions'
+import { CalendarView } from './CalendarView'
 import { Overview } from './Overview'
 import { Catalog, Library } from './Library'
 import { Connections } from './Connections'
@@ -13,8 +18,10 @@ import { Settings, Search } from './Settings'
 const pages = [
   {key:'overview', label:'Overview', icon:<DashboardOutlined/>, admin:true},
   {key:'search', label:'Search', icon:<SearchOutlined/>},
-  {key:'library', label:'Resource library', icon:<BookOutlined/>},
+  {key:'calendar', label:'Calendar', icon:<CalendarOutlined/>},
+  {key:'library', label:'Resources', icon:<BookOutlined/>},
   {key:'connections', label:'My connections', icon:<LinkOutlined/>},
+  {key:'restrictions', label:'Restrictions', icon:<SafetyOutlined/>},
   {key:'catalog', label:'Manage resources', icon:<AppstoreOutlined/>, admin:true},
   {key:'settings', label:'Settings', icon:<SettingOutlined/>},
 ]
@@ -24,6 +31,8 @@ function login() {
 }
 
 function Console() {
+  const [action,setAction]=useState(onboardingAction)
+  const [skill,setSkill]=useState('')
   const [user, setUser] = useState<Profile>()
   const [state, setState] = useState<'loading'|'signed-out'|'retry'|'failed'>('loading')
   const [hash, setHash] = useState(location.hash)
@@ -34,11 +43,19 @@ function Console() {
   const allowed = pages.filter(item => !item.admin || user?.admin === true)
   const current = allowed.find(item => '#' + item.key === hash) ?? allowed[0]
   useEffect(() => {
-    document.title = user ? current.label + ' | ' + site.title : site.title
-  }, [user, current, site])
+    document.title = user ? (action!==undefined?'Skill invitation':current.label) + ' | ' + site.title : site.title
+  }, [user, current, site, action])
   useEffect(() => {
     const controller = new AbortController()
-    const change = () => setHash(location.hash)
+    const change = () => {
+      // A fragment link opened in this tab can skip document navigation.
+      if (location.hash.startsWith('#onboarding_action=')) {
+        location.reload()
+        return
+      }
+      setSkill('')
+      setHash(location.hash)
+    }
     const restore = (event: PageTransitionEvent) => { if (event.persisted) location.reload() }
     let expired = false
     function expire() {
@@ -75,6 +92,8 @@ function Console() {
     }
   }, [])
   async function logout() {
+    clearOnboardingAction()
+    clearPairing()
     setLoggingOut(true)
     try {
       await api('auth/logout','POST')
@@ -90,9 +109,18 @@ function Console() {
       subTitle={state === 'signed-out' ? 'Reload to sign in through your configured sign-in provider.' :
         state === 'retry' ? 'Retry takes you to your configured sign-in provider.' : 'Check your connection and browser cookie settings.'}
       extra={state !== 'signed-out' && <Button onClick={state === 'retry' ? login : () => location.reload()}>Retry</Button>}/>
+  if (action!==undefined) return <OnboardingAction token={action} email={user.email} close={name=>{
+    clearOnboardingAction()
+    if (name) {
+      setSkill(name)
+      history.replaceState(null,'','/#library')
+      setHash('#library')
+    }
+    setAction(undefined)
+  }}/>
   const screens: Record<string, React.ReactNode> = {
     overview: user.admin === true && <Overview adminId={user.id}/>, search:<Search/>,
-    library:<Library/>, connections:<Connections/>, catalog:user.admin === true && <Catalog/>,
+    calendar:<CalendarView owner={user.id}/>, library:<Library initialSearch={skill}/>, connections:<Connections user={user}/>, catalog:user.admin === true && <Catalog/>,
     settings:<Settings user={user}/>,
   }
   return <Layout style={{height:'100dvh',overflow:'hidden',flexDirection:wide?'row':'column'}}>
@@ -118,6 +146,7 @@ function Console() {
     </Flex>
     <Layout.Content style={{minWidth:0,minHeight:0,overflow:'auto',padding:wide?'36px 4vw':16,overflowWrap:'anywhere'}}>
       <div style={{maxWidth:wide?'calc(1320px - 8vw)':undefined}}>
+        <Restrictions key={JSON.stringify([user.org_id,user.id])} active={current.key==='restrictions'}/>
         {screens[current.key]}
       </div>
     </Layout.Content>

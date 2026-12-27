@@ -31,7 +31,9 @@ oauth_config:
       - chat:write
 settings:
   org_deploy_enabled: false
-  socket_mode_enabled: false
+  socket_mode_enabled: true
+  interactivity:
+    is_enabled: true
   token_rotation_enabled: false`
 
 export function SlackSetup() {
@@ -42,7 +44,8 @@ export function SlackSetup() {
       <pre style={{maxHeight:200,overflow:'auto'}}>{manifest}</pre>
     </li>
     <li>Open <strong>OAuth &amp; Permissions</strong>, choose <strong>Install to Workspace</strong> and select <strong>Allow</strong>.</li>
-    <li>Under <strong>OAuth &amp; Permissions</strong>, copy the Bot User OAuth Token beginning with <code>xoxb-</code>. Paste it below and select <strong>Fetch IDs</strong> or enter both IDs manually. Review the IDs and save.</li>
+    <li>Under <strong>OAuth &amp; Permissions</strong>, copy the Bot User OAuth Token beginning with <code>xoxb-</code>. Paste it below and select <strong>Fetch IDs</strong> or enter both IDs manually. Review the IDs.</li>
+    <li>Enable <strong>Socket Mode</strong> and <strong>Interactivity &amp; Shortcuts</strong> if you’re updating an existing app. In <strong>Basic Information → App-Level Tokens</strong>, generate a token with <code>connections:write</code>. Paste the <code>xapp-</code> token from this same app below and save. Both tokens are required.</li>
   </ol>
 }
 
@@ -77,8 +80,8 @@ export function useSlackLookup(form:FormInstance) {
   async function fetchIds() {
     cancel()
     const token=form.getFieldValue('secret')?.trim()
-    if (!token) {
-      setError('Paste a Bot User OAuth Token to fetch IDs.')
+    if (!token || !/^xoxb-[!-~]+$/.test(token)) {
+      setError('Paste a Bot User OAuth Token beginning with xoxb- to fetch IDs.')
       return
     }
     const controller=new AbortController()
