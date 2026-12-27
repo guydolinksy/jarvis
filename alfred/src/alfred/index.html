@@ -1,0 +1,235 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Alfred · This device</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#f4f6f8;color:#192b39;font:15px/1.5 system-ui,sans-serif}
+main{max-width:820px;margin:auto;padding:32px 20px 72px}header,.row{display:flex;align-items:center;gap:14px;flex-wrap:wrap}
+header{justify-content:space-between;margin-bottom:24px}h1,h2,p{margin:0}h1{letter-spacing:-1px;font-size:32px}h2{font-size:19px}
+section{background:white;border:1px solid #dce3e8;border-radius:16px;padding:22px;margin:16px 0}
+p,small{color:#506476}p{margin:5px 0 14px}small{font-size:13px}label{display:block;font-weight:550;margin:12px 0}
+input,textarea,button{font:inherit;border:1px solid #bdcbd5;border-radius:8px;padding:10px 12px;background:white;color:inherit}
+input:not([type=checkbox]),textarea{display:block;width:100%;margin-top:5px;font-weight:400}textarea{font:14px/1.5 monospace;resize:vertical}
+button{cursor:pointer;font-weight:600}button:hover{border-color:#087366}button:disabled{opacity:.6;cursor:wait}
+.primary{background:#096959;border-color:#096959;color:white}.grow{flex:1;min-width:180px;overflow-wrap:anywhere}
+.item{border-top:1px solid #e1e7eb;padding:14px 0}.badge{background:#d7f3e8;color:#0b604a;border-radius:20px;padding:5px 12px}
+.warn{color:#874400}.notice{position:sticky;bottom:12px;background:#17394a;color:white;border-radius:10px;padding:12px 16px}
+.notice:empty{display:none}#changes{overflow-wrap:anywhere}#changes div{padding:5px 0}input[type=checkbox]{accent-color:#096959}
+select{font:inherit;background:white;border:1px solid #bdcbd5;border-radius:8px;padding:10px;max-width:100%;color:inherit}
+body{background:#f3f6f6}main{max-width:940px}header{margin:4px 0 26px}section{box-shadow:0 3px 10px #19384604}
+h1{font-size:34px;line-height:1.2}h3{margin:0;font-size:17px}.brand{display:grid;place-items:center;background:#096959;color:white;width:48px;height:48px;border-radius:15px;font:bold 30px system-ui}
+nav{display:flex;gap:20px;border-bottom:1px solid #ccd9dc;margin-bottom:22px;overflow:auto}
+nav a{padding:10px 0;color:#305362;text-decoration:none;font-weight:600;white-space:nowrap}
+nav a:hover{color:#096959}section{scroll-margin:16px}.split{justify-content:space-between}.periods{display:flex;gap:3px;background:#edf2f4;padding:4px;border-radius:10px}
+.periods button{border:0;padding:5px 12px;background:transparent;color:#506476}
+.periods button[aria-pressed=true]{background:white;box-shadow:0 1px 4px #0924341a;color:#096959}
+.metrics{display:grid;grid-template-columns:repeat(4,1fr);gap:10px;margin:18px 0 8px}
+.metrics div{background:#f5f8f9;padding:14px;border-radius:10px;color:#506476}
+.metrics strong{display:block;font:600 29px/1.4 system-ui;color:#183947;font-variant-numeric:tabular-nums}
+.metrics div:first-child strong{color:#096959}.metrics .warn strong{color:#924508}
+.empty{border:1px dashed #cad8dc;border-radius:12px;padding:22px;margin-top:16px;text-align:center}
+.empty p{margin-bottom:0}.notice{z-index:3}.row select{display:block;margin-top:5px;width:100%}
+[hidden]{display:none!important}button:disabled{cursor:default}button:focus-visible,a:focus-visible{outline:3px solid #409f95}
+@media(max-width:610px){.metrics{grid-template-columns:1fr 1fr}main{padding:22px 12px}section{padding:16px}nav{gap:14px}.badge{font-size:12px}}
+</style>
+<main>
+<header><div class="row"><span class="brand" aria-hidden="true">A</span><div><h1>Alfred</h1><small>This device</small></div></div><span class="badge" id="health">Connecting…</span></header>
+<nav><a href="#activity">Activity</a><a href="#integrations">Integrations</a><a href="#devices">Connections</a><a href="#preferences">Settings</a></nav>
+<section id="activity">
+<div class="row split"><h2>Upload activity</h2><div class="periods" role="group" aria-label="Time window" id="periods"></div></div>
+<div class="metrics" id="metrics"></div>
+<small id="range"></small>
+</section>
+<section id="integrations"><h2>Integrations</h2><div id="parts"></div></section>
+<section id="devices">
+<h2>Jarvis connections</h2>
+<p>Confirm this device in your browser. Revoke access in Jarvis under My Connections.</p>
+<div id="connections"></div>
+<form id="pair">
+<div class="row">
+<label class="grow">Jarvis address<input id="origin" required type="url" placeholder="https://jarvis.example.org"></label>
+<label class="grow">Device name<input id="name" required maxlength="128" placeholder="My laptop"></label>
+</div>
+<button class="primary">Connect to Jarvis</button>
+</form>
+</section>
+<form id="preferences">
+<section>
+<h2>Local files</h2>
+<p>Watched paths only track local changes. Their contents are never uploaded by the watcher.</p>
+<label>Data folder<input id="folder" required></label>
+<small id="activeFolder"></small>
+<label>Watched files and folders<textarea rows="4" id="paths" placeholder="One absolute path per line"></textarea></label>
+<small>Folders include their subfolders. Remove a line and save to stop watching.</small>
+<div id="changes"></div>
+</section>
+<section>
+<h2>MCP routes</h2>
+<p>Allow one paired Jarvis account to call these local tools. Only route trusted services. Their addresses stay on this device.</p>
+<label>Tool access <select id="relay"></select></label>
+<small id="socket"></small>
+<label>Prefix and local destination<textarea id="routes" rows="3" placeholder="notes = 9000/mcp&#10;calendar = /calendar/mcp"></textarea></label>
+<small>One route per line. Use a local port and path or a mounted application path.</small>
+</section>
+<section>
+<h2>Service</h2>
+<label><input id="startup" type="checkbox"> Run when I sign in</label>
+<label>Port<input id="port" type="number" min="1" max="65535" required></label>
+<small id="running"></small>
+</section>
+<button class="primary">Save settings</button>
+</form>
+<div id="notice" class="notice" role="status"></div>
+</main>
+<script>
+const el=id=>document.getElementById(id), tell=text=>el('notice').textContent=text
+async function api(path,method='GET',data){
+ const response=await fetch(path,{method,headers:{'X-Alfred':'local','Content-Type':'application/json'},body:JSON.stringify(data)})
+ const value=await response.json()
+ if(!response.ok)throw Error(typeof value.detail==='string'?value.detail:'Check your settings and try again.')
+ return value
+}
+function node(tag,text,cls=''){const n=document.createElement(tag);n.className=cls;n.textContent=text;return n}
+async function action(button,fn){
+ button.disabled=true
+ try{await fn()}catch(error){tell(error.message)}finally{button.disabled=false}
+}
+function renderConnections(list){
+ const box=el('connections');box.replaceChildren()
+ for(const c of list){
+  const row=node('div','','row item'), info=node('div','','grow'), status=node('small','Checking…')
+  info.append(node('strong',c.name),node('div',c.origin),status)
+  const path='/connections/'+encodeURIComponent(c.key)
+  const check=node('button','Check status'), remove=node('button','Forget')
+  let timer
+  check.onclick=()=>action(check,async()=>{
+   clearTimeout(timer)
+   status.textContent=(await api(path+'/status','POST')).status
+   if(status.textContent==='Pending confirmation')timer=setTimeout(()=>{if(row.isConnected)check.click()},5000)
+  })
+  remove.onclick=()=>action(remove,async()=>{
+   if(confirm('Forget this device locally? Revoke it separately in Jarvis My Connections.')){
+    await api(path,'DELETE');row.remove();refresh(await api('/settings'))
+   }
+  })
+  row.append(info,check,remove);box.append(row);check.click()
+ }
+}
+function renderWatch({watching,running_port,settings}){
+ el('changes').replaceChildren(...Object.entries(watching).map(([path,v])=>node('div',
+  path+' · '+(v.error||v.entries+' entries'+(v.last_change?' · Changed '+new Date(v.last_change).toLocaleString():'')))))
+ el('running').textContent='Listening on '+running_port+'. '+(settings.port===running_port?'Port changes require a restart.':'Restart Alfred to switch ports.')
+}
+let period='1d', latest, componentSignature='', connectionSignature=''
+const labels={'1h':'hour','1d':'day','1w':'week','1m':'month'}
+for(const [key,label] of Object.entries(labels)){
+ const b=node('button',key);b.title='Last '+label;b.setAttribute('aria-label',b.title)
+ b.onclick=()=>{period=key;if(latest)renderStats(latest)}
+ el('periods').append(b)
+}
+function renderStats(data){
+ for(const b of el('periods').children)b.setAttribute('aria-pressed',String(period===b.textContent))
+ const counts=data.stats[period]
+ el('metrics').replaceChildren(...Object.entries({uploaded:'Uploaded',failed:'Failed',pending:'Pending',uncertain:'Unconfirmed'}).map(([key,label])=>{
+  const box=node('div',label,counts[key]&&['failed','uncertain'].includes(key)?'warn':'')
+  box.append(node('strong',String(counts[key])));return box
+ }))
+ el('range').textContent='Last '+labels[period]+' · Items by latest status change. Unconfirmed uploads are held to avoid duplicates.'
+}
+function choices(select,devices,value,placeholder){
+ select.replaceChildren(new Option(placeholder,''))
+ for(const d of devices)select.add(new Option(d.name+' · '+d.origin+' · '+d.device_id,d.key))
+ select.value=devices.some(d=>d.key===value)?value:''
+}
+function refresh(data){
+ latest=data;renderWatch(data);renderStats(data)
+ el('health').textContent='Running locally'
+ el('socket').textContent='Tool connection · '+data.relay_status
+ el('activeFolder').textContent='Current folder · '+data.active_folder+'. Restart to switch folders. Existing queues stay in their original folder.'
+ const devices=data.settings.connections.filter(c=>c.device_id)
+ const signature=JSON.stringify(devices)
+ if(signature!==connectionSignature){
+  choices(el('relay'),devices,connectionSignature?el('relay').value:data.settings.relay,'Off')
+  connectionSignature=signature
+ }
+ const parts=el('parts'), structure=JSON.stringify([signature,data.components.map(c=>c.key)])
+ if(structure!==componentSignature){
+  componentSignature=structure;parts.replaceChildren()
+  if(!data.components.length){
+   const empty=node('div','','empty')
+   empty.append(node('strong','No integrations installed'),node('p','Installed integrations will appear here with their status, actions and collection schedule.'))
+   parts.append(empty)
+  }
+  for(const c of data.components){
+   const box=node('div','','item'), title=node('h3'), status=node('p'), actions=node('div','','row'), fields=node('div','','row')
+   box.id='part-'+c.key
+   const enabled=node('input'),connection=node('select'),interval=node('input')
+   enabled.type='checkbox';enabled.checked=c.schedule.enabled
+   interval.type='number';interval.min=10;interval.max=86400;interval.required=true;interval.value=c.schedule.interval
+   choices(connection,devices,c.schedule.connection,'Select a paired device')
+   for(const [label,input] of [['Collect automatically',enabled],['Upload to',connection],['Interval in seconds',interval]]){
+    const field=node('label',label,'grow');field.append(input);fields.append(field)
+   }
+   const save=node('button','Save schedule','primary')
+   save.onclick=()=>action(save,async()=>{
+    if(!interval.reportValidity())return
+    if(enabled.checked&&!connection.value)throw Error('Select a paired device first.')
+    const schedule={enabled:enabled.checked,connection:connection.value,interval:Number(interval.value)}
+    refresh(await api('/components/'+c.key+'/schedule','PUT',schedule));tell('Schedule saved.')
+   })
+   box.append(title,status,actions,fields,save);parts.append(box)
+  }
+ }
+ for(const c of data.components){
+  const [title,status,actions]=el('part-'+c.key).children
+  title.textContent=c.menu.name
+  status.textContent=[c.menu.status,c.error,c.schedule.enabled?'Scheduled':'Schedule off',
+   ((c.counts.pending||0)+(c.counts.sending||0))+' pending',(c.counts.failed||0)+' failed',(c.counts.uncertain||0)+' unconfirmed'].filter(Boolean).join(' · ')
+  const custom=c.menu.actions.map(a=>[a.label,'actions/'+encodeURIComponent(a.key),a.enabled])
+  if(c.counts.failed)custom.push(['Retry failed uploads','retry',c.schedule.enabled])
+  if(actions.dataset.signature!==JSON.stringify(custom)){
+   actions.dataset.signature=JSON.stringify(custom);actions.replaceChildren()
+   for(const [label,path,enabled] of custom){
+    const b=node('button',label);b.disabled=!enabled
+    b.onclick=()=>action(b,async()=>refresh(await api('/components/'+c.key+'/'+path,'POST')))
+    actions.append(b)
+   }
+  }
+ }
+}
+async function load(){
+ const data=await api('/settings'), s=data.settings
+ el('folder').value=s.data_folder;el('startup').checked=s.run_on_startup;el('port').value=s.port
+ el('paths').value=s.watched_paths.join('\n')
+ el('routes').value=Object.entries(s.mcp).map(([p,t])=>p+' = '+t).join('\n')
+ renderConnections(s.connections);refresh(data)
+}
+el('pair').onsubmit=e=>{
+ e.preventDefault()
+ action(e.submitter,async()=>{
+  try{
+   const result=await api('/pair','POST',{origin:el('origin').value,name:el('name').value})
+   tell('Confirm in Jarvis within '+Math.ceil(result.expires_in/60)+' minutes.')
+  }finally{renderConnections((await api('/settings')).settings.connections)}
+ })
+}
+const lines=id=>el(id).value.split('\n').map(x=>x.trim()).filter(Boolean)
+el('preferences').onsubmit=e=>{
+ e.preventDefault()
+ action(e.submitter,async()=>{
+  const routes=Object.create(null)
+  for(const line of lines('routes')){
+   const split=line.indexOf('='), prefix=line.slice(0,split).trim()
+   if(split<1||prefix in routes)throw Error('Use one unique prefix = destination per line.')
+   routes[prefix]=line.slice(split+1).trim()
+  }
+  refresh(await api('/settings','PUT',{port:Number(el('port').value),run_on_startup:el('startup').checked,
+   data_folder:el('folder').value,watched_paths:lines('paths'),mcp:routes,relay:el('relay').value}))
+  tell('Settings saved.')
+ })
+}
+load().catch(e=>tell(e.message))
+setInterval(()=>api('/settings').then(refresh).catch(()=>{el('health').textContent='Disconnected';tell('Alfred is unavailable. Check the service and port.')}),4000)
+</script>
+</html>

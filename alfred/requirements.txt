@@ -1,0 +1,11 @@
+fastapi>=0.115,<1
+uvicorn>=0.34,<1
+httpx>=0.28,<1
+pydantic>=2.10,<3
+keyring>=25,<26
+pywin32-ctypes>=0.2.3; sys_platform == "win32"
+SecretStorage>=3.3; sys_platform == "linux"
+websockets>=15,<16
+pystray>=0.19.5,<0.20; sys_platform != "linux"
+Pillow>=10,<13; sys_platform != "linux"
+dbus-next>=0.2.3,<0.3; sys_platform == "linux"

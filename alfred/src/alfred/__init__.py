@@ -1,0 +1,1 @@
+"""Alfred desktop service."""
