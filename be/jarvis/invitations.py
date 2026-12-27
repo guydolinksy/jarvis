@@ -9,35 +9,42 @@ from jarvis_common.mongo import Invitation
 
 from .core import cfg, db, decrypt, encrypt, events, mongo, now
 from .enrollment import scope
-from .identity import directory, directory_email
+from .identity import directory, directory_email, standalone
+from . import onboarding_actions, telegram, telegram_buttons
 
 
 def sender_config(platform):
-    if platform == 'teams':
-        return cfg.teams_mcp_url, cfg.teams_mcp_token, cfg.teams_config_token
-    if platform == 'jabber':
-        return cfg.jabber_mcp_url, cfg.jabber_mcp_token, cfg.jabber_config_token
-    raise ValueError('Unknown MCP sender')
+    return {'jabber': cfg.jabber_url, 'teams': cfg.teams_url, 'telegram': cfg.telegram_url}[platform]
 
 
 def sender_ready(platform):
-    return all(sender_config(platform))
+    return platform in cfg.connectors_enabled and (platform in ('email', 'slack', 'mattermost')
+                                                    or bool(sender_config(platform)))
 
 
 def queue(uid, cohort, session):
     from .channels import connector_name, scope as service_scope, trusted
-    from .resources import invitation_skills
+    from .resources import onboarding_skills
 
+    email = directory_email(uid, session)
+    if not email and not standalone(uid, session):
+        return []
+    # Every enrollment and repeat reaches this transaction, even without
+    # welcome text, a configured destination or a successful platform send.
+    skills = onboarding_skills(uid, session)
+    if not cfg.jibre_url:
+        # This deployment has no native skill installer. Keep the cohort greeting.
+        skills = []
     text = decrypt(cohort['onboarding_message'])
-    skills = list(invitation_skills(uid, session))
     if not text.strip() and not skills:
         return []
     body = dict(text=text, skills=skills)
-    email = directory_email(uid, session)
     queued = []
     delivery = {}
     for entry in db.channel_services.find({**scope(), 'platform': {'$in': cfg.connectors_enabled}}, session=session):
         key, platform = entry['_id'], entry['platform']
+        if not email and platform != 'telegram':
+            continue
         settings = decrypt(entry['settings'])
         if settings.get('pending_edit'):
             # A pending service identity cannot be used as a destination.
@@ -45,30 +52,60 @@ def queue(uid, cohort, session):
         job_id = uuid4().hex
         created = now()
         instance, account = service_scope(platform, settings)
+        if platform == 'telegram' and not telegram.linked(key, account, uid, email, session):
+            continue
         delivery[key] = dict(job_id=job_id, platform=platform, status='initiated', updated_at=created,
                              destination=encrypt(dict(instance=instance, account=account)))
-        ready = sender_ready(platform) if platform in ('jabber', 'teams') else cfg.worker_tokens.get(platform)
-        if (not email or not ready or not trusted(platform, settings)
-                or platform == 'teams' and email == settings['username']):
+        ready = sender_ready(platform)
+        if (not ready or not trusted(platform, settings)
+                or platform in ('teams', 'email') and email == settings['username']):
             delivery[key]['status'] = 'failure'
             continue
         db.onboarding_outbox.insert_one(Invitation(
-            _id=job_id, service=key, uid=uid, **scope(), state='queued',
+            _id=job_id, service=key, uid=uid, **scope(), state='installing' if skills else 'queued',
             configuration=hashlib.sha256(entry['settings']).hexdigest(),
             created=created,
-            email=encrypt(email), body=encrypt(body)), session=session)
+            body=encrypt(body), **({'email': encrypt(email)} if platform != 'telegram' else {})), session=session)
         queued.append(connector_name(entry))
     if delivery:
         # Supersede prior requests only when a new attempt actually exists.
         current = [item['job_id'] for item in delivery.values()]
-        db.onboarding_outbox.delete_many({**scope(), 'uid': uid, 'configuration': {'$exists': True},
+        db.onboarding_outbox.delete_many({**scope(), 'uid': uid, 'configuration': {'$exists': True}, 'contact': {'$ne': True},
                                          '_id': {'$nin': current}}, session=session)
         db.users.update_one({'_id': uid, 'org_id': cfg.org_id},
                             {'$set': {'invitation_delivery': delivery}}, upsert=True, session=session)
     return queued
 
 
+def release_highlights(uid, owner, installed, session):
+    """Release only this owner's pending welcomes alongside the completed enrollment revision."""
+    from .enrollment import active
+    from .native_skills import canonical
+    from .resources import onboarding_skills
+
+    waiting = {**scope(), 'uid': uid, 'state': 'installing'}
+    jobs = list(db.onboarding_outbox.find(waiting, session=session))
+    if not jobs:
+        return
+    account = active(uid, session)
+    if not account or account['owner'] != owner:
+        raise RuntimeError('Onboarding owner changed')
+    current = {(skill['name'], skill['message']) for skill in onboarding_skills(uid, session, assign=False)
+               if canonical(skill['name']) in installed}
+    for job in jobs:
+        body = decrypt(job['body'])
+        body['skills'] = [skill for skill in body['skills'] if (skill['name'], skill['message']) in current]
+        if not body['skills'] and not body['text'].strip():
+            service = db.channel_services.find_one({**scope(), '_id': job['service']}, session=session)
+            finish(job, service['platform'] if service else None, 'failure', session)
+            continue
+        db.onboarding_outbox.update_one({**waiting, '_id': job['_id']},
+            {'$set': {'body': encrypt(body), 'state': 'queued'}}, session=session)
+
+
 def finish(job, platform, status, session):
+    if status == 'failure' and platform in ('slack', 'teams', 'jabber', 'email'):
+        db.onboarding_actions.delete_one({'_id': job['_id'], **scope(), 'uid': job['uid']}, session=session)
     path = 'invitation_delivery.' + job['service']
     db.users.update_one({'_id': job['uid'], 'org_id': cfg.org_id,
                          path + '.job_id': job['_id'], path + '.status': 'initiated'},
@@ -78,7 +115,7 @@ def finish(job, platform, status, session):
 
 def invalidate(platform, key, session):
     # Configuration changes revoke unsent requests, never infer a granted send failed.
-    query = {**scope(), 'service': key, 'state': {'$in': ['queued', 'claimed']}}
+    query = {**scope(), 'service': key, 'state': {'$in': ['installing', 'queued', 'claimed']}}
     for job in db.onboarding_outbox.find(query, session=session):
         if 'configuration' in job:
             finish(job, platform, 'failure', session)
@@ -87,13 +124,15 @@ def invalidate(platform, key, session):
 
 
 def invitation_payload(job):
+    from .resources import links
     body = decrypt(job['body'])
     if not isinstance(body, dict):
         return None
     text, skills = body.get('text'), body.get('skills')
     if not isinstance(text, str) or not isinstance(skills, list) or not (text.strip() or skills):
         return None
-    return dict(email=decrypt(job['email']), text=text, skills=skills)
+    skills = [dict(skill, message=links(skill['message'])) for skill in skills]
+    return dict(text=text, skills=skills, **({'email': decrypt(job['email'])} if job.get('email') else {}))
 
 
 def valid(job, platform, session):
@@ -103,6 +142,9 @@ def valid(job, platform, session):
     if not entry or hashlib.sha256(entry['settings']).hexdigest() != job['configuration']:
         return False
     settings = decrypt(entry['settings'])
+    if platform == 'telegram':
+        return (job['org'] == cfg.org_id and trusted(platform, settings)
+                and bool(directory_email(job['uid'], session) or standalone(job['uid'], session)))
     return (job.get('email') and job['org'] == cfg.org_id
             and trusted(platform, settings)
             and directory_email(job['uid'], session) == decrypt(job['email']))
@@ -135,8 +177,7 @@ def fanout_loop(stop):
             {'$unset': {'pending_invitation': ''}}, session=session)
         if not row:
             return False
-        if directory_email(row['_id'], session):
-            queue(row['_id'], row['pending_invitation'], session)
+        queue(row['_id'], row['pending_invitation'], session)
         return True
 
     while not stop.is_set():
@@ -154,7 +195,7 @@ def fanout_loop(stop):
 def sender_loop(stop, platform):
     from .channels import bind, lookup, mapped, refresh, scope as service_scope
 
-    url, token, _ = sender_config(platform)
+    url = sender_config(platform)
 
     def take(session):
         accounts = db.channel_services.distinct('_id', {**scope(), 'platform': platform},
@@ -177,31 +218,41 @@ def sender_loop(stop, platform):
                 bind(policy, peer, peer, route, session, onboarding=True)
         entry = db.channel_services.find_one({**scope(), '_id': job['service'], 'platform': platform}, session=session)
         instance, account = service_scope(platform, decrypt(entry['settings']))
+        if platform == 'telegram':
+            peer = telegram.linked(job['service'], account, job['uid'], directory_email(job['uid'], session), session)
+            if not peer:
+                finish(job, platform, 'failure', session)
+                return None
+            payload['recipient'] = peer
+            payload['callback_data'] = telegram_buttons.issue(job, account, peer, payload['skills'], session)
+        else:
+            onboarding_actions.issue(job, platform, payload, session)
         return job, dict(payload, instance=instance, account=account)
 
     async def send(client, job, args):
         try:
-            response = await client.post(url, headers={'X-Jarvis-Config-Id': job['service']}, json={
-                'jsonrpc': '2.0', 'id': job['_id'], 'method': 'tools/call',
-                'params': {'name': 'send_onboarding_email', 'arguments': args}})
-            reply = response.raise_for_status().json()
-            result = reply['result']
-            content = result['content']
-            if (reply['id'] != job['_id'] or result.get('isError') or len(content) != 1
-                    or content[0]['type'] != 'text' or content[0]['text'] not in ('success', 'failure')):
+            response = await client.post(url + '/onboarding', headers={'X-Jarvis-Config-Id': job['service']},
+                                         json=args)
+            reply = response.json()
+            if response.status_code != 200 or not isinstance(reply, dict):
                 raise ValueError
+
+            def record(session):
+                if args.get('skill_urls') and reply.get('status') == 'success':
+                    onboarding_actions.receipt(job, platform, reply, session)
+                elif reply not in ({'status': 'success'}, {'status': 'failure'}):
+                    raise ValueError
+                finish(job, platform, reply['status'], session)
+
             with mongo.start_session() as session:
-                session.with_transaction(lambda tx: finish(job, platform, content[0]['text'], tx))
+                session.with_transaction(record)
         except Exception:
             events.add(1, {'operation': platform + '_invitation_unconfirmed'})
 
     async def run():
         pending = set()
         async with httpx.AsyncClient(trust_env=False, timeout=httpx.Timeout(30, read=None),
-                                     limits=httpx.Limits(max_connections=None), headers={
-                'Authorization': 'Bearer ' + token.get_secret_value(),
-                'Accept': 'application/json, text/event-stream',
-                'MCP-Protocol-Version': '2025-06-18'}) as client:
+                                     limits=httpx.Limits(max_connections=None)) as client:
             while not stop.is_set():
                 try:
                     with mongo.start_session() as session:

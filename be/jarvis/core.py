@@ -14,6 +14,8 @@ from pydantic_settings import BaseSettings
 from pymongo import MongoClient
 from pymongo.write_concern import WriteConcern
 
+from .adapters.urls import http_url
+
 
 class Producer(BaseModel):
     token: SecretStr = Field(min_length=24)
@@ -26,7 +28,6 @@ class Graph(BaseModel):
     client_id: str
     client_secret: SecretStr
     refresh_token: SecretStr
-    token: SecretStr
     user_id: str
     interval_seconds: int = Field(default=300, ge=30)
 
@@ -36,15 +37,6 @@ class Machine(BaseModel):
     client_secret: SecretStr
     token_url: str
     scope: str = ''
-
-
-def http_url(url):
-    parsed = urlsplit(url)
-    if (parsed.scheme not in ('http', 'https') or not parsed.hostname
-            or parsed.username is not None or parsed.port == 0 or '#' in url
-            or '\\' in url or any(c.isspace() or ord(c) < 32 for c in url)):
-        raise ValueError('Expected an HTTP or HTTPS URL without userinfo or fragment')
-    return url.rstrip('/')
 
 
 HOST_LABEL = re.compile(r'[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?')
@@ -77,7 +69,15 @@ class Settings(BaseSettings):
     jarvis_local_http: bool = False
     encryption_key: SecretStr
     mongo_url: SecretStr
-    elastic_url: str
+    jarvis_s3_endpoint: str | None = None
+    jarvis_s3_sts_endpoint: str | None = None
+    jarvis_s3_role_arn: str | None = Field(default=None, pattern=r'^arn:aws(?:-us-gov|-cn)?:iam::[0-9]{12}:role/[a-zA-Z0-9+=,.@_/-]+$')
+    jarvis_s3_region: str = 'us-east-1'
+    jarvis_s3_bucket: str = Field(default='jarvis-private', pattern=r'^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$')
+    jarvis_s3_access_key: SecretStr | None = None
+    jarvis_s3_secret_key: SecretStr | None = None
+    elastic_url: str | None = None
+    elastic_ca_certs: str | None = None
     elastic_username: str | None = None
     elastic_password: SecretStr | None = None
     elastic_api_key: SecretStr | None = None
@@ -88,22 +88,20 @@ class Settings(BaseSettings):
     oidc_client_secret: SecretStr | None = None
     oidc_admin_group: str = ''
     org_id: str = 'default'
+    jarvis_record_retention_days: int = Field(default=90, gt=0)
     producers: list[Producer] = []
     graph_sources: list[Graph] = []
-    ingest_url: str | None = None
     librechat_url: str | None = None
-    connectors_enabled: list[Literal['slack', 'jabber', 'mattermost', 'teams']] = Field(default_factory=list)
-    worker_tokens: dict[str, SecretStr] = {}
+    connectors_enabled: list[Literal['slack', 'jabber', 'mattermost', 'teams', 'telegram', 'email']] = Field(default_factory=list)
+    connector_credential_keys: dict[str, SecretStr] = {}
+    personal_send_urls: dict[str, str] = Field(default_factory=lambda: {
+        platform: f'http://{platform}:8091'
+        for platform in ('slack', 'mattermost', 'email', 'teams', 'jabber', 'telegram')})
     librechat_internal_url: str | None = None
     jibre_url: str | None = None
-    jibre_token: SecretStr | None = None
-    jarvis_mcp_token: SecretStr | None = None
-    jabber_config_token: SecretStr | None = None
-    jabber_mcp_token: SecretStr | None = None
-    jabber_mcp_url: str | None = None
-    teams_config_token: SecretStr | None = None
-    teams_mcp_token: SecretStr | None = None
-    teams_mcp_url: str | None = None
+    jabber_url: str | None = None
+    teams_url: str | None = None
+    telegram_url: str | None = None
     jarvis_mock_mattermost: bool = False
     onboarding_interval: int = Field(default=60, ge=10, le=3600)
     librechat_mongo_url: SecretStr | None = None
@@ -115,17 +113,17 @@ class Settings(BaseSettings):
     missing_key_message: str = 'Add your personal LiteLLM key in Settings, then retry.'
     otel_exporter_otlp_endpoint: str | None = None
 
-    @field_validator('jibre_url', 'jabber_mcp_url', 'teams_mcp_url',
-                     'ingest_url', 'librechat_internal_url')
+    @field_validator('personal_send_urls')
     @classmethod
-    def internal_service(cls, url, info):
+    def personal_origins(cls, urls):
+        return {platform: internal_origin(url) for platform, url in urls.items()}
+
+    @field_validator('jarvis_s3_endpoint', 'jarvis_s3_sts_endpoint', 'jibre_url', 'jabber_url', 'teams_url', 'telegram_url',
+                     'librechat_internal_url')
+    @classmethod
+    def internal_service(cls, url):
         if not url:
             return None
-        if info.field_name in ('jabber_mcp_url', 'teams_mcp_url'):
-            if not url.endswith('/mcp'):
-                raise ValueError('Expected connector MCP endpoint at /mcp')
-            internal_origin(url[:-4])
-            return url
         return internal_origin(url.removesuffix('/'))
 
     @field_validator('litellm_url')
@@ -184,8 +182,8 @@ encrypt = partial(encode, cipher)
 decrypt = partial(decode, cipher)
 
 
-def count(name, session=None):
-    db.analytics.update_one({'_id': cfg.org_id}, {'$inc': {name: 1}},
+def count(name, session=None, *, amount=1):
+    db.analytics.update_one({'_id': cfg.org_id}, {'$inc': {name: amount}},
                             upsert=True, session=session)
 
 

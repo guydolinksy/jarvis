@@ -12,7 +12,7 @@ from jarvis_common.codec import normalize_email
 
 from .core import cfg, db, decrypt, digest, encrypt, events, mongo, now
 from .enrollment import scope
-from .identity import chat_bound, directory_email
+from .identity import chat_bound, owner_address
 from . import libre
 
 
@@ -25,9 +25,7 @@ class Superseded(Exception):
 
 
 def validate_key(value):
-    reserved = [cfg.litellm_master_key, cfg.jibre_token, cfg.jarvis_mcp_token,
-                cfg.jabber_mcp_token, cfg.jabber_config_token, cfg.teams_mcp_token, cfg.teams_config_token,
-                *cfg.worker_tokens.values()]
+    reserved = [cfg.litellm_master_key, cfg.encryption_key, *cfg.connector_credential_keys.values()]
     if (not isinstance(value, str) or not 1 <= len(value) <= 4096
             or not value.isascii() or not value.isprintable() or any(c.isspace() for c in value)
             or any(secret and value == secret.get_secret_value() for secret in reserved)):
@@ -71,7 +69,7 @@ def identity(uid):
     if not row:
         return None
     owner = row['owner']
-    email = directory_email(uid)
+    email = owner_address(uid)
     if (not email or row['uid'] != uid or not chat_bound(uid, owner)
             or not re.fullmatch('[a-f0-9]{24}', owner)):
         raise Blocked
@@ -85,7 +83,7 @@ def credential_status(uid):
     row = db.users.find_one({'_id': uid, 'org_id': cfg.org_id}, {'litellm': 1}) or {}
     job = db.credential_sync.find_one({'_id': uid, 'org': cfg.org_id}) or {}
     state = job.get('status', 'pending')
-    if not cfg.jibre_url or not cfg.jibre_token or not cfg.librechat_internal_url:
+    if not cfg.jibre_url or not cfg.librechat_internal_url:
         state = 'unavailable'
     elif state == 'ready':
         try:

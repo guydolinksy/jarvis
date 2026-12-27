@@ -1,5 +1,7 @@
-"""Private delivery for each eligible group member, including the sender."""
+"""Owner-only private delivery for connector replies and explicit contact requests."""
 import logging
+from datetime import timedelta
+from typing import NamedTuple
 from uuid import uuid4
 
 from cryptography.fernet import InvalidToken
@@ -10,7 +12,7 @@ from . import continuity
 from .auth import current
 from .core import cfg, db, decrypt, digest, encrypt, mongo, now
 from .enrollment import active_account
-from .identity import bound, connector_namespace
+from .identity import bound, policy_namespace
 
 logger = logging.getLogger(__name__)
 router = APIRouter()
@@ -26,6 +28,8 @@ def user_key(uid):
 
 
 def non_self_target(platform, settings, email, peer):
+    if platform == 'telegram':
+        return bool(peer and peer != settings['bot_id'])
     if platform == 'teams':
         return email != settings['username']
     if platform == 'jabber':
@@ -43,16 +47,18 @@ def activate(uid, email, sender, row, policy, session):
 
 
 def connections(uid, email, session, *, selected=None):
-    from .channels import connector_name, connector_token, scope, trusted
+    from .channels import connector_name, scope, trusted
 
     query = {'org': cfg.org_id, 'platform': {'$in': cfg.connectors_enabled}}
     for service in db.channel_services.find(query, session=session):
         platform, key = service['platform'], service['_id']
+        if not email and platform != 'telegram':
+            continue
         settings = decrypt(service['settings'])
-        if not connector_token(platform) or not trusted(platform, settings):
+        if not trusted(platform, settings):
             continue
         row = db.channel_routes.find_one({'_id': key, 'org': cfg.org_id, 'platform': platform},
-                                         {'since': 1, 'policy': 1, 'identities': 1, 'identities_until': 1}, session=session)
+                                         {'platform': 1, 'since': 1, 'policy': 1, 'identities': 1, 'identities_until': 1}, session=session)
         if not row:
             continue
         policy = decrypt(row['policy'])
@@ -152,7 +158,14 @@ def direct_claim(item, reply, row, session):
         'private_body': encrypt(body)}}, session=session)
 
 
+class AuthorizedRecipient(NamedTuple):
+    email: str | None
+
+
 def authorized(item, session):
+    if 'contact_sequence' in item:
+        from .contact import authorized as contact_authorized
+        return contact_authorized(item['private_uid'], decrypt(item['private_body']), session)
     from .channels import eligible
     from .invited import target
 
@@ -170,21 +183,31 @@ def authorized(item, session):
             return None
         target_user = decrypt(link['target'])
         policy = decrypt(source['policy'])
-        namespace = connector_namespace(item['platform'], policy['instance'], item['config_id'])
+        namespace = policy_namespace(policy)
         if (target_user['uid'] != uid or target_user.get('owner') not in (None, body['owner'])
                 or not bound(uid, namespace, body['sender'], session)):
             return None
         account, email = active_account(uid, session)
-        return email if account and account['owner'] == body['owner'] else None
+        if account and account['owner'] == body['owner']:
+            if email is None:
+                from . import telegram
+                if (item['platform'] != 'telegram' or not telegram.linked(item['config_id'], policy['account'],
+                        uid, None, session, peer=body['sender'])):
+                    return None
+            return AuthorizedRecipient(email)
+        return None
     route = target(item, source, eligible, session=session)
     if (not route or route['uid'] != uid or item['_id'] != digest(item['event'], uid)
             or route['owner'] != decrypt(item['private_body'])['owner']):
         return None
     account, email = active_account(uid, session)
-    return email if account and account['owner'] == route['owner'] else None
+    return AuthorizedRecipient(email) if account and email and account['owner'] == route['owner'] else None
 
 
 def save(item, jobs, session):
+    if not jobs and 'contact_sequence' in item:
+        db.channel_inbox.delete_one({'_id': item['_id'], 'org': cfg.org_id}, session=session)
+        return
     change = {'$set': {'private_jobs': jobs}} if jobs else {
         '$unset': {'private_jobs': '', 'private_uid': '', 'private_ready': '', 'private_body': ''}}
     db.channel_inbox.update_one({'_id': item['_id'], 'org': cfg.org_id}, change, session=session)
@@ -200,13 +223,17 @@ def fail(item, reason, session, job=None):
 
 
 def schedule(item, session, *, exclude=None):
-    email = authorized(item, session)
+    if 'contact_sequence' in item and decrypt(item['private_body']).get('explicit'):
+        fail(item, 'explicit_destination_changed', session)
+        return
+    access = authorized(item, session)
     record = db.users.find_one(user_key(item['private_uid']),
-        {'primary_connection': 1, 'primary_version': 1}, session=session) if email else None
+        {'primary_connection': 1, 'primary_version': 1}, session=session) if access is not None else None
     if not record:
         fail(item, 'source_not_authorized', session)
         return
     selected = record.get('primary_connection')
+    email = access.email
     try:
         destinations = {entry['config_id']: activation for entry, activation, _ in
                         connections(item['private_uid'], email, session, selected=selected)}
@@ -217,7 +244,15 @@ def schedule(item, session, *, exclude=None):
     if selected and selected not in destinations:
         # Lack of current evidence cannot authorize another destination.
         service = db.channel_services.find_one({'org': cfg.org_id, '_id': selected}, session=session)
-        if service and service['platform'] in cfg.connectors_enabled and selected != exclude:
+        replaced = False
+        if service and service['platform'] == 'telegram':
+            settings = decrypt(service['settings'])
+            previous = db.dm_channels.find_one({'config_id': selected, 'verification.uid': item['private_uid'],
+                'verification.primary_version': record['primary_version']}, {'origin': 1}, session=session)
+            # A different bot cannot access the previous bot's private chat.
+            replaced = (previous and not settings.get('pending_edit')
+                        and decrypt(previous['origin'])['policy']['account'] != settings['bot_id'])
+        if service and service['platform'] in cfg.connectors_enabled and selected != exclude and not replaced:
             fail(item, 'primary_unavailable', session)
             return
         db.users.update_one({**user_key(item['private_uid']), 'primary_version': record['primary_version']},
@@ -238,10 +273,19 @@ def schedule(item, session, *, exclude=None):
 
 
 def expand(session):
-    item = db.channel_inbox.find_one({'org': cfg.org_id, 'private_ready': {'$exists': True},
-        'private_jobs': {'$exists': False}}, sort=[('private_ready', 1)], session=session)
+    instant = now()
+    item = db.channel_inbox.find_one({'org': cfg.org_id, 'private_ready': {'$exists': True}, '$or': [
+        {'private_jobs': {'$exists': False}},
+        {'contact_sequence': {'$exists': True},
+         'private_jobs': {'$elemMatch': {'state': 'claimed', 'until': {'$lte': instant}}}},
+    ]}, sort=[('private_ready', 1)], session=session)
     if not item:
         return False
+    if 'private_jobs' in item:
+        # Missing reports consume the claim permanently, including on the last message in a sequence.
+        expired = next(j for j in item['private_jobs'] if j['state'] == 'claimed' and j['until'] <= instant)
+        fail(item, 'unknown', session, expired)
+        return True
     try:
         schedule(item, session)
     except (BindingConflict, InvalidToken, ValueError, KeyError, TypeError, HTTPException):
@@ -256,13 +300,15 @@ class BindingConflict(Exception):
 def recipient(uid, email, row, policy, session):
     from .channels import mapped
 
-    namespace = connector_namespace(policy['platform'], policy['instance'], policy['config_id'])
+    namespace = policy_namespace(policy)
     matches = [peer for peer, identity in mapped(row, {uid: email}).items() if identity['uid'] == uid]
     if matches:
         peer = matches[0]
         if len(matches) != 1 or peer == policy['account'] or not bound(uid, namespace, peer, session):
             raise BindingConflict
         return peer
+    if policy['platform'] == 'telegram':
+        return None
     # Email-only resolution is safe only when no conflicting account could
     # replace a pinned peer. A stale snapshot can constrain, never authorize.
     slot = db.identity_bindings.find_one({'_id': digest('internal', cfg.org_id, namespace, uid)},
@@ -287,13 +333,24 @@ def recipient(uid, email, row, policy, session):
 
 def claim(row, policy, settings, session):
     key = row['_id']
-    item = db.channel_inbox.find_one({'org': cfg.org_id,
-        'private_jobs': {'$elemMatch': {'config_id': key, 'state': 'queued'}}},
-        sort=[('private_ready', 1)], session=session)
-    if not item:
+    queued = {'org': cfg.org_id, 'private_jobs': {'$elemMatch': {'config_id': key, 'state': 'queued'}}}
+    # Order by the owner's transactional sequence even across API replicas and clock skew.
+    # Only block this owner's destination, leaving other users and services independent.
+    for item in db.channel_inbox.find(queued, sort=[('private_ready', 1), ('contact_sequence', 1)], session=session):
+        if 'contact_sequence' not in item:
+            break
+        previous = db.channel_inbox.find_one({'org': cfg.org_id, 'private_uid': item['private_uid'],
+            'contact_sequence': {'$lt': item['contact_sequence']},
+            '$or': [{'private_jobs.config_id': key}, {'private_jobs': {'$exists': False}}]},
+            sort=[('contact_sequence', 1)], session=session)
+        if not previous:
+            break
+    else:
         return None
     jobs = item['private_jobs']
     job = next(job for job in jobs if job['config_id'] == key)
+    if 'contact_sequence' in item:
+        job['until'] = now() + timedelta(minutes=5)
     try:
         return claim_destination(item, job, row, policy, settings, session)
     except (BindingConflict, InvalidToken, ValueError, KeyError, TypeError, HTTPException):
@@ -303,11 +360,12 @@ def claim(row, policy, settings, session):
 
 def claim_destination(item, job, row, policy, settings, session):
     key = row['_id']
-    email = authorized(item, session)
+    access = authorized(item, session)
     uid = item['private_uid']
-    if not email:
+    if access is None or (access.email is None and policy['platform'] != 'telegram'):
         fail(item, 'source_not_authorized', session)
         return None
+    email = access.email
     if 'primary_version' in job and not db.users.find_one(
             {**user_key(uid), 'primary_connection': key, 'primary_version': job['primary_version']},
             {'_id': 1}, session=session):
@@ -316,6 +374,9 @@ def claim_destination(item, job, row, policy, settings, session):
     if job['activation'] != row['since']:
         fail(item, 'service_replaced', session, job)
         return None
+    body = decrypt(item['private_body'])
+    if 'contact_sequence' in item and email is None:
+        policy = dict(policy, standalone=True)
     check = continuity.verification(item, job, row, policy, uid, email, session)
     if check is not None:
         return check or None
@@ -331,13 +392,23 @@ def claim_destination(item, job, row, policy, settings, session):
         else:
             fail(item, 'service_account_recipient', session, job)
         return None
-    channel = continuity.pinned_channel(item, job, row, policy, peer, session)
+    if 'contact_sequence' in item and body.get('explicit'):
+        from .contact import verified_dm
+        channel = body['channel']
+        if (key != body['explicit'] or body['email'] != email or body['peer'] not in (None, peer)
+                or db.dm_channels.find_one({'config_id': key, 'verification.uid': uid}, {'_id': 1}, session=session)
+                or channel and not verified_dm(uid, body['owner'], email, row, policy, peer, channel, session)):
+            fail(item, 'explicit_destination_changed', session, job)
+            return None
+    else:
+        channel = continuity.pinned_channel(item, job, row, policy, peer, session)
     if isinstance(channel, dict) or channel is False:
         return channel or None
     job.update(state='claimed', revision=row['revision'])
     save(item, item['private_jobs'], session)
-    body = decrypt(item['private_body'])
-    claim = dict(kind='private', id=job['id'], recipient=peer, email=email, text=body['text'])
+    claim = dict(kind='private', id=job['id'], recipient=peer, text=body['text'])
+    if policy['platform'] != 'telegram':
+        claim['email'] = email
     if channel:
         claim['channel_id'] = channel
         body['pinned_claim'] = job['id']
@@ -381,6 +452,8 @@ def result(config_id, job_id, revision, status, session, channel_id=None, reason
     if status != 'success':
         fail(item, status, session, job)
         return
+    if 'contact_sequence' in item:
+        logger.info('Private contact confirmed receipt=%s job=%s', item['_id'], job_id)
     save(item, [other for other in item['private_jobs'] if other != job], session)
 
 

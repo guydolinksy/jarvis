@@ -1,18 +1,21 @@
 from contextlib import asynccontextmanager
 from threading import Event, Thread
 
-from fastapi import Depends, HTTPException, Request
+from fastapi import FastAPI, Depends, HTTPException, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from fastapi_offline import FastAPIOffline
 from pydantic import BaseModel, Field
 
+from alfred_connector import router as alfred_router
 from jarvis_common.indexes import api_indexes, credential_indexes
 
-from . import deletion, invitations, auth, channels, credentials, integrations, invited, jabber, mcp, mining, onboarding, resources
+from . import (auth, calendar, channels, credentials, deletion, integrations, invitations, invited, jabber,
+               mail, mcp, mining, onboarding, personal, resources, restrictions)
 from .core import cfg, db, events, tracer
 from .ingestion import Record, accept, search
+from .imports import elastic_tls, totals
 
 
 @asynccontextmanager
@@ -21,26 +24,27 @@ async def lifespan(app):
         raise RuntimeError('Local HTTP requires LIBRECHAT_URL=<PUBLIC_URL>/chat')
     if not all((cfg.oidc_issuer, cfg.oidc_client_id, cfg.oidc_client_secret, cfg.oidc_admin_group.strip())):
         raise RuntimeError('Missing OIDC settings or OIDC_ADMIN_GROUP')
+    elastic_tls()
     auth.oidc_tls()  # Fail startup if the configured OIDC trust file cannot be loaded.
-    if bool(cfg.jibre_url) != bool(cfg.jibre_token) or (cfg.jibre_url and not cfg.librechat_internal_url):
-        raise RuntimeError('Jibre requires JIBRE_URL, JIBRE_TOKEN and LIBRECHAT_INTERNAL_URL')
-    tokens = [token.get_secret_value() for token in cfg.worker_tokens.values()]
-    services = [t.get_secret_value() for t in
-                (cfg.jarvis_mcp_token, cfg.jibre_token, cfg.jabber_config_token, cfg.jabber_mcp_token,
-                 cfg.teams_config_token, cfg.teams_mcp_token) if t is not None]
-    if (any(len(t) < 24 for t in tokens) or any(len(t) < 32 for t in services)
-            or (cfg.litellm_master_key and cfg.litellm_master_key.get_secret_value() in tokens + services)
-            or len(set(tokens + services)) != len(tokens + services)):
-        raise RuntimeError('Use distinct, strong service tokens')
+    if cfg.jibre_url and not cfg.librechat_internal_url:
+        raise RuntimeError('Jibre requires JIBRE_URL and LIBRECHAT_INTERNAL_URL')
+    keys = [key.get_secret_value() for key in cfg.connector_credential_keys.values()]
+    reserved = {secret.get_secret_value() for secret in (cfg.encryption_key, cfg.litellm_master_key) if secret}
+    if (set(cfg.connectors_enabled) - cfg.connector_credential_keys.keys()
+            or any(len(key) < 32 or not key.isascii() or not key.strip() for key in keys)
+            or len(keys) != len(set(keys)) or reserved.intersection(keys)):
+        raise RuntimeError('Supply a distinct CONNECTOR_CREDENTIAL_KEYS secret per enabled connector')
     api_indexes(db)
+    calendar.indexes()
     stop = Event()
     Thread(target=invitations.fanout_loop, args=(stop,), daemon=True, name='invitation-fanout').start()
-    for platform in ('jabber', 'teams'):
+    for platform in ('jabber', 'teams', 'telegram'):
         if platform in cfg.connectors_enabled and invitations.sender_ready(platform):
             Thread(target=invitations.sender_loop, args=(stop, platform), daemon=True,
                    name=platform + '-invites').start()
     if cfg.jibre_url:
         credential_indexes(db)
+        Thread(target=resources.push_loop, args=(stop,), daemon=True, name='skill-push').start()
         Thread(target=credentials.run, args=(stop,), daemon=True, name='jibre-sync').start()
     try:
         yield
@@ -50,23 +54,35 @@ async def lifespan(app):
 
 app = FastAPIOffline(title='Service API', docs_url='/api/docs', openapi_url='/api/openapi.json',
                      static_url='/api/static', redoc_url=None, lifespan=lifespan)
+app.include_router(alfred_router)
+app.include_router(calendar.router, prefix='/api/v1')
 app.include_router(deletion.router, prefix='/api/v1')
 app.include_router(jabber.router, prefix='/api/v1')
-app.include_router(mcp.router)
+workers = FastAPI(openapi_url=None, redirect_slashes=False)
+chat = FastAPI(openapi_url=None, redirect_slashes=False)
+for router in (channels.private, mining.private, mail.private, personal.private):
+    workers.include_router(router, prefix='/api/v1')
+chat.include_router(mcp.router)
 app.include_router(mining.router, prefix='/api/v1')
 app.include_router(onboarding.router, prefix='/api/v1')
 app.include_router(auth.router, prefix='/api/v1')
 app.include_router(resources.router, prefix='/api/v1')
+app.include_router(restrictions.router, prefix='/api/v1')
 app.include_router(integrations.router, prefix='/api/v1')
 app.include_router(invited.router, prefix='/api/v1')
+app.include_router(mail.router, prefix='/api/v1')
 app.include_router(channels.router, prefix='/api/v1')
 
 
+@workers.exception_handler(RequestValidationError)
+@chat.exception_handler(RequestValidationError)
 @app.exception_handler(RequestValidationError)
 async def invalid(request, exc):
     return JSONResponse({'detail': 'Invalid request'}, 422)
 
 
+@workers.middleware('http')
+@chat.middleware('http')
 @app.middleware('http')
 async def protect(request: Request, call_next):
     with tracer.start_as_current_span('http', record_exception=False, set_status_on_exception=False) as span:
@@ -99,9 +115,7 @@ def ingest(record: Record, bearer: HTTPAuthorizationCredentials = Depends(HTTPBe
 def analytics(user=Depends(auth.admin)):
     row = db.analytics.find_one({'_id': cfg.org_id}) or {}
     return dict(users=db.users.count_documents({'org_id': cfg.org_id}),
-                indexed=db.records.count_documents({'org': cfg.org_id, 'pending': False,
-                                                     'users.0': {'$exists': True}}),
-                pending=db.records.count_documents({'org': cfg.org_id, 'pending': True}),
+                **totals(),
                 **{k: row.get(k, 0) for k in ('accepted', 'duplicates', 'searches')})
 
 
@@ -112,3 +126,13 @@ class Query(BaseModel):
 @app.post('/api/v1/search')
 def find(data: Query, user=Depends(auth.current)):
     return {'results': search(user['id'], data.query)}
+
+
+LISTENERS = {8000: workers, 8001: app, 8002: chat}
+
+
+async def dispatch(scope, receive, send):
+    # Uvicorn derives server from getsockname() on the accepted socket.
+    # Only the public app owns startup, background loops and shutdown.
+    target = app if scope['type'] == 'lifespan' else LISTENERS[scope['server'][1]]
+    await target(scope, receive, send)

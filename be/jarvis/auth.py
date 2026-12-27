@@ -19,7 +19,7 @@ from .core import cfg, db, mongo, decrypt, digest, encrypt, now, http_url
 
 router = APIRouter()
 RESOURCE_COOKIE = '__Secure-jarvis-userinfo'
-SESSION_PATH = '/api/v1' if cfg.local_chat_origin else '/'
+SESSION_PATH = '/api' if cfg.local_chat_origin else '/'
 LOGIN_PATH = '/api/v1/auth/callback' if cfg.local_chat_origin else '/'
 RESOURCE_PATH = '/api/v1/resources'
 callback_url = cfg.public_url + '/api/v1/auth/callback'
@@ -86,7 +86,7 @@ def me(user=Depends(current)):
 
 
 @router.get('/auth/login')
-def login(platform: Literal['slack', 'jabber', 'mattermost'] | None = None):
+def login(platform: Literal['slack', 'jabber', 'mattermost', 'email', 'outlook'] | None = None):
     settings = issuer_settings()
     oidc = discover(settings['issuer'])
     state, nonce, verifier = [secrets.token_urlsafe(48) for _ in range(3)]
@@ -199,6 +199,8 @@ def callback(request: Request, state: str, code: str):
                           httponly=True, samesite='strict')
     else:
         result.delete_cookie(RESOURCE_COOKIE, path=RESOURCE_PATH, secure=True, httponly=True, samesite='strict')
+    if cfg.local_chat_origin:
+        result.delete_cookie('jarvis', path='/api/v1', secure=True, httponly=True)
     result.set_cookie('jarvis', sid, path=SESSION_PATH, secure=True, httponly=True, samesite='lax', max_age=28800)
     return result
 
@@ -207,6 +209,8 @@ def callback(request: Request, state: str, code: str):
 def logout(request: Request, response: Response):
     db.sessions.delete_one({'_id': digest(request.cookies.get('jarvis', ''))})
     response.delete_cookie('jarvis', path=SESSION_PATH, secure=True, httponly=True)
+    if cfg.local_chat_origin:
+        response.delete_cookie('jarvis', path='/api/v1', secure=True, httponly=True)
     response.delete_cookie(RESOURCE_COOKIE, path=RESOURCE_PATH, secure=True, httponly=True, samesite='strict')
 
 

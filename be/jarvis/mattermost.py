@@ -1,20 +1,12 @@
-"""Admin-selected Mattermost site and bounded, address-pinned token verification."""
-import http.client
-import ipaddress
-import json
+"""Admin-selected Mattermost sites and current owner bindings."""
 import re
-import socket
-import ssl
 from urllib.parse import urlsplit
-
-from fastapi import HTTPException
 
 from .core import cfg, db, decrypt, internal_origin
 
 LOCAL_SITE = 'http://localhost:8080/local/mattermost'
 LEGACY_SITE = 'http://localhost:8080/mock/mattermost'
 LOCAL_SITES = (LOCAL_SITE, LEGACY_SITE)
-PRIVATE = tuple(map(ipaddress.ip_network, ('10.0.0.0/8', '172.16.0.0/12', '192.168.0.0/16', 'fc00::/7')))
 
 
 def public_site(value):
@@ -65,72 +57,3 @@ def current_site(config, session=None):
     site = selected_site(config, session)
     return bool(site and config.get('base_url') == site['base_url']
                 and config.get('identity') == site['identity'])
-
-
-def allowed(address):
-    ip = ipaddress.ip_address(address)
-    if isinstance(ip, ipaddress.IPv6Address) and (ip.ipv4_mapped or ip.sixtofour or ip.teredo
-            or ip.is_site_local or ip.scope_id or ip in ipaddress.ip_network('64:ff9b::/96')):
-        return False
-    if (ip.is_multicast or ip.is_reserved or ip.is_link_local or ip.is_loopback or ip.is_unspecified
-            or str(ip) in ('168.63.129.16', 'fd00:ec2::254')):
-        return False
-    return ip.is_global or any(ip in network for network in PRIVATE)
-
-
-def profile(site, token):
-    parts = urlsplit(site)
-    host = parts.hostname
-    port = parts.port or 443
-    # Resolve once, validate every result and connect to that exact sockaddr.
-    # Keep the original host for certificate verification, SNI and HTTP Host.
-    if site in LOCAL_SITES:
-        targets = [(socket.AF_INET, socket.SOCK_STREAM, 0, '', ('127.0.0.1', port))]
-    else:
-        targets = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
-        if not targets or not all(allowed(item[4][0]) for item in targets):
-            raise HTTPException(422, 'Unsupported Mattermost destination')
-    family, kind, proto, _, address = targets[0]
-    with socket.socket(family, kind, proto) as sock:
-        sock.settimeout(10)
-        sock.connect(address)
-        connection = http.client.HTTPConnection(host, port, timeout=10)
-        connection.auto_open = False
-        try:
-            connection.sock = (sock if site in LOCAL_SITES else
-                               ssl.create_default_context().wrap_socket(sock, server_hostname=host))
-            connection.request('GET', parts.path + '/api/v4/users/me',
-                               headers={'Host': parts.netloc, 'Authorization': 'Bearer ' + token,
-                                        'Connection': 'close'})
-            with connection.getresponse() as response:
-                if response.status in (401, 403):
-                    raise HTTPException(422, 'Mattermost rejected the token')
-                if response.status != 200:
-                    raise ValueError('Unexpected response')
-                body = response.read(1024 * 1024 + 1)
-                if len(body) > 1024 * 1024:
-                    raise ValueError('Oversized response')
-                return json.loads(body)
-        finally:
-            connection.close()
-
-
-def verify(base_url, token):
-    try:
-        site = site_url(base_url)
-    except ValueError:
-        raise HTTPException(422, 'Invalid Mattermost site') from None
-    value = token.get_secret_value()
-    if not re.fullmatch(r'[!-~]+', value):
-        raise HTTPException(422, 'Invalid Mattermost token')
-    try:
-        account = profile(site, value)
-    except (OSError, http.client.HTTPException, ValueError, RecursionError):
-        raise HTTPException(502, 'Mattermost verification unavailable') from None
-    if (not isinstance(account, dict) or not isinstance(account.get('id'), str)
-            or not re.fullmatch('[a-z0-9]{26}', account['id'])
-            or not isinstance(account.get('username'), str) or not account['username'].strip()):
-        raise HTTPException(502, 'Invalid Mattermost account response')
-    if account.get('delete_at'):
-        raise HTTPException(422, 'Mattermost account is inactive')
-    return site, dict(user_id=account['id'], username=account['username'])

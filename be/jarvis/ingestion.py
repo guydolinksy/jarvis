@@ -1,19 +1,12 @@
 import hmac
+import re
 import time
-from datetime import timedelta
-from typing import Literal
-from uuid import uuid4
-
 import httpx
+from typing import Literal
+
 from fastapi import HTTPException
 from pydantic import BaseModel, ConfigDict, Field, model_validator
-from pymongo import ReturnDocument
-from pymongo.errors import DuplicateKeyError
-
-from jarvis_common.indexes import ingestion_indexes
-from jarvis_common.mongo import Receipt, Record as RecordDocument
-
-from .core import cfg, count, db, decrypt, digest, encrypt, events, mongo, now, tracer
+from .core import cfg, count, db, digest, events
 
 
 class Access(BaseModel):
@@ -45,127 +38,93 @@ def accept(record, token):
     if record.source_id.startswith("mining:") or not any(hmac.compare_digest(token.encode(), p.token.get_secret_value().encode())
                and record.source_id in p.sources for p in cfg.producers):
         raise HTTPException(403, 'Source not granted')
-    key = digest(cfg.org_id, record.source_id, record.record_id)
-    version = record.source_version
-    identity = digest(key, version)
+    return persist_record(record)
+
+
+def persist_record(record, *, graph_binding=None, graph_lease=None):
+    if record.source_id.startswith(('mining:', 'alfred:')):
+        raise HTTPException(403, 'Reserved source')
+    from .imports import write, resources
+    if graph_binding is None and any(g.source_id == record.source_id for g in cfg.graph_sources):
+        raise HTTPException(403, 'Reserved Graph source')
     body = record.model_dump()
-    fingerprint = digest(body)
-
-    def persist(session):
-        receipt = db.receipts.find_one({'_id': identity}, session=session)
-        if receipt:
-            if receipt['hash'] != fingerprint:
-                raise HTTPException(409, 'Conflicting source version')
-            count('duplicates', session)
-            return {'status': 'duplicate'}
-        current = db.records.find_one({'_id': key}, {'version': 1}, session=session)
-        db.receipts.insert_one(Receipt(_id=identity, hash=fingerprint), session=session)
-        if not current or current['version'] < version:
-            users = record.access.users if record.access and record.access.resolved else []
-            # Only known identities are searchable. Never partially grant an unresolved ACL.
+    if graph_binding:
+        body['graph_binding'] = graph_binding
+    users = record.access.users if record.access and record.access.resolved else []
+    if users and db.users.count_documents({'_id': {'$in': users}, 'org_id': cfg.org_id,
+                                            'profile': {'$exists': True}}) != len(set(users)):
+        users = []
+    key = digest(cfg.org_id, record.source_id, record.record_id)
+    with resources() as stores:
+        def check():
             if users and db.users.count_documents({'_id': {'$in': users}, 'org_id': cfg.org_id,
-                                                  'profile': {'$exists': True}},
-                                                 session=session) != len(set(users)):
-                users = []
-            document: RecordDocument = {
-                '_id': key, 'version': version, 'org': cfg.org_id, 'users': users,
-                'body': encrypt(record.model_dump()), 'pending': True, 'due': now()
-            }
-            db.records.replace_one({'_id': key}, document, upsert=True, session=session)
-        count('accepted', session)
-        return {'status': 'accepted'}
+                                                   'profile': {'$exists': True}}) != len(set(users)):
+                raise HTTPException(409, 'Source grant changed')
+            if graph_binding and not db.scrapers.find_one({'_id': digest(cfg.org_id, record.source_id),
+                                                            'binding': graph_binding, 'lease': graph_lease}):
+                raise HTTPException(503, 'Graph lease changed')
 
-    with mongo.start_session() as session:
-        try:
-            return session.with_transaction(persist)
-        except DuplicateKeyError:
-            return session.with_transaction(persist)
+        scope = {'platform': 'graph', 'binding': graph_binding} if graph_binding else {'platform': 'producer'}
+        status = write(stores, key, body, users, scope=scope, check=check, automatic=bool(graph_binding))
+        check()
+    count('duplicates' if status == 'duplicate' else 'accepted')
+    return {'status': status}
 
 
-def elastic():
-    headers, auth = {}, None
-    if cfg.elastic_api_key:
-        headers['Authorization'] = 'ApiKey ' + cfg.elastic_api_key.get_secret_value()
-    elif cfg.elastic_password:
-        auth = (cfg.elastic_username, cfg.elastic_password.get_secret_value())
-    return httpx.Client(base_url=cfg.elastic_url.rstrip('/') + '/jarvis-v1/',
-                        headers=headers, auth=auth, timeout=15, follow_redirects=False,
-                        trust_env=not cfg.elastic_url.startswith('http://'))
-
-
-def index_one(client):
-    lease = uuid4().hex
-    row = db.records.find_one_and_update(
-        {'org': cfg.org_id, 'pending': True, 'due': {'$lte': now()}},
-        {'$set': {'due': now() + timedelta(seconds=60), 'lease': lease}},
-        sort=[('due', 1)], return_document=ReturnDocument.AFTER)
-    if not row:
-        return False
-    publish_record(client, row)
-    db.records.update_one({'_id': row['_id'], 'lease': lease},
-                          {'$set': {'pending': False}, '$unset': {'lease': '', 'due': ''}})
-    return True
-
-
-def publish_record(client, row):
-    body = decrypt(row['body'])
-    # A versioned empty document retains ordering even after delete tombstones would expire.
-    document = {'org': digest(cfg.org_id), 'users': row['users'], 'version': row['version']}
-    if row['users']:
-        document.update(content=body['content'], provenance=body['provenance'],
-                        source_id=body['source_id'], record_id=body['record_id'])
-    params = {'version': row['version'], 'version_type': 'external_gte'}
-    client.put('_doc/' + row['_id'], json=document, params=params).raise_for_status()
+def diagnostic(error):
+    """Only report stages and codes. Requests, URLs and response text can contain secrets."""
+    seen, codes = set(), []
+    while error is not None and id(error) not in seen:
+        seen.add(id(error))
+        detail = type(error).__name__
+        trace = error.__traceback__
+        while trace:
+            frame = trace.tb_frame
+            if frame.f_globals.get('__name__', '').startswith('jarvis.'):
+                detail = f'{frame.f_code.co_name}:{trace.tb_lineno} {type(error).__name__}'
+            trace = trace.tb_next
+        response = getattr(error, 'response', None)
+        if isinstance(response, dict):
+            code = str(response.get('Error', {}).get('Code', ''))
+            operation = getattr(error, 'operation_name', '')
+            if re.fullmatch('[a-zA-Z0-9_-]{1,64}', code):
+                detail += f' {operation} code={code}'
+        elif isinstance(response, httpx.Response):
+            detail += f' HTTP={response.status_code}'
+            try:
+                reason = response.json()['error']
+                for field, code in (('code', reason['type']),
+                                    ('cause', (reason.get('root_cause') or [{}])[0].get('type', ''))):
+                    if re.fullmatch('[a-z_]{1,64}', code):
+                        detail += f' {field}={code}'
+            except (ValueError, KeyError, TypeError, AttributeError, IndexError):
+                pass
+        codes.append(detail)
+        error = error.__cause__ or error.__context__
+    return ' / '.join(codes)
 
 
 def index_loop():
-    ingestion_indexes(db)
-    with elastic() as client:
-        while True:
-            try:
-                if client.head('').status_code == 404:
-                    properties = {k: {'type': 'keyword'} for k in
-                                  ('org', 'users', 'source_id', 'record_id')}
-                    properties.update(content={'type': 'text'}, version={'type': 'long'},
-                                      provenance={'type': 'object', 'enabled': False})
-                    client.put('', json={'mappings': {'properties': properties}}).raise_for_status()
-                while True:
-                    with tracer.start_as_current_span('index', record_exception=False,
-                                                      set_status_on_exception=False):
-                        if not index_one(client):
-                            break
-                        events.add(1, {'operation': 'index'})
-                time.sleep(2)
-            except Exception:
-                events.add(1, {'operation': 'index_error'})
-                print('Indexing deferred', flush=True)
-                time.sleep(5)
+    next_sweep = 0
+    recovering = True
+    while True:
+        try:
+            from .imports import reconcile
+            sweep = time.monotonic() >= next_sweep
+            reconcile(sweep=sweep)
+            if recovering:
+                print('Index reconciliation complete', flush=True)
+                recovering = False
+            if sweep:
+                next_sweep = time.monotonic() + 3600
+            time.sleep(15)
+        except Exception as exc:
+            recovering = True
+            events.add(1, {'operation': 'index_error'})
+            print('Index reconciliation deferred', diagnostic(exc), flush=True)
+            time.sleep(5)
 
 
 def search(user_id, query):
-    with elastic() as client:
-        result = client.post('_search', json={
-            'size': 50, '_source': ['version'],
-            'query': {'bool': {'filter': [{'term': {'users': user_id}},
-                                          {'term': {'org': digest(cfg.org_id)}}],
-                               'must': [{'match': {'content': query}}]}}
-        })
-        if result.status_code == 404:
-            return []
-        hits = result.raise_for_status().json()['hits']['hits']
-    from .mining import grants
-    allowed = None
-    results = []
-    for hit in hits:
-        row = db.records.find_one({'_id': hit['_id'], 'org': cfg.org_id,
-                                   'users': user_id, 'version': hit['_source']['version']})
-        if row:
-            body = decrypt(row['body'])
-            if body['source_id'].startswith('mining:'):
-                if allowed is None:
-                    allowed = {f'mining:{platform}:{user_id}' for platform in grants(user_id)}
-                if body['source_id'] not in allowed:
-                    continue
-            results.append({k: body[k] for k in ('source_id', 'record_id', 'content', 'provenance')})
-    count('searches')
-    return results
+    from .feed import keyword
+    return keyword(user_id, query)

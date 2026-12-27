@@ -1,5 +1,9 @@
-"""Live group authorization for catalog reads and independent personal snapshots."""
+"""Live resource authorization, native skills and non-skill snapshots."""
+from collections import Counter
+from datetime import timedelta
+import re
 from typing import Literal
+from urllib.parse import urlsplit
 from uuid import uuid4
 
 from fastapi import APIRouter, Depends, HTTPException, Request
@@ -9,8 +13,9 @@ from pymongo.errors import DuplicateKeyError
 
 from jarvis_common.mongo import Resource as ResourceDocument
 
+from . import native_skills as native
 from .auth import admin, current, resource_groups
-from .core import cfg, db, decrypt, digest, encrypt, now
+from .core import cfg, db, decrypt, digest, encrypt, events, mongo, now
 
 router = APIRouter()
 
@@ -35,22 +40,31 @@ class ResourceFields(BaseModel):
 
 class SkillGroup(BaseModel):
     model_config = ConfigDict(extra='forbid', strict=True)
-    group_id: str = Field(min_length=1, max_length=512)
-    show_in_onboarding: bool
+    group_id: str | None = Field(min_length=1, max_length=512)
+    mode: Literal['pull', 'push', 'option', 'always'] = 'pull'
     onboarding_message: str
 
     @model_validator(mode='after')
     def validate_group(self):
-        if self.group_id != self.group_id.strip():
+        if self.group_id is not None and self.group_id != self.group_id.strip():
             raise ValueError('Invalid group ID')
-        if self.show_in_onboarding and not self.onboarding_message.strip():
-            raise ValueError('Supply a message for each group shown in onboarding')
+        if self.mode == 'option' and not self.onboarding_message.strip():
+            raise ValueError('Highlight in onboarding requires an onboarding message')
         return self
 
 
 class Skill(ResourceFields):
     kind: Literal['skill']
+    name: str = Field(min_length=1, max_length=128)
+    description: str = Field(default='', max_length=1024)
+    body: str = Field(min_length=1, max_length=100000)
     groups: list[SkillGroup] = Field(min_length=1, max_length=100)
+
+    @model_validator(mode='after')
+    def native_limits(self):
+        if not native.valid(native.fields(rendered(self.model_dump()))):
+            raise ValueError('Invalid LibreChat name, length after URL expansion or inline always-apply setting')
+        return self
 
     @field_validator('groups')
     @classmethod
@@ -104,10 +118,44 @@ def public_content(content):
     return {key: content[key] for key in ('kind', 'name', 'description', 'body')}
 
 
+ROOT_LINK = re.compile(r'(\[[^\]\r\n]+\]\()(/(?!/)[^\s<>()\\]*)\)')
+
+
+def origin():
+    parts = urlsplit(cfg.public_url)
+    return parts.scheme + '://' + parts.netloc
+
+
+def links(text):
+    return ROOT_LINK.sub(lambda match: match[1] + origin() + match[2] + ')', text)
+
+
+def rendered(info):
+    if info['kind'] == 'skill':
+        return dict(info, description=links(info['description']), body=links(info['body']))
+    return info
+
+
 def display(row):
     if not row:
         missing()
-    return dict(id=row['_id'], **public_content(decrypt(row['content'])))
+    return rendered(dict(id=row['_id'], **public_content(decrypt(row['content']))))
+
+
+def skill_rules(content):
+    """Read stored rules without making a disabled legacy Default row public."""
+    for rule in content.get('skill_groups', []):
+        if 'mode' in rule:
+            if rule['mode'] in ('pull', 'push', 'option', 'always'):
+                yield rule
+            continue
+        shown = rule.get('show_in_onboarding') is True
+        if rule['group_id'] is None and not shown:
+            continue
+        mode = 'option' if shown else 'pull'
+        if rule.get('assign_on_onboarding') is True:
+            mode = 'push'
+        yield dict(group_id=rule['group_id'], mode=mode, onboarding_message=rule.get('onboarding_message', ''))
 
 
 def managed(row):
@@ -116,36 +164,60 @@ def managed(row):
     content = decrypt(row['content'])
     result = dict(id=row['_id'], **public_content(content))
     if content['kind'] == 'skill':
-        return dict(result, groups=content['skill_groups'])
+        return dict(result, groups=list(skill_rules(content)))
     return dict(result, enabled=row['enabled'], groups=row['groups'])
 
 
-def invitation_skills(uid, session):
-    person = db.people.find_one({'_id': uid, 'org': cfg.org_id, 'source': 'gs',
-                                 'expires': {'$gt': now()}}, {'groups': 1}, session=session)
-    if not person or not person.get('groups'):
-        return
-    groups = {group for group in decrypt(person['groups']) if group is not None}
-    if not groups:
-        return
-    # Saved rules stay dormant until a concrete cohort supplies a priority.
-    priorities = group_priorities(groups, session)
+def skill_priorities(uid, session=None):
+    person = db.people.find_one({'_id': uid, 'org': cfg.org_id, 'source': {'$in': ['gs', 'walk_in', 'telegram']},
+                                 'expires': {'$gt': now()}}, {'source': 1, 'groups': 1}, session=session)
+    enrollment = db.enrollments.find_one({'org': cfg.org_id, '_id': uid}, {'default_walk_in': 1}, session=session)
+    if not person or not enrollment:
+        return {}, False
+    groups = set(decrypt(person['groups'])) if person['source'] == 'gs' and person.get('groups') else set()
+    groups.discard(None)
+    priorities = group_priorities(groups | {None}, session)
+    # Only the existing Default walk-in audience gets a Default pull rule.
+    default_pull = enrollment.get('default_walk_in') is True and set(priorities) == {None}
+    priorities.setdefault(None, float('inf'))
+    return priorities, default_pull
+
+
+def eligible_rules(content, priorities, default_pull):
+    for rule in skill_rules(content):
+        group = rule['group_id']
+        if group in priorities and (group is not None or rule['mode'] != 'pull' or default_pull):
+            yield rule
+
+
+def winning_rule(content, priorities, default_pull):
+    return min(eligible_rules(content, priorities, default_pull),
+               key=lambda rule: priorities[rule['group_id']], default=None)
+
+
+def onboarding_skills(uid, session, *, assign=True):
+    """Choose one action per skill by ascending cohort priority."""
+    priorities, default_pull = skill_priorities(uid, session)
     if not priorities:
-        return
+        return []
 
     query = {**scope(), 'kind': 'skill', 'groups': {'$in': list(priorities)}}
-    selected = []
+    selected, pushes = [], []
     for row in db.resource_catalog.find(query, {'content': 1}, session=session):
         content = decrypt(row['content'])
-        eligible = ((priorities[rule['group_id']], rule['onboarding_message'].strip())
-                    for rule in content['skill_groups']
-                    if rule['group_id'] in priorities and rule['show_in_onboarding'])
-        winner = min(eligible, key=lambda item: item[0], default=None)
-        if winner:
-            priority, message = winner
-            selected.append((priority, dict(name=content['name'], message=message)))
-    for _, skill in sorted(selected, key=lambda item: item[0]):
-        yield skill
+        winner = winning_rule(content, priorities, default_pull)
+        if not winner or winner['mode'] == 'pull':
+            continue
+        if assign:
+            pushes.append(row['_id'])
+        if winner['mode'] == 'option':
+            selected.append((priorities[winner['group_id']],
+                             dict(name=content['name'], message=winner['onboarding_message'].strip())))
+    if assign and pushes:
+        db.enrollments.update_one({'_id': uid, 'org': cfg.org_id}, {
+            '$addToSet': {'pending_skills': {'$each': pushes}},
+            '$set': {'skills_due': now(), 'skills_revision': uuid4().hex}}, session=session)
+    return [skill for _, skill in sorted(selected, key=lambda item: item[0])]
 
 
 @router.get('/admin/resources')
@@ -172,15 +244,47 @@ def remove(rid: str, user=Depends(admin)):
         missing()
 
 
+def default_contents(uid, session=None, rid=None):
+    priorities, default_pull = skill_priorities(uid, session)
+    if not priorities:
+        return
+    query = {**scope(), 'kind': 'skill', 'groups': {'$elemMatch': {'$type': 'null'}}}
+    if rid is not None:
+        query['_id'] = rid
+    for row in db.resource_catalog.find(query, {'content': 1}, session=session):
+        content = decrypt(row['content'])
+        if any(rule['group_id'] is None for rule in eligible_rules(content, priorities, default_pull)):
+            yield row['_id'], content
+
+
+def default_skills(uid, session=None):
+    for rid, content in default_contents(uid, session):
+        yield dict(id=rid, **public_content(content))
+
+
 def audience(groups):
     return {**scope(), 'groups': {'$in': groups}, '$or': [{'kind': 'skill'}, {'enabled': True}]}
 
 
-def authorized_content(groups, rid):
+def authorized_content(uid, groups, rid):
     row = db.resource_catalog.find_one({**audience(groups), '_id': rid}, {'content': 1})
-    if not row:
-        missing()
-    return public_content(decrypt(row['content']))
+    if row:
+        content = decrypt(row['content'])
+        return content if content['kind'] == 'skill' else public_content(content)
+    for _, content in default_contents(uid, rid=rid):
+        return content
+    missing()
+
+
+def manual_always(uid, groups, content):
+    # Use fresh catalog membership for real groups, and the enrolled
+    # user's Default audience. Unconfigured real groups have no priority.
+    priorities, default_pull = skill_priorities(uid)
+    current_priorities = group_priorities(set(groups))
+    if None in priorities:
+        current_priorities[None] = priorities[None]
+    rule = winning_rule(content, current_priorities, default_pull)
+    return bool(rule and rule['mode'] == 'always')
 
 
 def personal(uid):
@@ -199,32 +303,115 @@ async def no_input(request: Request):
             raise HTTPException(422, 'Catalog requests accept no body')
 
 
+def accessible(uid, groups):
+    resources = {row['_id']: display(row) for row in db.resource_catalog.find(audience(groups), {'content': 1})}
+    for info in default_skills(uid):
+        resources.setdefault(info['id'], rendered(info))
+    return resources
+
+
+def catalog_names():
+    # Include collisions outside the current view. A later group change must
+    # not turn two distinct catalog entries into a silent replacement.
+    return Counter(native.canonical(decrypt(row['content'])['name'])
+                   for row in db.resource_catalog.find({**scope(), 'kind': 'skill'}, {'content': 1}))
+
+
+def inspect_skill(info, counts, library):
+    data = native.fields(info)
+    name = data['name']
+    info.update(native_name=name, checksum=native.checksum(data), local_checksum=None,
+                copied=False, skill_status='unavailable')
+    if not native.valid(data):
+        return
+    if counts[name] != 1:
+        info['skill_status'] = 'conflict'
+    elif library:
+        try:
+            row = library.match(name)
+            if row is None:
+                info['skill_status'] = 'missing'
+                return
+            local = native.checksum(row)
+            info.update(copied=True, local_checksum=local,
+                        skill_status='current' if local == info['checksum'] else 'different')
+        except HTTPException as exc:
+            if exc.status_code == 409:
+                info['skill_status'] = 'conflict'
+
+
+def listing(uid, groups, rid=None):
+    rows = accessible(uid, groups)
+    if rid is not None and rid not in rows:
+        missing()
+    selected = [rows[rid]] if rid is not None else list(rows.values())
+    owned = set(db.resource_copies.distinct('_id', personal(uid)))
+    library = None
+    counts = {}
+    if any(item['kind'] == 'skill' for item in selected):
+        counts = catalog_names()
+        try:
+            library = native.Library(uid).load()
+        except HTTPException:
+            pass
+    for info in selected:
+        if info['kind'] == 'skill':
+            inspect_skill(info, counts, library)
+        else:
+            info['copied'] = copy_id(uid, info['id']) in owned
+        if rid is None:
+            info.pop('body')
+    return selected
+
+
 @router.get('/resources', dependencies=[Depends(no_input)])
 def catalog(access=Depends(resource_groups)):
-    uid, groups = access
-    owned = set(db.resource_copies.distinct('_id', personal(uid)))
-    results = []
-    for row in db.resource_catalog.find(audience(groups), {'content': 1}):
-        info = display(row)
-        info.pop('body')
-        results.append(dict(info, copied=copy_id(uid, row['_id']) in owned))
-    return results
+    return listing(*access)
 
 
 @router.get('/resources/{rid}', dependencies=[Depends(no_input)])
 def detail(rid: str, access=Depends(resource_groups)):
-    uid, groups = access
-    result = dict(id=rid, **authorized_content(groups, rid))
-    result['copied'] = bool(db.resource_copies.find_one(
-        {**personal(uid), '_id': copy_id(uid, rid)}, {'_id': 1}))
-    return result
+    return listing(*access, rid=rid)[0]
 
 
-@router.post('/resources/{rid}/pull', dependencies=[Depends(no_input)])
-def pull(rid: str, access=Depends(resource_groups)):
+class Pull(BaseModel):
+    model_config = ConfigDict(extra='forbid', strict=True)
+    checksum: str = Field(pattern='^[0-9a-f]{64}$')
+    local_checksum: str | None = Field(pattern='^[0-9a-f]{64}$')
+
+
+async def pull_body(request: Request, data: Pull | None = None):
+    if request.query_params or (data is None and await request.body()):
+        raise HTTPException(422, 'Expected skill checksums or an empty request')
+    return data
+
+
+@router.post('/resources/{rid}/pull')
+def pull(rid: str, request: Request, data=Depends(pull_body), access=Depends(resource_groups)):
     uid, groups = access
-    # Authorize even a duplicate pull against the current source audience.
-    source = authorized_content(groups, rid)
+    source = authorized_content(uid, groups, rid)
+    if source['kind'] == 'skill':
+        if data is None:
+            raise HTTPException(422, 'Supply catalog and local checksums')
+        expected = native.fields(rendered(source))
+        if data.checksum != native.checksum(expected):
+            raise native.conflict()
+        library = native.Library(uid).load()
+        previous = library.match(expected['name'])
+        local = native.checksum(previous) if previous else None
+        if local != data.local_checksum or local == data.checksum:
+            raise native.conflict()
+        # Recheck the session, current membership and catalog after native I/O.
+        current_uid, current_groups = resource_groups(request, current(request))
+        if current_uid != uid:
+            raise HTTPException(403, 'Account changed')
+        latest = authorized_content(uid, current_groups, rid)
+        if (latest['kind'] != 'skill' or native.fields(rendered(latest)) != expected
+                or catalog_names()[expected['name']] != 1):
+            raise native.conflict()
+        return library.write(expected, previous, always=manual_always(uid, current_groups, latest))
+    if data is not None:
+        raise HTTPException(422, 'Only skills accept checksums')
     key = {**personal(uid), '_id': copy_id(uid, rid)}
     try:
         row = db.resource_copies.find_one_and_update(key, {'$setOnInsert': {
@@ -237,9 +424,86 @@ def pull(rid: str, access=Depends(resource_groups)):
 
 @router.get('/copies')
 def copies(user=Depends(current)):
-    return [display(row) for row in db.resource_copies.find(personal(user['id']))]
+    uid = user['id']
+    result = [info for row in db.resource_copies.find(personal(uid))
+              if (info := display(row))['kind'] != 'skill']
+    try:
+        library = native.Library(uid).load()
+    except HTTPException:
+        if result or not cfg.jibre_url:
+            return result
+        raise
+    result.extend(native.resource(row) for entries in library.names.values()
+                  for row in entries if row['author'] == library.owner)
+    return result
 
 
 @router.get('/copies/{rid}')
 def copy_detail(rid: str, user=Depends(current)):
-    return display(db.resource_copies.find_one({**personal(user['id']), '_id': rid}))
+    uid = user['id']
+    if native.ID.fullmatch(rid):
+        return native.resource(native.Library(uid).detail(rid))
+    info = display(db.resource_copies.find_one({**personal(uid), '_id': rid}))
+    if info['kind'] == 'skill':
+        missing()
+    return info
+
+
+def push_pending(job):
+    uid = job['_id']
+    key = {'_id': uid, 'org': cfg.org_id, 'skills_revision': job['skills_revision']}
+    library = native.Library(uid).load()
+    counts = catalog_names()
+    installed = {name for name, rows in library.names.items() if len(rows) == 1 and counts[name] == 1}
+    for rid in job['pending_skills']:
+        if not db.enrollments.find_one({**key, 'pending_skills': rid}, {'_id': 1}):
+            return
+        row = db.resource_catalog.find_one({**scope(), 'kind': 'skill', '_id': rid}, {'content': 1})
+        if row:
+            content = decrypt(row['content'])
+            priorities, default_pull = skill_priorities(uid)
+            rule = winning_rule(content, priorities, default_pull)
+            if rule and rule['mode'] in ('push', 'option', 'always'):
+                data = native.fields(rendered(content))
+                name = data['name']
+                always = rule['mode'] == 'always'
+                if counts[name] == 1 and native.valid(data) and (always or not library.names.get(name)):
+                    try:
+                        previous = library.match(name)
+                        if previous is None:
+                            library.write(data, always=always)
+                            installed.add(name)
+                        elif always:
+                            library.enable_always(previous)
+                    except HTTPException as exc:
+                        if exc.status_code not in (409, 422):
+                            raise
+                        events.add(1, {'operation': 'skill_push_rejected'})
+        db.enrollments.update_one(key, {'$pull': {'pending_skills': rid}})
+
+    def finish(session):
+        from .invitations import release_highlights
+
+        done = db.enrollments.update_one({**key, 'pending_skills': []},
+            {'$unset': {'pending_skills': '', 'skills_revision': '', 'skills_due': ''}}, session=session)
+        if done.matched_count:
+            release_highlights(uid, library.owner, installed, session)
+
+    with mongo.start_session() as session:
+        session.with_transaction(finish)
+
+
+def push_loop(stop):
+    # Only welcomes with highlights wait for the owner's native library.
+    while not stop.is_set():
+        try:
+            job = db.enrollments.find_one_and_update(
+                {'org': cfg.org_id, 'skills_due': {'$lte': now()}},
+                {'$set': {'skills_due': now() + timedelta(minutes=2)}},
+                projection={'pending_skills': 1, 'skills_revision': 1}, sort=[('skills_due', 1)])
+            if job:
+                push_pending(job)
+                continue
+        except Exception:
+            events.add(1, {'operation': 'skill_push_deferred'})
+        stop.wait(2)

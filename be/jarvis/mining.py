@@ -1,38 +1,39 @@
-"""A single encrypted, leased queue entry per user and platform."""
-import hmac
-import json
+"""Owner-scoped import leases, independent per email configuration."""
 import re
-import secrets
-from datetime import timedelta
 from typing import Literal
 from uuid import uuid4
 
 from fastapi import APIRouter, Depends, HTTPException, Response
-from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, SecretStr
 from pymongo import ReturnDocument
 
-from jarvis_common.mongo import Page as PageDocument, Record
-
-from . import mattermost
+from . import mail, mattermost
+from .identity import directory_email
+from .skills.collection_claim.scripts import jobs
+from .skills.collection_commit.scripts.pages import commit_page
+from .skills.mattermost_access.scripts import accounts as mattermost_accounts
 from .auth import current
 from .enrollment import active
-from .core import cfg, count, db, decrypt, digest, encrypt, mongo, now
+from .core import cfg, db, decrypt, digest, encrypt, mongo, now
 
 router = APIRouter()
-Platform = Literal['slack', 'mattermost']
-LEASE = timedelta(seconds=300)
+private = APIRouter()
+Platform = Literal['slack', 'mattermost', 'email']
 
 
 def grants(uid, session=None):
     if not active(uid, session):
         return set()
-    # All verified users have identical platform availability. An onboarding
-    # suggestion never grants access to data or authorizes a history import.
-    available = {'jabber'}  # Alfred imports do not require a Cisco login.
-    if 'slack' in cfg.connectors_enabled and cfg.worker_tokens.get('slack'):
+    # An onboarding suggestion never grants access to a personal import.
+    available = {'jabber'}
+    if directory_email(uid, session):
+        available.add('outlook')
+        if ('email' in cfg.connectors_enabled
+                and db.channel_services.find_one(mail.scope(), {'_id': 1}, session=session)):
+            available.add('email')
+    if 'slack' in cfg.connectors_enabled:
         available.add('slack')
-    if ('mattermost' in cfg.connectors_enabled and cfg.worker_tokens.get('mattermost')
+    if ('mattermost' in cfg.connectors_enabled
             and any(mattermost.sites(session))):
         available.add('mattermost')
     return available
@@ -43,7 +44,9 @@ def authorize(uid, platform, session=None):
         raise HTTPException(403, 'Platform unavailable')
 
 
-def identity(uid, platform):
+def identity(uid, platform, config_id=None):
+    if platform == 'email':
+        return mail.connection_id(uid, config_id)
     return digest(cfg.org_id, uid, platform)
 
 
@@ -53,7 +56,7 @@ class Binding(BaseModel):
     credentials: dict[str, str]
 
 
-def validate(platform, config, credentials, *, stored=False):
+def validate(platform, config, credentials, *, uid, stored=False, session=None):
     def require(ok):
         if not ok:
             raise HTTPException(422, 'Invalid platform settings')
@@ -64,9 +67,13 @@ def validate(platform, config, credentials, *, stored=False):
     channels = config.get('channel_ids')
     require(isinstance(channels, list) and 0 < len(channels) <= 1000)
     if platform == 'mattermost':
-        site = mattermost.selected_site(config)
-        require(site and set(config) == ({'channel_ids', 'config_id', 'base_url', 'identity'} if stored
-                                         else {'channel_ids', 'config_id'}))
+        site = mattermost.selected_site(config, session)
+        fields = {'channel_ids', 'config_id'}
+        if stored:
+            fields.update(('base_url', 'identity'))
+            if 'user_id' in config:
+                fields.add('user_id')
+        require(site and set(config) == fields)
         if stored:
             require(config['base_url'] == site['base_url'] and config['identity'] == site['identity'])
         require(all(isinstance(c, str) and re.fullmatch('[a-z0-9]{26}', c) for c in channels))
@@ -82,22 +89,36 @@ def validate(platform, config, credentials, *, stored=False):
 
 def platforms(uid):
     result = []
-    for platform in sorted(grants(uid)):
-        if platform == 'jabber':
-            configured = bool(db.alfred.find_one({'_id': uid}, {'_id': 1}))
+    available = grants(uid)
+    # A changed or temporarily unavailable service cannot take away the
+    # owner's ability to inspect and revoke an existing connection.
+    saved = set(db.mining.distinct('platform', {'org': cfg.org_id, 'uid': uid,
+                                              'platform': {'$in': ['email', 'mattermost']}}))
+    for platform in sorted(available | saved):
+        if platform == 'email':
+            result.extend(mail.personal_accounts(uid, platform in available))
+            continue
+        if platform in ('jabber', 'outlook'):
+            key = uid if platform == 'jabber' else identity(uid, platform)
+            configured = bool(db.alfred.find_one({'_id': key, 'org': cfg.org_id}, {'_id': 1}))
             result.append(dict(platform=platform, configured=configured, config={}, status='idle'))
             continue
         row = db.mining.find_one({'_id': identity(uid, platform)})
         config = decrypt(row['config']) if row else {}
         extra = {}
+        stale = platform not in available
         if platform == 'mattermost':
-            extra['sites'] = [{k: v for k, v in site.items() if k != 'identity'} for site in mattermost.sites()]
-            if not mattermost.current_site(config):
-                row, config = None, {}
+            extra['sites'] = [] if stale else [
+                {k: v for k, v in site.items() if k != 'identity'} for site in mattermost.sites()]
+            stale = stale or not mattermost.current_site(config)
             config.pop('identity', None)
             config.pop('base_url', None)
-        result.append(dict(platform=platform, configured=bool(row), config=config,
-                           status=row['status'] if row else 'idle', **extra))
+            config.pop('user_id', None)
+            extra['continuous'] = bool(row and row.get('continuous'))
+        status = row['status'] if row else 'idle'
+        if stale and row:
+            status = 'reconnect'
+        result.append(dict(platform=platform, configured=bool(row), config=config, status=status, **extra))
     return result
 
 
@@ -110,33 +131,96 @@ def list_platforms(user=Depends(current)):
 def configure(platform: Platform, data: Binding, user=Depends(current)):
     uid = user['id']
     authorize(uid, platform)
-    config = validate(platform, data.config, data.credentials)
-    key = identity(uid, platform)
-    row = db.mining.find_one({'_id': key})
+    if platform == 'email':
+        save(uid, platform, data.config, data.credentials)
+        return
+    config = validate(platform, data.config, data.credentials, uid=uid)
+    save(uid, platform, config, data.credentials)
+
+
+class Login(BaseModel):
+    model_config = ConfigDict(extra='forbid', strict=True)
+    config_id: str
+    channel_ids: list[str] = Field(min_length=1, max_length=1000)
+    login_id: str = Field(min_length=1, max_length=512)
+    password: SecretStr = Field(min_length=1, max_length=8192)
+    mfa_token: SecretStr | None = Field(default=None, max_length=512)
+
+
+@router.post('/platforms/mattermost/token', status_code=204)
+def generate(data: Login, user=Depends(current)):
+    uid = user['id']
+    authorize(uid, 'mattermost')
+    site = mattermost.selected_site({'config_id': data.config_id})
+    if not site or not all(re.fullmatch('[a-z0-9]{26}', c) for c in data.channel_ids):
+        raise HTTPException(422, 'Invalid Mattermost site or channels')
+    email = directory_email(uid)
+    if not email:
+        raise HTTPException(403, 'A verified email is required')
+    account, credentials = mattermost_accounts.generate(site['base_url'], email, data)
+    config = dict(base_url=site['base_url'], identity=site['identity'], config_id=data.config_id,
+                  channel_ids=data.channel_ids, user_id=account)
+    try:
+        save(uid, 'mattermost', config, credentials)
+    except Exception:
+        mattermost_accounts.revoke(dict(platform='mattermost', continuous=True, config=encrypt(config),
+                               credentials=encrypt(credentials)))
+        raise
+
+
+def save(uid, platform, config, credentials):
+    key = identity(uid, platform, config.get('config_id'))
+    row = db.mining.find_one({'_id': key, 'uid': uid, 'org': cfg.org_id, 'platform': platform})
+    if platform == 'email':
+        config, credentials = mail.personal_settings(uid, config, credentials, row)
     values = dict(org=cfg.org_id, uid=uid, platform=platform, config=encrypt(config),
-                  credentials=encrypt(data.credentials), status='idle', job_id=None, lease=None)
-    if platform == 'mattermost':
+                  credentials=encrypt(credentials), status='idle', job_id=None, lease=None,
+                  continuous=platform == 'email' or 'pat_id' in credentials)
+    if values['continuous']:
+        values.update(status='queued', due=now(), job_id=uuid4().hex, attempts=0)
+    if platform in ('mattermost', 'email'):
         values['config_id'] = config['config_id']
-    if not row or decrypt(row['config']) != config or decrypt(row['credentials']) != data.credentials:
+    if platform == 'email':
+        prior = decrypt(row['config']) if row else {}
+        reset = any(prior.get(k) != config[k] for k in ('username', 'imap_host', 'imap_port'))
+    else:
+        reset = not row or decrypt(row['config']) != config or decrypt(row['credentials']) != credentials
+    if reset:
         values['checkpoint'] = encrypt({})
     selector = {'_id': key}
     if row:
         selector.update(config=row['config'], credentials=row['credentials'])
-    changed = db.mining.update_one(selector, {'$set': values}, upsert=not row)
-    if row and not changed.matched_count:
-        raise HTTPException(409, 'Connection changed')
+    with mongo.start_session() as session, session.start_transaction():
+        authorize(uid, platform, session)
+        if (platform == 'mattermost' and not mattermost.current_site(config, session)
+                or platform == 'email' and not mail.current_binding(uid, config, session)):
+            raise HTTPException(409, 'Connection changed')
+        changed = db.mining.update_one(selector, {'$set': values, '$setOnInsert': {'grant_epoch': uuid4().hex}},
+                                       upsert=not row, session=session)
+        if row and not changed.matched_count:
+            raise HTTPException(409, 'Connection changed')
+    mattermost_accounts.revoke(row)
 
 
 @router.delete('/platforms/{platform}', status_code=204)
-def disconnect(platform: Platform, user=Depends(current)):
-    db.mining.delete_one({'_id': identity(user['id'], platform)})
+def disconnect(platform: Platform, config_id: str | None = None, user=Depends(current)):
+    uid = user['id']
+    key = identity(uid, platform, config_id)
+    if platform == 'email':
+        db.mining.delete_many({**mail.scope(), 'uid': uid, 'config_id': config_id})
+        return
+    mattermost_accounts.revoke(db.mining.find_one_and_delete({'_id': key, 'org': cfg.org_id, 'uid': uid, 'platform': platform}))
 
 
-def enqueue(uid, platform):
-    if platform not in ('slack', 'mattermost'):
+def enqueue(uid, platform, config_id=None):
+    if platform not in ('slack', 'mattermost', 'email'):
         raise HTTPException(403, 'Use Alfred for local Jabber import')
     authorize(uid, platform)
-    key = identity(uid, platform)
+    key = identity(uid, platform, config_id)
+    if platform == 'email':
+        saved = db.mining.find_one({'_id': key, 'org': cfg.org_id, 'uid': uid, 'config_id': config_id})
+        if not saved or not mail.current_binding(uid, decrypt(saved['config'])):
+            raise HTTPException(409, 'Reconnect to the current email site')
     if platform == 'mattermost':
         saved = db.mining.find_one({'_id': key}, {'config': 1})
         if not saved or not mattermost.current_site(decrypt(saved['config'])):
@@ -153,43 +237,20 @@ def enqueue(uid, platform):
 
 
 @router.post('/platforms/{platform}/mine', status_code=202)
-def mine(platform: Platform, user=Depends(current)):
-    return enqueue(user['id'], platform)
+def mine(platform: Platform, config_id: str | None = None, user=Depends(current)):
+    return enqueue(user['id'], platform, config_id)
 
 
-def worker(platform: Platform, auth: HTTPAuthorizationCredentials = Depends(HTTPBearer())):
+def worker(platform: Platform):
     if platform not in cfg.connectors_enabled:
         raise HTTPException(403, 'Connector not deployed')
-    secret = cfg.worker_tokens.get(platform)
-    if not secret or len(secret.get_secret_value()) < 24 or not hmac.compare_digest(
-            secret.get_secret_value().encode(), auth.credentials.encode()):
-        raise HTTPException(403, 'Invalid worker identity')
     return platform
 
 
-@router.post('/workers/{platform}/claim')
+@private.post('/workers/{platform}/claim')
 def claim(platform=Depends(worker)):
-    lease = secrets.token_urlsafe(32)
-    row = db.mining.find_one_and_update(
-        {'org': cfg.org_id, 'platform': platform, 'status': {'$in': ['queued', 'running']},
-         'due': {'$lte': now()}}, {'$set': {'lease': digest(lease), 'due': now() + LEASE,
-                                            'status': 'running'}, '$inc': {'attempts': 1}},
-        sort=[('due', 1)], return_document=ReturnDocument.AFTER)
-    if not row:
-        return Response(status_code=204)
-    try:
-        authorize(row['uid'], platform)
-        credentials = decrypt(row['credentials'])
-        config = validate(platform, decrypt(row['config']), credentials, stored=True)
-    except HTTPException:
-        db.mining.update_one({'_id': row['_id'], 'lease': digest(lease)},
-                             {'$set': {'status': 'failed', 'lease': None}})
-        return Response(status_code=204)
-    if platform == 'mattermost':
-        config.pop('identity')
-        config.pop('config_id')
-    return dict(job_id=row['job_id'], user_id=row['uid'], lease=lease, config=config,
-                credentials=credentials, checkpoint=decrypt(row['checkpoint']))
+    job = jobs.claim(platform)
+    return job if job else Response(status_code=204)
 
 
 class Lease(BaseModel):
@@ -216,66 +277,16 @@ class Page(Lease):
     page_id: str = Field(min_length=1, max_length=512)
 
 
-def locked(platform, job, lease, session=None):
-    query = {'org': cfg.org_id, 'platform': platform, 'job_id': job,
-             'status': 'running', 'lease': digest(lease), 'due': {'$gt': now()}}
-    row = db.mining.find_one(query, session=session)
-    if not row or platform not in grants(row['uid'], session):
-        raise HTTPException(409, 'Lease lost')
-    if platform == 'mattermost' and not mattermost.current_site(decrypt(row['config']), session):
-        raise HTTPException(409, 'Mattermost site changed')
-    return query, row
-
-
-def update(query, values, session=None):
-    if not db.mining.update_one(query, {'$set': values}, session=session).matched_count:
-        raise HTTPException(409, 'Lease lost')
-
-
-@router.post('/workers/{platform}/{job_id}/heartbeat', status_code=204)
+@private.post('/workers/{platform}/{job_id}/heartbeat', status_code=204)
 def heartbeat(job_id: str, data: Lease, platform=Depends(worker)):
-    query, _ = locked(platform, job_id, data.lease)
-    update(query, {'due': now() + LEASE})
+    jobs.heartbeat(platform, job_id, data)
 
 
-@router.post('/workers/{platform}/{job_id}/finish', status_code=204)
+@private.post('/workers/{platform}/{job_id}/finish', status_code=204)
 def finish(job_id: str, data: Finish, platform=Depends(worker)):
-    query, row = locked(platform, job_id, data.lease)
-    retry = not data.success and data.retryable and row['attempts'] < 10
-    update(query, dict(status='complete' if data.success else 'queued' if retry else 'failed',
-                       due=now() + timedelta(seconds=min(900, 2 ** min(row['attempts'], 10))), lease=None))
+    jobs.finish(platform, job_id, data)
 
 
-@router.post('/workers/{platform}/{job_id}/page', status_code=204)
+@private.post('/workers/{platform}/{job_id}/page', status_code=204)
 def page(job_id: str, data: Page, platform=Depends(worker)):
-    if len(json.dumps(data.checkpoint)) > 500000:
-        raise HTTPException(422, 'Checkpoint too large')
-    fingerprint = digest(data.model_dump(exclude={'lease'}))
-
-    def commit(session):
-        query, row = locked(platform, job_id, data.lease, session)
-        pid = digest(row['_id'], job_id, data.page_id)
-        previous = db.pages.find_one({'_id': pid}, session=session)
-        if previous:
-            if previous['hash'] != fingerprint:
-                raise HTTPException(409, 'Conflicting page')
-            return
-        source = 'mining:' + platform + ':' + row['uid']
-        for item in data.records:
-            if (item.operation == 'upsert') != (item.content is not None):
-                raise HTTPException(422, 'Invalid operation')
-            key = digest(cfg.org_id, source, row['config_id'], item.record_id) if platform == 'mattermost' else digest(
-                cfg.org_id, source, item.record_id)
-            old = db.records.find_one({'_id': key}, {'version': 1}, session=session)
-            version = old['version'] + 1 if old else 1
-            users = [row['uid']] if item.operation == 'upsert' else []
-            body = dict(item.model_dump(), source_id=source, source_version=version,
-                        access={'resolved': True, 'users': users})
-            db.records.replace_one({'_id': key}, Record(_id=key, version=version, org=cfg.org_id,
-                users=users, body=encrypt(body), pending=True, due=now()), upsert=True, session=session)
-            count('accepted', session)
-        db.pages.insert_one(PageDocument(_id=pid, uid=row['uid'], hash=fingerprint), session=session)
-        update(query, {'checkpoint': encrypt(data.checkpoint), 'due': now() + LEASE}, session)
-
-    with mongo.start_session() as session:
-        session.with_transaction(commit)
+    commit_page(platform, job_id, data)

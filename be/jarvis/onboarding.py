@@ -1,11 +1,14 @@
 """GS snapshot reconciliation and idempotent LibreChat onboarding."""
 import logging
+import secrets
+from hashlib import sha256
 import time
 from datetime import timedelta
 from threading import Thread
 from typing import Literal
 from uuid import NAMESPACE_URL, uuid4, uuid5
 
+import httpx
 from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel, Field
 from pymongo import MongoClient
@@ -19,7 +22,8 @@ from .auth import admin, current
 from .core import cfg, db, decrypt, encrypt, events, mongo, now
 from .enrollment import active, choose, cohorts, defaults, enroll
 from .credentials import credential_status
-from .identity import canonical, canonical_email, chat_account, chat_email_index, directory, directory_email, reserve
+from .identity import (canonical, chat_account, chat_bound, chat_email_index, directory, directory_email,
+                       owner_address, reserve)
 from .invitations import queue
 from .channels import PLATFORM_NAMES, connector_name, deliver, conversation_prompt
 
@@ -46,7 +50,7 @@ class CohortInput(BaseModel, extra='forbid'):
     group_ids: list[str | None] = Field(min_length=1)
     system_prompt: str = Field(min_length=1, max_length=16000)
     priority: int = Field(default=100, ge=1, le=1000000)
-    platforms: list[Literal['slack', 'mattermost', 'jabber', 'teams']]
+    platforms: list[Literal['slack', 'mattermost', 'jabber', 'teams', 'telegram', 'email', 'outlook']]
     onboarding_message: str
 
 
@@ -142,7 +146,7 @@ def overview(q: str = '', filter: Literal['total', 'active', 'inactive', 'invite
                                       {'primary_connection': {'$exists': True}}]},
         {'invitation_delivery': 1, 'primary_connection': 1})}
     rows = []
-    for person in db.people.find({'org': cfg.org_id, 'source': {'$in': ['gs', 'walk_in']}}):
+    for person in db.people.find({'org': cfg.org_id, 'source': {'$in': ['gs', 'walk_in', 'telegram']}}):
         if not canonical(person):
             continue
         name = decrypt(person['label'])
@@ -170,6 +174,8 @@ def overview(q: str = '', filter: Literal['total', 'active', 'inactive', 'invite
             rows.append(dict(id=person['_id'], name=name, last_activity_at=stamp,
                              status=bucket, invitation_status=outcomes,
                              primary_connection=connections.get(account.get('primary_connection'))))
+            if person['source'] == 'telegram':
+                rows[-1]['telegram_id'] = decrypt(person['telegram_peer'])
     rows.sort(key=lambda row: (row['name'].casefold(), row['id']))
     return dict(counts=counts, users=rows[offset:offset + limit], total=len(rows))
 
@@ -182,7 +188,9 @@ def repeat_one(uid, session):
     person = db.people.find_one({'_id': uid, 'org': cfg.org_id}, session=session)
     if not person or person['expires'] <= now() or not canonical(person):
         return 'unavailable', 'Current membership unavailable. Refresh the directory or sign in again.'
-    winner = choose(person, session)
+    default_enrollment = db.enrollments.find_one({'_id': uid, 'org': cfg.org_id, 'default_walk_in': True},
+                                                 {'_id': 1}, session=session)
+    winner = choose(person, session, walk_in_reply=bool(default_enrollment))
     if not winner:
         return 'unavailable', 'No matching cohort. Configure a cohort and try again.'
     db.enrollments.update_one({'_id': uid}, {'$setOnInsert': defaults(uid, winner)},
@@ -191,7 +199,7 @@ def repeat_one(uid, session):
                               {'$unset': {'pending_invitation': ''}}, session=session)
     queued = queue(uid, winner, session)
     if not queued:
-        return 'no_recipient', 'No configured service or unique verified directory email.'
+        return 'no_recipient', 'No configured service with a verified recipient.'
     # Commit the new attempt and its activity boundary together. A failed
     # queue request leaves the previous activity and cutoff untouched.
     db.people.update_one({'_id': uid, 'org': cfg.org_id},
@@ -250,12 +258,56 @@ def onboarding(user=Depends(current)):
                  litellm_message=state['litellm_message'] if ready else None)]
 
 
+def provision_mcp(uid, owner, email):
+    """Fence concurrent installers by enrollment. Only a confirmed digest becomes usable."""
+    scope = {'_id': uid, 'org': cfg.org_id}
+    binding = {**scope, 'owner': owner}
+    # An explicitly disabled credential stays disabled. Failed installs publish no row.
+    if db.mcp_credentials.find_one(scope, {'_id': 1}):
+        return
+    secret = secrets.token_urlsafe(32)
+    digest = sha256(secret.encode('ascii')).hexdigest()
+    lease = {**scope, 'mcp_install.digest': digest}
+
+    def reserve_install(session):
+        if (owner_address(uid, session) != email or not chat_bound(uid, owner, session)
+                or db.mcp_credentials.find_one(scope, {'_id': 1}, session=session)):
+            return False
+        claimed = db.enrollments.update_one(
+            {**scope, '$or': [{'mcp_install': {'$exists': False}}, {'mcp_install.until': {'$lte': now()}}]},
+            {'$set': {'mcp_install': {'digest': digest, 'until': now() + timedelta(minutes=2)}}}, session=session)
+        return bool(claimed.matched_count)
+
+    def finish_install(session):
+        if (owner_address(uid, session) != email or not chat_bound(uid, owner, session)
+                or not db.enrollments.update_one(lease, {'$unset': {'mcp_install': ''}}, session=session).matched_count):
+            raise ValueError('Owner or credential changed')
+        db.mcp_credentials.insert_one({**binding, 'digest': digest, 'active': True}, session=session)
+
+    with mongo.start_session() as session:
+        if not session.with_transaction(reserve_install):
+            return
+        try:
+            headers = libre.authorization(owner, email)
+            if not db.enrollments.find_one(lease, {'_id': 1}):
+                return
+            response = httpx.post(cfg.librechat_internal_url + '/api/user/plugins', headers=headers,
+                json={'action': 'install', 'pluginKey': 'mcp_jarvis', 'isEntityTool': True,
+                      'auth': {'JARVIS_USER_KEY': secret}}, timeout=12, trust_env=False, follow_redirects=False)
+            if response.status_code != 200:
+                raise RuntimeError('Personal tool setup unavailable')
+            session.with_transaction(finish_install)
+        except Exception:
+            db.enrollments.update_one(lease, {'$unset': {'mcp_install': ''}})
+            raise
+
+
 def provision(chat, defaults, uid, account):
     binding = uid
     owner = str(account['_id'])
 
     def claim(session):
-        if (directory_email(uid, session) != account['email'] or not db.enrollments.find_one(
+        if (owner_address(uid, session) != account['email'] or not db.enrollments.find_one(
                 {'_id': uid, 'org': cfg.org_id}, {'_id': 1}, session=session)):
             raise ValueError('Directory changed')
         reserve(uid, 'chat-owner', owner, session)
@@ -278,7 +330,8 @@ def provision(chat, defaults, uid, account):
     welcome = ('Welcome! Which messaging platform would you like to connect? '
                'Enter credentials only in the [secure setup form](' + cfg.public_url + '/#connections).')
     if defaults.get('suggestions'):
-        names = {'slack': 'Slack', 'mattermost': 'Mattermost', 'jabber': 'Jabber via Alfred', 'teams': 'Teams'}
+        names = {'slack': 'Slack', 'mattermost': 'Mattermost', 'jabber': 'Jabber via Alfred', 'teams': 'Teams', 'telegram': 'Telegram',
+                 'email': 'Email', 'outlook': 'Outlook via Alfred'}
         welcome += ' Suggested connections: ' + ', '.join(names[k] for k in defaults['suggestions']) + '.'
     scope = {'conversationId': cid, 'user': owner, 'tenantId': account.get('tenantId')}
     if chat.conversations.find_one({'conversationId': cid, '$nor': [scope]}, {'_id': 1}):
@@ -289,7 +342,7 @@ def provision(chat, defaults, uid, account):
                          'endpoint': cfg.librechat_endpoint, 'model': cfg.librechat_model,
                          **({'endpointType': 'custom'} if cfg.librechat_endpoint == 'LiteLLM' else {}),
                          'isArchived': False, 'messages': []},
-        '$set': {'promptPrefix': prompt, 'mcpServers': ['workspace']}
+        '$set': {'promptPrefix': prompt, 'mcpServers': ['jarvis']}
     }, upsert=True)
     message = chat.messages.find_one_and_update({**scope, 'messageId': mid},
         {'$setOnInsert': dict(parentMessageId='00000000-0000-0000-0000-000000000000',
@@ -310,8 +363,12 @@ def provision(chat, defaults, uid, account):
         enrollment = db.enrollments.update_one({'_id': uid, 'org': cfg.org_id},
                                                {'$unset': {'suggestions': ''}}, session=session)
         if enrollment.matched_count:
-            db.onboarding.update_one({'_id': binding, 'owner': owner},
-                                     {'$setOnInsert': binding_doc}, upsert=True, session=session)
+            created = db.onboarding.update_one({'_id': binding, 'owner': owner},
+                                               {'$setOnInsert': binding_doc}, upsert=True, session=session)
+            if created.upserted_id is not None:
+                # A first welcome can be waiting for this native owner binding.
+                db.enrollments.update_one({'_id': uid, 'org': cfg.org_id, 'skills_due': {'$exists': True}},
+                                          {'$set': {'skills_due': now()}}, session=session)
 
     with mongo.start_session() as session:
         session.with_transaction(save_binding)
@@ -337,9 +394,9 @@ def reconcile(chat):
     for row in db.enrollments.find({'org': cfg.org_id}):
         uid = row['_id']
         try:
-            person = db.people.find_one({'_id': uid, 'org': cfg.org_id, 'source': {'$in': ['gs', 'walk_in']},
+            person = db.people.find_one({'_id': uid, 'org': cfg.org_id, 'source': {'$in': ['gs', 'walk_in', 'telegram']},
                                          'expires': {'$gt': now()}})
-            email = canonical_email(person) if person else None
+            email = owner_address(uid) if person else None
             binding = db.onboarding.find_one({'_id': uid, 'org': cfg.org_id}, {'owner': 1})
             # Bootstrap once. Jibre creates the native account if necessary.
             # Independently confirm its owner before reserving either binding.
@@ -349,10 +406,14 @@ def reconcile(chat):
             account = chat_account(chat, email) if email else None
             if account and str(account['_id']) == owner:
                 valid_until = person['expires']
-                if person['source'] == 'walk_in':
+                if person['source'] in ('walk_in', 'telegram'):
                     valid_until = now() + timedelta(seconds=3 * cfg.onboarding_interval)
                 row.update(valid_until=valid_until)
                 provision(chat, row, uid, account)
+                try:
+                    provision_mcp(uid, owner, email)
+                except Exception:
+                    events.add(1, {'operation': 'mcp_install_deferred'})
                 continue
         except Exception:
             events.add(1, {'operation': 'onboarding_deferred'})
@@ -374,8 +435,8 @@ def monitor():
     if not all((cfg.librechat_url, cfg.librechat_mongo_url, cfg.librechat_endpoint,
                 cfg.librechat_model)):
         raise SystemExit('Incomplete onboarding settings')
-    if bool(cfg.jibre_url) != bool(cfg.jibre_token) or (cfg.jibre_url and not cfg.librechat_internal_url):
-        raise SystemExit('Jibre requires JIBRE_URL, JIBRE_TOKEN and LIBRECHAT_INTERNAL_URL')
+    if cfg.jibre_url and not cfg.librechat_internal_url:
+        raise SystemExit('Jibre requires JIBRE_URL and LIBRECHAT_INTERNAL_URL')
     chat = MongoClient(cfg.librechat_mongo_url.get_secret_value(),
                        tz_aware=True, serverSelectionTimeoutMS=8000).get_default_database()
     # LibreChat builds its own indexes after MongoDB starts. Keep both

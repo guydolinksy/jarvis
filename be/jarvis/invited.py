@@ -246,7 +246,8 @@ def target(item, row, eligible, session=None):
     current = eligible(decrypt(row['policy']), session, row).get(peer)
     if not current or any(current[k] != route[k] for k in ('uid', 'owner', 'cid')):
         return None
-    return route
+    # Retain the verified recipient's platform identity for this private turn.
+    return dict(route, recipient_peer=peer)
 
 
 def finish(item, selector, outcome):

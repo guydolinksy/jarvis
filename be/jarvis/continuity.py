@@ -4,7 +4,7 @@ from uuid import uuid4
 from fastapi import HTTPException
 
 from .core import cfg, db, decrypt, digest, encrypt
-from .identity import bound, connector_namespace, directory_email
+from .identity import bound, policy_namespace, directory_email
 
 
 def remember(policy, channel, peer, message_id=None):
@@ -48,7 +48,10 @@ def edit(row, activation, session):
     # Retire only work tied to the old service identity. Progress, owner
     # bindings, native conversations and completed dedup receipts survive.
     db.actions.delete_many({'org_id': cfg.org_id, 'configuration': key}, session=session)
-    db.mining.delete_many({'org': cfg.org_id, 'config_id': key, 'platform': 'mattermost'}, session=session)
+    # A generated personal token stays pinned to the previous endpoint for
+    # owner review and revocation. It cannot authorize a claim on the new site.
+    db.mining.delete_many({'org': cfg.org_id, 'config_id': key, 'platform': 'mattermost',
+                           'continuous': {'$ne': True}}, session=session)
     db.onboarding_outbox.delete_many({'org': cfg.org_id, 'service': key}, session=session)
     db.invited_rooms.update_many({'config_id': key}, {'$set': {'joined': False}}, session=session)
     db.channel_inbox.update_many({'org': cfg.org_id, 'config_id': key, 'reply': {'$exists': True}},
@@ -113,13 +116,16 @@ def inbound(row, policy, data, uid, email, session):
     links = list(db.dm_channels.find({'config_id': row['_id'], 'verification.uid': uid,
         'verification.activation': row['since'], 'sender': digest(data.sender)}, session=session))
     matching = [link for link in links if matches(link, decrypt(link['origin']), data.channel_id, data.sender)]
+    if policy['platform'] == 'telegram':
+        # A private chat ID identifies the user and is reused across bots.
+        matching = [link for link in matching if decrypt(link['origin'])['policy'] == policy]
     if not matching:
         return
     if len(matching) != 1 or not mapped(row, {uid: email}).get(data.sender):
         raise HTTPException(409, 'Refresh direct identity')
     link = matching[0]
     target = decrypt(link['target'])
-    namespace = connector_namespace(policy['platform'], policy['instance'], row['_id'])
+    namespace = policy_namespace(policy)
     if target['uid'] != uid or not bound(uid, namespace, data.sender, session):
         raise HTTPException(403, 'Channel identity changed')
     restore(link, row, policy, data.channel_id, data.sender, session)
@@ -128,6 +134,10 @@ def inbound(row, policy, data, uid, email, session):
 def verification(item, job, row, policy, uid, email, session):
     from .primary import fail
     if 'primary_version' not in job:
+        return None
+    if policy['platform'] == 'telegram':
+        # Only a newly linked private stream for this exact bot is eligible.
+        # Old bot conversations never transfer through a verification claim.
         return None
     links = list(db.dm_channels.find({'config_id': row['_id'], 'verification.uid': uid,
         'verification.activation': row['since']},
@@ -192,7 +202,7 @@ def verified(item, job, row, channel, session):
     channel = channel or origin.get('channel_id')
     peers = [peer for peer, identity in mapped(row, {uid: email}).items()
              if identity['uid'] == uid and digest(peer) == link['sender']]
-    namespace = connector_namespace(policy['platform'], policy['instance'], row['_id'])
+    namespace = policy_namespace(policy)
     if (not channel or len(peers) != 1 or not matches(link, origin, channel, peers[0])
             or not bound(uid, namespace, peers[0], session)):
         fail(item, 'unverified_existing_dm', session, job)

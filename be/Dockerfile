@@ -5,7 +5,7 @@ COPY requirements.txt .
 COPY --from=common /pyproject.toml /tmp/common/
 COPY --from=common /src /tmp/common/src
 RUN pip install --no-cache-dir -r requirements.txt /tmp/common && rm -rf /tmp/common
-EXPOSE 8000
+EXPOSE 8000 8001 8002
 
 FROM dependencies AS development
 RUN pip install --no-cache-dir 'watchfiles>=1,<2'
@@ -17,6 +17,7 @@ ENTRYPOINT ["python", "/app/dev_reload.py"]
 CMD ["python", "-m", "jarvis", "api"]
 
 FROM dependencies AS production
+COPY --from=alfred_connector / /app/alfred_connector
 COPY jarvis jarvis
 USER 10001:10001
 CMD ["python", "-m", "jarvis", "api"]

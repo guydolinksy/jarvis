@@ -7,10 +7,10 @@ from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, ConfigDict
 from pymongo.errors import PyMongoError
 
+from . import storage
 from .auth import admin
 from .core import cfg, db, decrypt, digest, encrypt, mongo, now
-from .identity import canonical_email
-from .ingestion import elastic, publish_record
+from .identity import canonical, canonical_email
 
 router = APIRouter()
 
@@ -24,13 +24,20 @@ def revoke(uid, session):
     key = {'_id': uid}
     db.sessions.delete_many({'org': cfg.org_id, 'user': uid}, session=session)
     db.users.delete_one({**key, 'org_id': cfg.org_id}, session=session)
-    for collection in (db.memberships, db.enrollments):
+    for collection in (db.memberships, db.enrollments, db.restrictions):
         collection.delete_one({**key, 'org': cfg.org_id}, session=session)
     bindings = {'org': cfg.org_id, 'uid': uid}
+    db.connector_credentials.delete_many(bindings, session=session)
+    db.telegram_links.delete_many(bindings, session=session)
+    db.telegram_keyboards.delete_many(bindings, session=session)
+    db.onboarding_actions.delete_many(bindings, session=session)
     owners = set(db.onboarding.distinct('owner', bindings, session=session))
+    db.mcp_credentials.delete_one({'_id': uid, 'org': cfg.org_id}, session=session)
     db.onboarding.delete_many(bindings, session=session)
     for collection in (db.credential_sync, db.alfred, db.user_prompts, db.chat_policies):
         collection.delete_one({**key, 'org': cfg.org_id}, session=session)
+    db.alfred.delete_many(bindings, session=session)
+    db.alfred_devices.delete_many(bindings, session=session)
     db.mining.delete_many({'org': cfg.org_id, 'uid': uid}, session=session)
     db.pages.delete_many({'uid': uid}, session=session)
     db.scrapers.delete_many({'uid': uid}, session=session)
@@ -38,6 +45,8 @@ def revoke(uid, session):
         if source.user_id == uid:
             db.scrapers.delete_one({'_id': digest(cfg.org_id, source.source_id),
                                     'binding': digest(source.tenant, source.client_id, uid)}, session=session)
+    for collection in (db.calendar_events, db.calendar_sync):
+        collection.delete_many({'org': cfg.org_id, 'owner': uid}, session=session)
     db.resource_copies.delete_many({'org': cfg.org_id, 'owner': uid}, session=session)
     db.onboarding_outbox.delete_many({'org': cfg.org_id, 'uid': uid}, session=session)
 
@@ -66,9 +75,16 @@ def delete_user(uid: str, data: Confirmation, user=Depends(admin)):
         if not person:
             raise HTTPException(404, 'User unavailable')
         email = canonical_email(person)
-        if not email:
+        if not canonical(person):
             raise HTTPException(409, 'Identity mismatch')
-        db.actions.delete_many({'org_id': cfg.org_id, 'email': email}, session=session)
+        if email:
+            db.actions.delete_many({'org_id': cfg.org_id, 'email': email}, session=session)
+        elif person['source'] == 'telegram':
+            peer = decrypt(person['telegram_peer'])
+            for claim in db.telegram_links.find({'org': cfg.org_id, 'peer': {'$exists': True}},
+                                                {'peer': 1}, session=session):
+                if decrypt(claim['peer']) == peer:
+                    db.telegram_links.delete_one({'_id': claim['_id']}, session=session)
         revoke(uid, session)
         channels(uid, session)
         # Keep the canonical person available for retries until search cleanup succeeds.
@@ -78,8 +94,9 @@ def delete_user(uid: str, data: Confirmation, user=Depends(admin)):
     try:
         with mongo.start_session() as session:
             session.with_transaction(sweep)
-            with elastic() as client:
-                records(uid, client)
+            from .imports import remove_owner
+            remove_owner(uid)
+            storage.remove_owner(uid)
             # Also catch local writes admitted just before revocation.
             session.with_transaction(lambda tx: sweep(tx, finish=True))
     except (PyMongoError, httpx.HTTPError, RuntimeError, ValueError, KeyError):
@@ -99,6 +116,9 @@ def channels(uid, session):
         db.group_events.update_one({**key, 'remaining': 0}, {'$unset': {'payload': ''}}, session=session)
     # Finished group receipts own their private answer and any outstanding
     # destination claims, even if the original choice has since disappeared.
+    onboarding = {'org': cfg.org_id, 'private_uid': uid, 'platform': 'email'}
+    ids = db.channel_inbox.distinct('cid', onboarding, session=session)
+    db.dm_sequences.delete_many({'_id': {'$in': ids}}, session=session)
     db.channel_inbox.delete_many({'org': cfg.org_id, 'private_uid': uid}, session=session)
     db.channel_inbox.delete_many(personal, session=session)
     db.chat_choices.delete_many(selector, session=session)
@@ -113,9 +133,10 @@ def channels(uid, session):
         db.channel_inbox.delete_many(direct, session=session)
         # Reset this service stream without retaining a user, native channel,
         # conversation, message ID or previous archive cursor.
-        db.dm_offsets.replace_one(key, {**key, 'config_id': link['config_id'],
-                                        'read_start': now().isoformat(), 'cursor_hash': digest(None)},
-                                  upsert=True, session=session)
+        if link.get('source_scope') != 'alfred':
+            db.dm_offsets.replace_one(key, {**key, 'config_id': link['config_id'],
+                                            'read_start': now().isoformat(), 'cursor_hash': digest(None)},
+                                      upsert=True, session=session)
         db.dm_sequences.delete_many({'_id': {'$in': [link['cid'], *conversations]}}, session=session)
         db.dm_channels.delete_one(key, session=session)
     for row in db.channel_routes.find({'org': cfg.org_id}, session=session):
@@ -132,64 +153,3 @@ def channels(uid, session):
                 db.onboarding_outbox.delete_many({'service': row['_id'], 'epoch': old['epoch']}, session=session)
         db.channel_routes.update_one({'_id': row['_id']}, {'$set': {
             'routes': encrypt(routes), 'identities': encrypt(snapshot), 'revision': uuid4().hex}}, session=session)
-
-
-def indexed_ids(client, uid):
-    # Mongo may already have a newer revision without this user's ACL.
-    response = client.post('_refresh')
-    if response.status_code == 404 and response.json().get('error', {}).get('type') == 'index_not_found_exception':
-        return set()
-    if response.raise_for_status().json()['_shards']['failed']:
-        raise RuntimeError('Search refresh incomplete')
-    query = {'size': 500, '_source': False,
-             'query': {'bool': {'filter': [{'term': {'org': digest(cfg.org_id)}},
-                                           {'term': {'users': uid}}]}}}
-    page = client.post('_search', json=query).raise_for_status().json()
-    if page['timed_out'] or page['_shards']['failed']:
-        raise RuntimeError('Search incomplete')
-    return {hit['_id'] for hit in page['hits']['hits']}
-
-
-def rewrite(client, row, users, body):
-    if row.get('lease') and row['due'] > now():
-        raise RuntimeError('Index write in progress')
-    # Lock this revision before publication. The external write is idempotent
-    # and a failed transaction leaves the original record available on retry.
-    selector = {'_id': row['_id'], 'org': cfg.org_id, 'body': row['body'],
-                'version': row['version'], 'lease': row.get('lease')}
-    cleaned = {'users': users, 'body': encrypt(body), 'pending': False}
-    with mongo.start_session() as session, session.start_transaction():
-        result = db.records.update_one(selector, {'$set': cleaned,
-            '$unset': {'lease': '', 'due': ''}}, session=session)
-        if not result.matched_count:
-            raise RuntimeError('Record changed during cleanup')
-        publish_record(client, {**row, **cleaned})
-
-
-def records(uid, client):
-    sources = {f'mining:{platform}:{uid}' for platform in ('jabber', 'slack', 'mattermost')}
-    for row in db.records.find({'org': cfg.org_id}):
-        body = decrypt(row['body'])
-        acl = body.get('access') or {}
-        private = body.get('source_id') in sources
-        if (not private
-                and uid not in row['users'] and uid not in acl.get('users', [])):
-            continue
-        users = [v for v in row['users'] if v != uid]
-        acl['users'] = [v for v in acl.get('users', []) if v != uid]
-        if private or not (users or acl['users']):
-            users, body = [], {}
-        rewrite(client, row, users, body)
-
-    # Reconcile stale search-only grants in batches. Refresh before each
-    # read so the final empty result verifies visibility across all shards.
-    seen = set()
-    while stale := indexed_ids(client, uid):
-        if stale & seen:
-            raise RuntimeError('Search cleanup incomplete')
-        seen.update(stale)
-        for key in stale:
-            row = db.records.find_one({'org': cfg.org_id, '_id': key})
-            if not row or uid in row['users']:
-                raise RuntimeError('Search record missing or changed')
-            rewrite(client, row, row['users'], decrypt(row['body']))

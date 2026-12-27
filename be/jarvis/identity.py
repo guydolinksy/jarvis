@@ -7,7 +7,7 @@ from fastapi import HTTPException
 from pymongo.collation import Collation
 from pymongo.errors import DuplicateKeyError
 
-from jarvis_common.codec import ldap_uid, normalize_email
+from jarvis_common.codec import is_telegram_address, ldap_uid, normalize_email, telegram_address, telegram_uid
 from jarvis_common.mongo import IdentityBinding
 
 from .core import cfg, db, decrypt, digest, now
@@ -17,6 +17,8 @@ def canonical_email(person):
     if person.get('source') not in ('gs', 'walk_in') or person['org'] != cfg.org_id or not person.get('email'):
         return None
     email = normalize_email(decrypt(person['email']))
+    if is_telegram_address(email):
+        return None
     try:
         uid = ldap_uid(cfg.org_id, email)
     except ValueError:
@@ -25,7 +27,21 @@ def canonical_email(person):
 
 
 def canonical(person):
+    if person.get('source') == 'telegram':
+        return (person['org'] == cfg.org_id and not person.get('email') and bool(person.get('telegram_peer'))
+                and telegram_uid(cfg.org_id, decrypt(person['telegram_peer'])) == person['_id'])
     return canonical_email(person) is not None
+
+
+def standalone(uid, session=None):
+    person = db.people.find_one({'org': cfg.org_id, '_id': uid, 'source': 'telegram',
+                                 'expires': {'$gt': now()}}, session=session)
+    return bool(person and canonical(person))
+
+
+def owner_address(uid, session=None):
+    """Only email-based downstream owner and key APIs use the synthetic address."""
+    return directory_email(uid, session) or (telegram_address(uid) if standalone(uid, session) else None)
 
 
 def directory(session=None):
@@ -41,7 +57,10 @@ def directory(session=None):
     return {uid: email for email, uid in matches.items() if uid}
 
 
-def connector_namespace(platform, instance, config_id):
+def policy_namespace(policy):
+    platform, instance, config_id = policy['platform'], policy['instance'], policy['config_id']
+    if platform == 'telegram':
+        return ('connector', platform, instance, policy['account'], config_id)
     if platform == 'mattermost':
         from .mattermost import public_site
         instance = public_site(instance)
@@ -51,6 +70,9 @@ def connector_namespace(platform, instance, config_id):
 def slots(uid, namespace, external):
     # Forward prevents reuse after disappearance. Reverse prevents swapping the
     # account attached to an existing person. Jarvis deletion explicitly removes chat-owner slots.
+    if (isinstance(namespace, tuple) and namespace[:2] == ('connector', 'telegram')
+            and uid == telegram_uid(cfg.org_id, external)):
+        namespace = ('connector', 'telegram-guest', *namespace[2:])
     key = digest(cfg.org_id, namespace, external)
     for slot in (digest('external', key), digest('internal', cfg.org_id, namespace, uid)):
         binding = IdentityBinding(_id=slot, org=cfg.org_id, uid=uid, key=key)
@@ -73,6 +95,8 @@ def bound(uid, namespace, external, session=None):
 
 
 def authenticated_uid(email):
+    if is_telegram_address(email):
+        raise HTTPException(401, 'Reserved account address')
     try:
         return ldap_uid(cfg.org_id, email)
     except ValueError:

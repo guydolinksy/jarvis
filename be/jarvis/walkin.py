@@ -4,11 +4,11 @@ from datetime import datetime, timedelta, timezone
 
 from fastapi import HTTPException
 
-from jarvis_common.codec import ldap_uid, normalize_email
+from jarvis_common.codec import is_telegram_address, ldap_uid, normalize_email, telegram_uid
 
 from .core import cfg, db, decrypt, encrypt, now
 from .enrollment import activity, choose, enroll
-from .identity import canonical_email, connector_namespace, reserve
+from .identity import canonical, canonical_email, policy_namespace, reserve
 
 
 def lifecycle_starts(uids, session):
@@ -47,8 +47,15 @@ def sender(data, policy, peers, pattern):
             or (policy['platform'] == 'jabber' and native.split('@')[-1] in policy.get('muc_domains', []))):
         raise HTTPException(403, 'Invalid direct sender')
     peer = peers.get(native)
+    if policy['platform'] == 'telegram' and peer and peer['email'] is None:
+        uid = telegram_uid(cfg.org_id, native)
+        if peer['uid'] != uid:
+            raise HTTPException(403, 'Telegram identity mismatch')
+        return uid, None
     email = normalize_email(data.verified_email if data.verified_email is not None
                             else peer['email'] if peer else None)
+    if is_telegram_address(email):
+        raise HTTPException(403, 'Invalid direct sender')
     try:
         uid = ldap_uid(cfg.org_id, email)
     except ValueError:
@@ -72,16 +79,25 @@ def error_override(session=None):
 
 def receive(uid, email, policy, data, session, occurred) -> tuple[bool, str]:
     """Return whether this DM created the enrollment and any walk-in error."""
-    reserve(uid, connector_namespace(policy['platform'], policy['instance'], policy['config_id']), data.sender, session)
+    reserve(uid, policy_namespace(policy), data.sender, session)
     key = {'_id': uid, 'org': cfg.org_id}
     person = db.people.find_one(key, session=session)
     instant = now()
-    if person and (person['source'] not in ('gs', 'walk_in')
-                   or (person.get('email') and canonical_email(person) != email)):
+    if email is None:
+        if (policy['platform'] != 'telegram' or uid != telegram_uid(cfg.org_id, data.sender)
+                or person and (person['source'] != 'telegram' or not canonical(person))):
+            raise HTTPException(403, 'Telegram identity mismatch')
+        if not person:
+            person = dict(key, source='telegram', discovered_at=occurred, telegram_peer=encrypt(data.sender),
+                          label=encrypt('Telegram ' + data.sender), groups=encrypt([]),
+                          expires=datetime(9999, 1, 1, tzinfo=timezone.utc))
+            db.people.insert_one(person, session=session)
+    elif person and (person['source'] not in ('gs', 'walk_in')
+                     or (person.get('email') and canonical_email(person) != email)):
         raise HTTPException(409, 'Conflicting directory identity')
-    if person and person['expires'] > instant and not person.get('email'):
+    elif person and person['expires'] > instant and not person.get('email'):
         raise HTTPException(409, 'Missing directory identity')
-    if not person or person['expires'] <= instant:
+    elif not person or person['expires'] <= instant:
         # Direct evidence supplies identity only. Never revive expired group evidence.
         discovered = (person or {}).get('discovered_at', occurred)
         person = dict(key, source='walk_in', discovered_at=discovered, label=encrypt(email), email=encrypt(email),
@@ -95,7 +111,9 @@ def receive(uid, email, policy, data, session, occurred) -> tuple[bool, str]:
         cohort = choose(person, session, walk_in_reply=True)
         if not cohort:
             return False, error_override(session) or DEFAULT_WALK_IN_ERROR
-        return enroll(uid, cohort, session=session, triggered_at=occurred), ''
+        groups = decrypt(person['groups']) if person['source'] == 'gs' and person.get('groups') else []
+        default = not any(g is not None and g in groups for g in cohort['group_ids'])
+        return enroll(uid, cohort, session=session, triggered_at=occurred, default_walk_in=default), ''
     return False, ''
 
 

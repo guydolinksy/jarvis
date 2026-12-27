@@ -12,10 +12,9 @@ class Denied(Exception):
 
 
 def issue(email):
-    if not cfg.jibre_url or not cfg.jibre_token or not cfg.librechat_internal_url:
+    if not cfg.jibre_url or not cfg.librechat_internal_url:
         raise RuntimeError('Missing private chat configuration')
     response = httpx.post(cfg.jibre_url + '/v1/token',
-        headers={'Authorization': 'Bearer ' + cfg.jibre_token.get_secret_value()},
         json={'email': email},
         trust_env=False, follow_redirects=False, timeout=10)
     if response.status_code in (401, 403, 409, 422):
@@ -28,8 +27,7 @@ def issue(email):
         raise Denied
     token, ttl = data.get('access_token'), data.get('expires_in')
     if (type(ttl) is not int or ttl != 60 or not isinstance(token, str)
-            or not re.fullmatch(r'[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]{43}', token)
-            or token == cfg.jibre_token.get_secret_value()):
+            or not re.fullmatch(r'[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]{43}', token)):
         raise Denied
     # Check the trusted issuer's response for consistency. Only LibreChat
     # verifies the signature. These claims never establish a Jarvis identity.

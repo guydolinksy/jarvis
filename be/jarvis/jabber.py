@@ -1,38 +1,40 @@
-"""Private Alfred uploads for Jabber."""
+"""Private Alfred uploads for Jabber and Outlook."""
 import secrets
+from typing import Literal
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import BaseModel, ConfigDict, Field
-from pymongo.errors import DuplicateKeyError
-
-from jarvis_common.mongo import Alfred, Record
 
 from .auth import current
-from .core import cfg, count, db, decrypt, digest, encrypt, mongo, now
+from .core import db, digest
+from .skills.alfred_records.scripts.records import ingest, key
 from .mining import authorize
 
 router = APIRouter()
-TOKEN = '/alfred/jabber/token'
+Platform = Literal['jabber', 'outlook']
+TOKEN = '/alfred/{platform}/token'
 
 
 @router.get(TOKEN)
-def status(user=Depends(current)):
-    return {'configured': bool(db.alfred.find_one({'_id': user['id']}, {'_id': 1}))}
+def status(platform: Platform, user=Depends(current)):
+    return {'configured': bool(db.alfred.find_one(key(user['id'], platform), {'_id': 1}))}
 
 
 @router.post(TOKEN)
-def issue(user=Depends(current)):
-    authorize(user['id'], 'jabber')
+def issue(platform: Platform, user=Depends(current)):
+    authorize(user['id'], platform)
     token = secrets.token_urlsafe(48)
-    db.alfred.replace_one({'_id': user['id']}, Alfred(_id=user['id'], org=cfg.org_id, token_hash=digest(token)),
-                          upsert=True)
+    owner = key(user['id'], platform)
+    extra = {'uid': user['id'], 'platform': platform} if platform == 'outlook' else {}
+    db.alfred.update_one(owner, {'$set': dict(extra, token_hash=digest(token)),
+                                 '$setOnInsert': {'grant_epoch': secrets.token_hex(16)}}, upsert=True)
     return {'token': token}
 
 
 @router.delete(TOKEN, status_code=204)
-def revoke(user=Depends(current)):
-    db.alfred.delete_one({'_id': user['id']})
+def revoke(platform: Platform, user=Depends(current)):
+    db.alfred.delete_one(key(user['id'], platform))
 
 
 class Upload(BaseModel):
@@ -42,33 +44,6 @@ class Upload(BaseModel):
     provenance: dict
 
 
-@router.post('/alfred/jabber/records')
-def upload(data: Upload, bearer: HTTPAuthorizationCredentials = Depends(HTTPBearer())):
-    token_hash = digest(bearer.credentials)
-
-    def persist(session):
-        owner = db.alfred.find_one({'org': cfg.org_id, 'token_hash': token_hash}, session=session)
-        if not owner:
-            raise HTTPException(403, 'Invalid upload token')
-        uid = owner['_id']
-        authorize(uid, 'jabber', session)
-        source = 'mining:jabber:' + uid
-        key = digest(cfg.org_id, source, data.record_id)
-        body = dict(data.model_dump(), operation='upsert', source_id=source, source_version=1,
-                    access={'resolved': True, 'users': [uid]})
-        previous = db.records.find_one({'_id': key}, session=session)
-        if previous:
-            if digest(decrypt(previous['body'])) != digest(body):
-                raise HTTPException(409, 'Conflicting record')
-            count('duplicates', session)
-            return {'status': 'duplicate'}
-        db.records.insert_one(Record(_id=key, org=cfg.org_id, version=1, users=[uid],
-                                   body=encrypt(body), pending=True, due=now()), session=session)
-        count('accepted', session)
-        return {'status': 'accepted'}
-
-    with mongo.start_session() as session:
-        try:
-            return session.with_transaction(persist)
-        except DuplicateKeyError:
-            return session.with_transaction(persist)
+@router.post('/alfred/{platform}/records')
+def upload(platform: Platform, data: Upload, bearer: HTTPAuthorizationCredentials = Depends(HTTPBearer())):
+    return ingest(platform, data, digest(bearer.credentials))

@@ -4,7 +4,7 @@ from pymongo.errors import DuplicateKeyError
 from jarvis_common.mongo import Enrollment
 
 from .core import cfg, db, decrypt, encrypt, now, tracer
-from .identity import chat_bound, directory_email
+from .identity import chat_bound, directory_email, standalone
 
 
 def scope():
@@ -37,9 +37,10 @@ def defaults(uid: str, cohort) -> Enrollment:
             'suggestions': cohort['platforms']}
 
 
-def enroll(uid, cohort, manual=False, session=None, *, triggered_at=None):
+def enroll(uid, cohort, manual=False, session=None, *, triggered_at=None, default_walk_in=False):
     data = defaults(uid, cohort)
     if triggered_at is not None:
+        data['default_walk_in'] = default_walk_in
         # A batch of walk-in DMs can all predate the worker's receipt of the first.
         data['enrolled_at'] = triggered_at
     if not manual:
@@ -61,7 +62,7 @@ def activity(uid, session, stamp):
     # Delayed room messages can still belong in other members' histories.
     # Only the sender's activity is subject to their repeat-onboarding cutoff.
     db.people.update_one(
-        {'_id': uid, 'org': cfg.org_id, 'source': {'$in': ['gs', 'walk_in']},
+        {'_id': uid, 'org': cfg.org_id, 'source': {'$in': ['gs', 'walk_in', 'telegram']},
          '$or': [{'activity_since': {'$exists': False}}, {'activity_since': {'$lt': stamp}}]},
         {'$max': {'last_activity_at': stamp}}, session=session)
 
@@ -74,6 +75,6 @@ def active_account(uid, session=None):
     row = db.onboarding.find_one({'_id': uid, **scope(), 'verified_until': {'$gt': now()}}, session=session)
     if row and row['uid'] == uid and chat_bound(uid, row['owner'], session):
         email = directory_email(uid, session)
-        if email:
+        if email or standalone(uid, session):
             return row, email
     return None, None

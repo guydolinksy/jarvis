@@ -10,7 +10,16 @@ logging.getLogger('httpx').disabled = True
 telemetry()
 if role == 'api':
     import uvicorn
-    uvicorn.run('jarvis.api:app', host='0.0.0.0', port=8000, access_log=False)
+    import socket
+    from contextlib import ExitStack
+    from .api import LISTENERS, dispatch
+
+    with ExitStack() as stack:
+        sockets = [stack.enter_context(socket.create_server(('0.0.0.0', port))) for port in LISTENERS]
+        server = uvicorn.Server(uvicorn.Config(dispatch, access_log=False, lifespan='on'))
+        server.run(sockets=sockets)
+        if not server.started:
+            raise SystemExit(1)
 elif role == 'indexer':
     from .ingestion import index_loop
     index_loop()

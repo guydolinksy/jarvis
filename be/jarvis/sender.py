@@ -1,15 +1,15 @@
-"""Explicit administrator sends through private connector MCP."""
+"""Explicit administrator sends through private connector HTTP."""
 import re
-from uuid import uuid4
 
 import httpx
 from fastapi import HTTPException
 
-from . import teams
+from . import teams, telegram
 from .auth import is_admin, issuer_settings
 from .channels import PATTERNS, jabber_domain, premap_onboarding, scope, senders
 from .core import cfg, db, now
 from .invitations import sender_config, sender_ready
+from .identity import directory_email
 
 
 def can_send(uid, platform):
@@ -39,7 +39,7 @@ def submit(platform, args, config_id):
     if platform not in cfg.connectors_enabled or not sender_ready(platform):
         raise HTTPException(503, 'Connector sender unavailable')
     if (not isinstance(args, dict) or set(args) not in ({'recipient', 'text'}, {'recipient', 'text', 'thread'})
-            or (platform == 'teams' and 'thread' in args)
+            or (platform != 'jabber' and 'thread' in args)
             or not isinstance(args.get('thread', ''), str)
             or not 1 <= len(args.get('thread', 'onboarding').strip()) <= 1024
             or not isinstance(args['text'], str) or not args['text'].strip()
@@ -55,34 +55,35 @@ def submit(platform, args, config_id):
     if len(matches) != 1:
         raise HTTPException(409, 'Multiple accounts available. Specify config_id.')
     (config_id, settings), = matches
+    if platform == 'telegram':
+        account = settings['bot_id']
+        row = db.channel_routes.find_one({'org': cfg.org_id, 'platform': platform, '_id': config_id})
+        target = telegram.peers(row).get(recipient) if row and re.fullmatch(telegram.ID, recipient) else None
+        if not target or not telegram.linked(config_id, account, target['uid'], directory_email(target['uid']),
+                                             peer=recipient):
+            raise HTTPException(403, 'Expected a linked Telegram recipient')
+        args = dict(args, instance=telegram.INSTANCE, account=account)
     if (recipient == scope(platform, settings)[1]
             or platform == 'jabber' and recipient.split('@')[1] in settings.get('muc_domains', [])):
         raise HTTPException(403, 'Expected a direct recipient other than the service account')
+    if platform == 'email':
+        from .mail import contact
+        return contact(config_id, recipient, args['text'])
     if platform == 'jabber' and args.get('thread') == 'onboarding':
         premap_onboarding(config_id, recipient)
     return call_sender(platform, config_id, dict(args, recipient=recipient))
 
 
 def call_sender(platform, config_id, args):
-    url, token, _ = sender_config(platform)
-    tool = 'send_' + platform + '_message'
-    request_id = uuid4().hex
+    url = sender_config(platform)
     try:
-        response = httpx.post(url, timeout=30, trust_env=False, follow_redirects=False, headers={
-            'X-Jarvis-Config-Id': config_id,
-            'Authorization': 'Bearer ' + token.get_secret_value(),
-            'Accept': 'application/json, text/event-stream',
-            'MCP-Protocol-Version': '2025-06-18'},
-            json={'jsonrpc': '2.0', 'id': request_id, 'method': 'tools/call',
-                  'params': {'name': tool, 'arguments': args}})
-        reply = response.raise_for_status().json()
-        if reply['id'] != request_id or reply['result'].get('isError') or not reply['result']['content']:
+        response = httpx.post(url + '/message', timeout=30, trust_env=False, follow_redirects=False,
+                              headers={'X-Jarvis-Config-Id': config_id}, json=args)
+        reply = response.json()
+        if response.status_code == 200 and reply == {'status': 'failure'}:
+            raise HTTPException(502, 'Connector rejected the message.')
+        if response.status_code != 200 or reply != {'status': 'success'}:
             raise ValueError
-        if platform == 'teams':
-            content = reply['result']['content']
-            if (not isinstance(content, list) or len(content) != 1 or content[0].get('type') != 'text'
-                    or content[0].get('text') in ('failure', 'unconfirmed', None, '')):
-                raise ValueError
-    except (httpx.HTTPError, ValueError, KeyError, TypeError, AttributeError):
+    except (httpx.HTTPError, ValueError):
         raise HTTPException(502, 'Send unconfirmed. Do not retry automatically.') from None
     return {'status': 'submitted', 'delivery': 'unconfirmed'}
