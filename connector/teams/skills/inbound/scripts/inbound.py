@@ -1,55 +1,35 @@
-"""Poll the dedicated account and advance only acknowledged per-chat cursors."""
-import json
-import os
+"""Discover chats, admit verified events and checkpoint accepted messages."""
 from datetime import datetime, timezone
-from html.parser import HTMLParser
 from urllib.parse import unquote
 
 import httpx
 
-from web import CHAT
-
-ROOT = "/api/v1/internal/teams"
-
-
-def opt_in_channels():
-    try:
-        ids = json.loads(os.environ.get("REQUIRE_OPT_IN_CHANNELS", "[]"))
-    except json.JSONDecodeError:
-        raise SystemExit("REQUIRE_OPT_IN_CHANNELS must be a JSON array of Teams chat IDs") from None
-    if not isinstance(ids, list) or not all(isinstance(v, str) and CHAT.fullmatch(v) for v in ids):
-        raise SystemExit("REQUIRE_OPT_IN_CHANNELS must be a JSON array of Teams chat IDs")
-    return frozenset(ids)
+from auth import InteractionRequired
+from backend import post, settings
+from inbound import content
+from skills.directory.scripts.directory import chats, identity, peer
 
 
-OPT_IN_CHANNELS = opt_in_channels()
-
-
-class PlainText(HTMLParser):
-    def __init__(self):
-        super().__init__()
-        self.parts = []
-
-    def handle_data(self, data):
-        self.parts.append(data)
-
-    def handle_starttag(self, tag, attrs):
-        if tag in ("br", "p", "div", "li"):
-            self.parts.append("\n")
-
-
-def content(item):
-    if item.get("properties", {}).get("deletetime"):
-        return ""
-    body = item.get("content") or ""
-    if item.get("messagetype") == "Text":
-        return body.strip()
-    if item.get("messagetype") == "RichText/Html":
-        parser = PlainText()
-        parser.feed(body)
-        parser.close()
-        return "".join(parser.parts).strip()
-    return ""
+async def reply_walk_in(worker, session, channel, sender, email, text):
+    api, web, account = session
+    async with worker.send_lock:
+        if worker.active is not session or not worker.registered():
+            return
+        if sender == web.owner or await peer(web, sender) != email:
+            return
+        chat = (await chats(web)).get(channel)
+        if not chat or chat[:2] != ("D", sorted([web.owner, sender])):
+            return
+        latest = await settings(api)
+        if not latest or identity(latest) != account:
+            return
+        # Authorization is for this inbound DM only. Never resolve a new destination.
+        try:
+            await web.send(channel, text)
+        except InteractionRequired:
+            raise
+        except Exception:
+            print("Teams walk-in reply unconfirmed. Skipping retry.", flush=True)
 
 
 def utc(value):
@@ -59,27 +39,20 @@ def utc(value):
     return stamp.astimezone(timezone.utc)
 
 
-async def post(api, route, data):
-    response = await api.post(ROOT + "/" + route, json=data)
-    response.raise_for_status()
-    if response.status_code != 204:
-        return response.json()
-
-
 def key(config, channel, kind):
     return dict(instance="teams", revision=config["revision"], channel_id=channel, channel_type=kind)
 
 
-async def deliver(api, web, config, verified, channel, snapshot, reply):
+async def deliver(api, web, config, verified, channel, snapshot, reply, opt_in):
     kind, members, name = snapshot
     scope = key(config, channel, kind)
     route = dict(scope, members=[config["username"] if m == web.owner else m for m in members])
     if kind == "D":
-        peer = next(m for m in members if m != web.owner)
-        route.update(sender=peer, verified_email=await web.peer(peer))
+        sender_id = next(m for m in members if m != web.owner)
+        route.update(sender=sender_id, verified_email=await peer(web, sender_id))
     else:
         route.update(name=name)
-    discovery = (dict(route, require_opt_in=channel in OPT_IN_CHANNELS)
+    discovery = (dict(route, require_opt_in=channel in opt_in)
                  if kind == "group" else route)
     state = await post(api, "channels", discovery)
     since = max(utc(config["receive_since"]), utc(state["since"]))
@@ -99,9 +72,9 @@ async def deliver(api, web, config, verified, channel, snapshot, reply):
         expected = route["verified_email"] if kind == "D" else verified.get(sender)
         if not expected:
             continue
-        if await web.peer(sender) != expected:
+        if await peer(web, sender) != expected:
             return
-        if (await web.chats()).get(channel) != snapshot:
+        if (await chats(web)).get(channel) != snapshot:
             return
         result = await post(api, "inbound", dict(route, sender=sender, message_id=message,
                                                  text=body, occurred_at=occurred.isoformat()))
@@ -115,14 +88,14 @@ async def deliver(api, web, config, verified, channel, snapshot, reply):
         previous = message
 
 
-async def receive(api, web, config, verified, reply):
-    chats = await web.chats()
-    groups = {k for k, v in chats.items() if v[0] == "group"}
+async def receive(api, web, config, verified, reply, opt_in):
+    roster = await chats(web)
+    groups = {k for k, v in roster.items() if v[0] == "group"}
     for channel in set(config["group_channels"]) - groups:
         await post(api, "channels", dict(key(config, channel, "group"), name=channel, members=[]))
-    for channel, snapshot in chats.items():
+    for channel, snapshot in roster.items():
         try:
-            await deliver(api, web, config, verified, channel, snapshot, reply)
+            await deliver(api, web, config, verified, channel, snapshot, reply, opt_in)
         except httpx.HTTPStatusError as exc:
             if exc.response.status_code not in (403, 404, 422):
                 raise
