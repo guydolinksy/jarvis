@@ -1,0 +1,8 @@
+# Attach infrastructure to the Telegram networks only when opted in.
+services:
+  mongo:
+    networks: [telegram_db]
+  be:
+    networks: [telegram_service]
+    environment:
+      TELEGRAM_URL: http://telegram:8000

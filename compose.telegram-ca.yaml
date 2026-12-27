@@ -1,0 +1,10 @@
+services:
+  telegram:
+    environment:
+      JARVIS_CA_FILE: /etc/jarvis/telegram.pem
+    volumes:
+      - type: bind
+        source: ${TELEGRAM_CA_FILE:?Supply an absolute PEM path}
+        target: /etc/jarvis/telegram.pem
+        read_only: true
+        bind: {create_host_path: false}

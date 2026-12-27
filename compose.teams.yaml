@@ -5,6 +5,4 @@ services:
   be:
     networks: [teams_service]
     environment:
-      TEAMS_MCP_URL: http://teams:8000/mcp
-      TEAMS_MCP_TOKEN: ${TEAMS_MCP_TOKEN:?Run local/start.sh}
-      TEAMS_CONFIG_TOKEN: ${TEAMS_CONFIG_TOKEN:?Run local/start.sh}
+      TEAMS_URL: http://teams:8000

@@ -5,27 +5,91 @@ x-connector-transport: &connector_transport
 x-chat-transport: &chat_transport
   JIBRE_URL: http://jibre:8000
   LIBRECHAT_INTERNAL_URL: http://librechat:3080
-  JIBRE_TOKEN: ${JIBRE_TOKEN:?Run local/start.sh}
-  LIBRECHAT_URL: http://${JARVIS_BROWSER_HOST:?Run local/start.sh}:8080/chat
+  LIBRECHAT_URL: &chat_url http://${JARVIS_BROWSER_HOST:?Run local/start.sh}:8080/chat
+  LIBRECHAT_MODEL: ${LIBRECHAT_MODEL:-gpt-4o-mini}
+  LIBRECHAT_ENDPOINT: LiteLLM
 x-backend: &backend
   image: jarvis-be:development
   volumes:
     - ./be/jarvis:/app/jarvis:ro
     - ./common/src:/app/common-src:ro
   restart: on-failure:5
-  depends_on:
-    mongo-init: {condition: service_completed_successfully}
-    elastic: {condition: service_started}
   environment: &settings
     CONNECTORS_ENABLED: '${CONNECTORS_ENABLED:-[]}'
+    JARVIS_RECORD_RETENTION_DAYS: "${JARVIS_RECORD_RETENTION_DAYS:-90}"
     MONGO_URL: mongodb://mongo:27017/jarvis?replicaSet=rs0
     ELASTIC_URL: http://elastic:9200
     ENCRYPTION_KEY: ${ENCRYPTION_KEY:?Run local/start.sh}
     JARVIS_LOCAL_HTTP: "true"
     PUBLIC_URL: http://${JARVIS_BROWSER_HOST:?Run local/start.sh}:8080
+x-record-writer: &record_writer
+  <<: *backend
+  networks: [default, private_storage]
+  depends_on:
+    mongo-init: {condition: service_completed_successfully}
+    elastic: {condition: service_started}
+    rustfs-init: {condition: service_completed_successfully}
+  environment: &writer_settings
+    <<: *settings
+    ORG_ID: &jarvis_org "default"
+    JARVIS_S3_ENDPOINT: &storage_endpoint http://rustfs:9000
+    JARVIS_S3_REGION: &storage_region us-east-1
+    JARVIS_S3_BUCKET: &storage_bucket jarvis-private
+    JARVIS_S3_ACCESS_KEY: &storage_access jarvis-be
+    JARVIS_S3_SECRET_KEY: &storage_secret ${LOCAL_RUSTFS_BE_SECRET:?Run local/start.sh}
 services:
+  rustfs:
+    image: rustfs/rustfs:1.1.0
+    restart: unless-stopped
+    networks: [private_storage]
+    volumes: [rustfs:/data]
+    environment:
+      RUSTFS_ACCESS_KEY: &storage_root jarvis-root
+      RUSTFS_SECRET_KEY: &storage_root_secret ${LOCAL_RUSTFS_ROOT_SECRET:?Run local/start.sh}
+      RUSTFS_CONSOLE_ENABLE: "false"
+      RUSTFS_REGION: *storage_region
+  rustfs-init:
+    image: rustfs/rc:v0.1.40
+    networks: [private_storage]
+    depends_on: [rustfs]
+    entrypoint: [sh, -ec]
+    command:
+      - |
+        # Root credentials stay in the storage services. Keep rc aliases in memory.
+        export RC_HOST_store="http://$$RUSTFS_ACCESS_KEY:$$RUSTFS_SECRET_KEY@$${ENDPOINT#http://}"
+        for attempt in $$(seq 1 60); do
+          if rc ls store/ >/dev/null 2>&1; then break; fi
+          if [ "$$attempt" = 60 ]; then
+            echo "RustFS did not accept the bootstrap credentials within the startup window" >&2
+            exit 1
+          fi
+          sleep 1
+        done
+
+        rc mb --ignore-existing "store/$$BUCKET"
+        rc anonymous set private "store/$$BUCKET"
+        cat >/tmp/policy.json <<POLICY
+        {
+          "Version": "2012-10-17",
+          "Statement": [
+            {"Effect":"Allow","Action":["s3:ListBucket"],"Resource":["arn:aws:s3:::$$BUCKET"]},
+            {"Effect":"Allow","Action":["s3:GetObject","s3:PutObject","s3:DeleteObject"],"Resource":["arn:aws:s3:::$$BUCKET/*"]}
+          ]
+        }
+        POLICY
+        rc admin policy create store/ jarvis-storage /tmp/policy.json
+        rc admin user add store/ "$$ACCESS_KEY" "$$SECRET_KEY" >/dev/null
+        rc admin policy attach store/ jarvis-storage --user "$$ACCESS_KEY"
+        echo "Private RustFS bucket and BE access configured"
+    environment:
+      RUSTFS_ACCESS_KEY: *storage_root
+      RUSTFS_SECRET_KEY: *storage_root_secret
+      ENDPOINT: *storage_endpoint
+      BUCKET: *storage_bucket
+      ACCESS_KEY: *storage_access
+      SECRET_KEY: *storage_secret
   mongo:
-    networks: [default, jibre_db, librechat_data, slack_db, jabber_db, mattermost_db]
+    networks: [default, jibre_db, librechat_data, slack_db, jabber_db, mattermost_db, mcp_db]
     image: mongo:8
     command: [mongod, --replSet, rs0, --bind_ip_all]
     volumes: [mongo:/data/db]
@@ -45,6 +109,10 @@ services:
     environment:
       discovery.type: single-node
       xpack.security.enabled: "false"
+      # Bound the free space required on large shared Docker Desktop disks.
+      cluster.routing.allocation.disk.watermark.low.max_headroom: 30gb
+      cluster.routing.allocation.disk.watermark.high.max_headroom: 25gb
+      cluster.routing.allocation.disk.watermark.flood_stage.max_headroom: 20gb
       ES_JAVA_OPTS: -Xms512m -Xmx512m
     volumes: [elastic:/usr/share/elasticsearch/data]
   redis:
@@ -73,33 +141,54 @@ services:
       PYTHONDONTWRITEBYTECODE: "1"
       JWT_SECRET: &chat_access_secret ${JWT_SECRET}-${CHAT_DB:?Run local/start.sh}
       MONGO_URI: &libre_mongo mongodb://mongo:27017/${CHAT_DB:?Run local/start.sh}?replicaSet=rs0
-      JIBRE_TOKEN: ${JIBRE_TOKEN:?Run local/start.sh}
   be:
-    <<: *backend
+    <<: *record_writer
     build:
       context: ./be
       target: development
       additional_contexts:
         common: ./common
-    networks: [default, slack_service, mattermost_service, jabber_service, jibre_service, librechat_native]
+        alfred_connector: ./connector/alfred
+    volumes:
+      - ./be/jarvis:/app/jarvis:ro
+      - ./common/src:/app/common-src:ro
+      - ./connector/alfred:/app/alfred_connector:ro
+    networks: [default, slack_service, mattermost_service, jabber_service, jibre_service, librechat_native, mcp_tools, private_storage]
     environment:
-      <<: [*settings, *chat_transport]
+      <<: [*writer_settings, *chat_transport]
+      CONNECTOR_CREDENTIAL_KEYS: '${CONNECTOR_CREDENTIAL_KEYS:-}'
       OIDC_ADMIN_GROUP: ${OIDC_ADMIN_GROUP:?Set the exact administrator group via local/start.sh}
       OIDC_ISSUER: ${JARVIS_ISSUER:?Run local/start.sh}
       OIDC_CLIENT_ID: ${JARVIS_CLIENT:?Run local/start.sh}
       OIDC_CLIENT_SECRET: ${JARVIS_SECRET:?Run local/start.sh}
-      JARVIS_MCP_TOKEN: ${JARVIS_MCP_TOKEN}
       LITELLM_URL: ${LITELLM_URL:-}
       LITELLM_MASTER_KEY: ${LITELLM_MASTER_KEY:-}
-      WORKER_TOKENS: '{"slack":"${SLACK_WORKER_TOKEN}","mattermost":"${MATTERMOST_WORKER_TOKEN}"}'
-      JABBER_MCP_URL: http://jabber:8000/mcp
-      JABBER_MCP_TOKEN: ${JABBER_MCP_TOKEN:?Run local/start.sh}
-      JABBER_CONFIG_TOKEN: ${JABBER_CONFIG_TOKEN:?Run local/start.sh}
+      JABBER_URL: http://jabber:8000
+  mcp:
+    build:
+      context: ./mcp
+    image: jarvis-mcp:local
+    working_dir: /source
+    entrypoint: [python, -B, /reload.py]
+    command: [uvicorn, service:app, --host, 0.0.0.0, --port, "8000", --no-access-log, --no-proxy-headers]
+    volumes:
+      - ./local/reload.py:/reload.py:ro
+      - ./mcp:/source:ro
+    restart: on-failure:5
+    networks: [mcp_chat, mcp_tools, mcp_db]
+    depends_on:
+      mongo-init: {condition: service_completed_successfully}
+      be: {condition: service_started}
+    environment:
+      MONGO_URL: *jarvis_mongo
+      ORG_ID: *jarvis_org
+      JARVIS_URL: http://be:8002
+      LIBRECHAT_URL: *chat_url
   indexer:
-    <<: *backend
+    <<: *record_writer
     command: [python, -m, jarvis, indexer]
   scraper:
-    <<: *backend
+    <<: *record_writer
     command: [python, -m, jarvis, scraper]
   fe:
     image: jarvis-fe:local
@@ -111,7 +200,9 @@ services:
     volumes:
       - ./fe/src:/app/src:ro
       - ./fe/index.html:/app/index.html:ro
-      - ./fe/public:/app/public:ro
+      - ./fe/vite.config.ts:/app/vite.config.ts:ro
+      - ./fe/public/branding:/app/public/branding:ro
+      - ./dist:/app/public/static:ro
   gateway:
     labels:
       jarvis.local.config: ${JARVIS_GATEWAY_REVISION:-default}
@@ -129,13 +220,14 @@ services:
       - ./local/gateway-reload.sh:/docker-entrypoint.d/40-reload.sh:ro
       - ./local/default.conf:/etc/nginx/templates/default.conf.template:ro
   librechat:
-    networks: [librechat_native, librechat_web, librechat_data]
+    networks: [librechat_native, librechat_web, librechat_data, mcp_chat]
     restart: on-failure:5
     image: registry.librechat.ai/librechat-ai/librechat:v0.8.9
     depends_on:
       mongo-init: {condition: service_completed_successfully}
       redis: {condition: service_started}
       gateway: {condition: service_started}
+      mcp: {condition: service_started}
     environment:
       HOST: 0.0.0.0
       APP_TITLE: "${CHAT_SITE_TITLE:-Chat | Management}"
@@ -146,7 +238,6 @@ services:
       USE_REDIS_STREAMS: "true"
       DOMAIN_CLIENT: http://${JARVIS_BROWSER_HOST:?Run local/start.sh}:8080/chat
       DOMAIN_SERVER: http://${JARVIS_BROWSER_HOST:?Run local/start.sh}:8080/chat
-      JARVIS_MCP_TOKEN: ${JARVIS_MCP_TOKEN}
       OPENID_ISSUER: ${JARVIS_ISSUER:?Run local/start.sh}
       OPENID_CLIENT_ID: ${JARVIS_CLIENT:?Run local/start.sh}
       OPENID_CLIENT_SECRET: ${JARVIS_SECRET:?Run local/start.sh}
@@ -178,20 +269,30 @@ services:
     environment:
       <<: [*settings, *chat_transport]
       LIBRECHAT_MONGO_URL: *libre_mongo
-      LIBRECHAT_MODEL: ${LIBRECHAT_MODEL:-gpt-4o-mini}
-      LIBRECHAT_ENDPOINT: LiteLLM
+  email:
+    profiles: [email]
+    build:
+      context: .
+      dockerfile: connector/email/Dockerfile
+    image: jarvis-email:local
+    networks: [email_service, email_db]
+    depends_on: [be]
+    restart: on-failure:5
+    environment:
+      <<: *connector_transport
+      CREDENTIAL_KEY: ${EMAIL_CREDENTIAL_KEY:-}
   slack:
     profiles: [slack]
     build:
       context: .
-      dockerfile: slack/Dockerfile
+      dockerfile: connector/slack/Dockerfile
     image: jarvis-slack:local
     working_dir: /source
     entrypoint: [python, -B, /reload.py]
     command: [python, -Bu, connector.py]
     volumes:
       - ./local/reload.py:/reload.py:ro
-      - ./slack:/source:ro
+      - ./connector/slack:/source:ro
       - ./common/src:/shared:ro
     networks: [slack_service, slack_db]
     scale: 1
@@ -203,19 +304,19 @@ services:
       PYTHONDONTWRITEBYTECODE: "1"
       <<: *connector_transport
       REQUIRE_OPT_IN_CHANNELS: '${SLACK_REQUIRE_OPT_IN_CHANNELS:-[]}'
-      JARVIS_WORKER_TOKEN: ${SLACK_WORKER_TOKEN}
+      CREDENTIAL_KEY: ${SLACK_CREDENTIAL_KEY:-}
   jabber:
     profiles: [jabber]
     build:
       context: .
-      dockerfile: jabber/Dockerfile
+      dockerfile: connector/jabber/Dockerfile
     image: jarvis-jabber:local
     working_dir: /source
     entrypoint: [python, -B, /reload.py]
     command: [python, -Bu, connector.py]
     volumes:
       - ./local/reload.py:/reload.py:ro
-      - ./jabber:/source:ro
+      - ./connector/jabber:/source:ro
       - ./common/src:/shared:ro
     networks: [jabber_service, jabber_db]
     scale: 1
@@ -227,20 +328,19 @@ services:
       PYTHONDONTWRITEBYTECODE: "1"
       <<: *connector_transport
       REQUIRE_OPT_IN_CHANNELS: '${JABBER_REQUIRE_OPT_IN_CHANNELS:-[]}'
-      JABBER_MCP_TOKEN: ${JABBER_MCP_TOKEN:?Run local/start.sh}
-      JABBER_CONFIG_TOKEN: ${JABBER_CONFIG_TOKEN:?Run local/start.sh}
+      CREDENTIAL_KEY: ${JABBER_CREDENTIAL_KEY:-}
   teams:
     profiles: [teams]
     build:
       context: .
-      dockerfile: teams/Dockerfile
+      dockerfile: connector/teams/Dockerfile
     image: jarvis-teams:local
     working_dir: /source
     entrypoint: [python, -B, /reload.py]
     command: [python, -Bu, connector.py]
     volumes:
       - ./local/reload.py:/reload.py:ro
-      - ./teams:/source:ro
+      - ./connector/teams:/source:ro
       - ./common/src:/shared:ro
     networks: [teams_service, teams_db]
     scale: 1
@@ -252,20 +352,43 @@ services:
       PYTHONDONTWRITEBYTECODE: "1"
       <<: *connector_transport
       REQUIRE_OPT_IN_CHANNELS: '${TEAMS_REQUIRE_OPT_IN_CHANNELS:-[]}'
-      TEAMS_MCP_TOKEN: ${TEAMS_MCP_TOKEN:-}
-      TEAMS_CONFIG_TOKEN: ${TEAMS_CONFIG_TOKEN:-}
+      CREDENTIAL_KEY: ${TEAMS_CREDENTIAL_KEY:-}
+  telegram:
+    profiles: [telegram]
+    build:
+      context: .
+      dockerfile: connector/telegram/Dockerfile
+    image: jarvis-telegram:local
+    working_dir: /source
+    entrypoint: [python, -B, /reload.py]
+    command: [python, -Bu, connector.py]
+    volumes:
+      - ./local/reload.py:/reload.py:ro
+      - ./connector/telegram:/source:ro
+      - ./common/src:/shared:ro
+    networks: [telegram_service, telegram_db]
+    scale: 1
+    stop_grace_period: 30s
+    depends_on: [be]
+    restart: on-failure:5
+    environment:
+      PYTHONPATH: /shared
+      PYTHONDONTWRITEBYTECODE: "1"
+      <<: *connector_transport
+      REQUIRE_OPT_IN_CHANNELS: '${TELEGRAM_REQUIRE_OPT_IN_CHANNELS:-[]}'
+      CREDENTIAL_KEY: ${TELEGRAM_CREDENTIAL_KEY:-}
   mattermost:
     profiles: [mattermost]
     build:
       context: .
-      dockerfile: mattermost/Dockerfile
+      dockerfile: connector/mattermost/Dockerfile
     image: jarvis-mattermost:local
     working_dir: /source
     entrypoint: [python, -B, /reload.py]
     command: [python, -Bu, worker.py]
     volumes:
       - ./local/reload.py:/reload.py:ro
-      - ./mattermost:/source:ro
+      - ./connector/mattermost:/source:ro
       - ./common/src:/shared:ro
     networks: [mattermost_service, mattermost_db]
     scale: 1
@@ -277,17 +400,23 @@ services:
       PYTHONDONTWRITEBYTECODE: "1"
       <<: *connector_transport
       REQUIRE_OPT_IN_CHANNELS: '${MATTERMOST_REQUIRE_OPT_IN_CHANNELS:-["town-square","off-topic"]}'
-      JARVIS_WORKER_TOKEN: ${MATTERMOST_WORKER_TOKEN}
-      ORG_ID: "default"
+      CREDENTIAL_KEY: ${MATTERMOST_CREDENTIAL_KEY:-}
+      ORG_ID: *jarvis_org
       MONGODB_URI: *jarvis_mongo
       MONGODB_DATABASE: jarvis
       MATTERMOST_ACTION_URL: ${MATTERMOST_ACTION_URL:-http://mattermost:8080/api/mattermost/action}
 networks:
+  private_storage: {internal: true}
+  mcp_chat: {internal: true}
+  mcp_tools: {internal: true}
+  mcp_db: {internal: true}
   librechat_native: {internal: true}
   librechat_data: {internal: true}
   librechat_web: {}
   jibre_service: {internal: true}
   jibre_db: {internal: true}
+  email_service: {}
+  email_db: {internal: true}
   slack_service: {}
   slack_db: {internal: true}
   mattermost_service: {}
@@ -296,7 +425,10 @@ networks:
   jabber_db: {internal: true}
   teams_service: {}
   teams_db: {internal: true}
+  telegram_service: {}
+  telegram_db: {internal: true}
 volumes:
+  rustfs:
   mongo:
   elastic:
   redis:

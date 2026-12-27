@@ -4,6 +4,65 @@ Run `./local/start.sh` from the project root on macOS with Docker Desktop runnin
 The script uses Bash, Python 3 and OpenSSL. Select **Jarvis Docker** in PyCharm
 for the same launch. The release script publishes artifacts and is unrelated.
 
+## Source record retention
+
+Newly stored source records expire after 90 days by default. To change the
+period, set `JARVIS_RECORD_RETENTION_DAYS` to a positive integer when launching,
+for example `JARVIS_RECORD_RETENTION_DAYS=30 ./local/start.sh`. Compose passes
+the same value to the BE API, indexer, scraper and onboarding worker.
+
+Retention starts when Jarvis stores an import, regardless of its source date.
+BE keeps the original under the internal `imports-v2/` prefix in the private
+RustFS bucket. The Elasticsearch index `jarvis-imports-v2` holds the
+searchable content, source identity, owner grants,
+object key, storage time and the same expiry instant. The BE indexer reconciles
+the two stores and removes expired originals and index entries together.
+MongoDB keeps operational state such as grants and collector checkpoints.
+This configuration leaves legacy data untouched.
+
+Changing the period affects new imports only. Personal files, Morning Brief
+tasks and checkpoints use a separate durable workspace in the same bucket.
+Compose sets no bucket lifecycle expiry.
+
+## Private storage
+
+Jarvis MCP lets each user work with private files. BE enforces the owner’s
+path boundary. LibreChat and MCP have no storage credentials or direct
+route to RustFS.
+
+The launcher generates separate random passwords for RustFS and the BE
+account in `local/.state/keys` (`LOCAL_RUSTFS_ROOT_SECRET` and
+`LOCAL_RUSTFS_BE_SECRET`). Keep that file private and retain it alongside
+the `jarvis_rustfs` named volume. The volume holds both objects and IAM
+state. RustFS has no published ports and the console is disabled.
+
+`rustfs-init` creates or reuses the private bucket, removes anonymous access
+and configures the dedicated account. It exits successfully
+when provisioning is complete. Only RustFS and its initializer receive the
+root password. The BE API, indexer and scraper share the application settings
+below and wait for successful provisioning. Onboarding has no RustFS credentials
+or route to the private storage network.
+
+All three writers retain the default Compose network for Elasticsearch
+(`http://elastic:9200`) and outbound access. The bundled Elasticsearch and
+RustFS endpoints use internal HTTP and require no additional CA certificate.
+The BE image retains its normal trust store for outbound HTTPS.
+
+The single local Elasticsearch node shares disk space with other applications.
+Compose caps the free space required by the low, high and flood-stage disk
+watermarks at 30, 25 and 20 GiB respectively. The default percentage thresholds
+still apply when they require less space. If new imports cannot be searched
+and Elasticsearch logs a high watermark warning, check the disk backing its
+data mount. A single node has nowhere else to allocate shards.
+
+| Environment variable | Local value |
+| --- | --- |
+| `JARVIS_S3_ENDPOINT` | `http://rustfs:9000` on the internal storage network |
+| `JARVIS_S3_REGION` | `us-east-1` |
+| `JARVIS_S3_BUCKET` | `jarvis-private` |
+| `JARVIS_S3_ACCESS_KEY` | `jarvis-be`, limited to listing the bucket and reading, writing and deleting its objects |
+| `JARVIS_S3_SECRET_KEY` | Generated BE password |
+
 ## Shared sign-in
 
 Open the URLs printed by the launcher. Jarvis uses `/` and Chat uses `/chat/`.
@@ -79,13 +138,13 @@ onboarding. GS can find members of configured groups before they sign in.
 
 ## Choose which connectors are available
 
-The launcher starts Slack, Cisco Jabber, Mattermost and Microsoft Teams by
+The launcher starts Slack, Cisco Jabber, Mattermost, Microsoft Teams and Telegram by
 default. Each is available under **Overview → Connectors → Add**. Choose
-a platform and complete its setup before enabling the service. A running
+a platform and save its settings to start sending and receiving. A running
 connector has no platform credentials until an administrator supplies them.
 
-To run a subset, set `CONNECTORS_ENABLED` to a JSON array of platform IDs
-(`slack`, `jabber`, `mattermost`, `teams`). Use `[]` to disable all four.
+To choose the active profiles, set `CONNECTORS_ENABLED` to a JSON array of IDs
+(`slack`, `jabber`, `mattermost`, `teams`, `telegram`, `email`). Use `[]` to disable all connectors.
 
 The launcher derives Compose profiles and the backend catalog from that list.
 Use a full launch after changing it so the API is recreated and deselected
@@ -94,12 +153,79 @@ separate from its connector and remains available for browser setup.
 In **Overview → Connectors**, choose **Add** to configure an available
 platform. Enabling a worker creates no connection and grants no credentials.
 
+### Optional email worker
+
+Email is off by default. To add it while keeping the five messaging
+connectors, run the full launcher with this selection.
+
+```bash
+CONNECTORS_ENABLED='["slack","jabber","mattermost","teams","telegram","email"]' ./local/start.sh
+```
+
+The launcher includes `compose.email.yaml` only when selected. It connects
+BE to `email_service` and MongoDB to `email_db`. Email uses the same private
+worker and credential lookup paths as the messaging connectors. To disable
+email, remove `email` from the list and run the full launcher again.
+
+### Telegram connector
+
+When Telegram is selected, the launcher includes `compose.telegram.yaml`.
+For a custom trust bundle, set `TELEGRAM_CA_FILE` to an absolute path to a
+readable PEM file. Compose mounts it read-only and sets `JARVIS_CA_FILE`.
+
+In **Overview → Connectors**, add a Telegram configuration for each bot.
+Enter the bot token there. The connector long-polls `api.telegram.org` and
+needs no public webhook. It ignores group updates.
+
+Configure a **Default** cohort for walk-ins. Anyone can send the bot a
+private `/start` or ordinary message without a domain account, email or
+sign-in. The enrollment message triggers the welcome only. Send another
+message to start a conversation. Without Default, each new walk-in attempt
+receives the configured error or its fallback. After adding Default, the
+user sends a new message to enroll.
+
+Jarvis recognizes the same verified numeric Telegram user ID across bots
+within an organization. Authorization, conversations and delivery stay
+separate for each bot and configuration.
+
+In the skill’s **Allowed groups** table, choose a mode for each group,
+including **Default**.
+
+- **Available to pull** gives users access without mentioning the skill in the welcome.
+- **Show as option** offers the skill in the welcome and requires a message.
+  Only this mode lets you edit the message. Switching modes preserves the text.
+- **Auto-push skill** adds a missing skill to the user’s native LibreChat
+  skills without mentioning it in the welcome. It skips an existing skill
+  with the same native name, including one the user has edited.
+
+**Show as option** and **Auto-push skill** on Default apply at onboarding
+to everyone, including directory users. Default uses its cohort priority
+or comes last if no Default cohort exists. For each skill, the lowest
+numeric priority wins across eligible rows. A winning **Available to pull**
+row suppresses the offer or push. Directory groups without a configured
+cohort do not participate. Equal priorities have no defined winner.
+
+Users retain access to skills offered to them. A Default pull row alone
+does not extend access to everyone. It applies to eligible Default walk-ins
+with a configured Default cohort. Removing a row leaves existing personal
+LibreChat skills intact. Skill settings do not change enrollment, LDAP membership
+or access to other groups’ skills, agents or templates.
+
+**Optional account linking.** Even after standalone enrollment, you can
+sign in to Jarvis and choose **My Connections → Link Accounts**. Open the
+one-time link in your own Telegram account and press **Start**. Return to
+**My Connections** and compare the numeric Telegram ID with the one in
+your private bot chat. If they match, enter the bot’s eight-digit code
+on that signed-in page, check the ownership box and select **Confirm link**.
+Keep the link and code private. Opening the link alone grants no domain
+access. Linking applies to future DMs only. Earlier history and credentials
+stay separate, and an existing domain link cannot be reassigned.
+
 ### Microsoft Teams connector
 
 The launcher includes `compose.teams.yaml`
 only when Teams is selected. Set `TEAMS_CA_FILE` to an absolute path to a
-public PEM bundle to mount it read-only as `JARVIS_CA_FILE`. The launcher
-generates separate configuration and MCP tokens in `local/.state/keys`.
+public PEM bundle to mount it read-only as `JARVIS_CA_FILE`.
 
 In **Overview → Connectors**, open Teams, enter the dedicated username and
 password, and select the Teams Web region. The default is `emea`. The other
@@ -203,6 +329,13 @@ to use that issuer with local LDAP fixtures on localhost.
 
 ## Resource library
 
+Open **Resources** to see your native LibreChat skills. Jarvis matches
+each skill by its native name and compares its checksum with the published
+version. Pull a missing skill to add it to your LibreChat account. When
+checksums differ, review your edits before choosing **Pull** to replace the
+personal version. Automatic onboarding leaves it unchanged. Agents and
+prompt templates keep their existing copy process.
+
 Use a trusted OIDC provider that returns the current membership array under `groups` and
 matching `sub` at its UserInfo endpoint. Compose requests the groups scope from custom issuers by default. Rerun the launcher
 and sign in again so the new session has the required authorization.
@@ -216,7 +349,10 @@ Run `./local/start.sh` once after switching to the development image. The
 launcher builds the BE development target before starting the stack. The API,
 indexer, scraper and onboarding worker share `jarvis-be:development`, separate
 from the old `jarvis-be:local` image. Each mounts `be/jarvis` and `common/src`
-read-only. The development entrypoint reloads each role on source changes.
+read-only. The API alone also mounts `connector/alfred` read-only at
+`/app/alfred_connector`. Its build uses the same directory as the
+`alfred_connector` additional context. The development entrypoint reloads
+each role on source changes.
 Rerun the launcher after changing dependencies or the Dockerfile.
 
 Published images use the production target with code copied into the image.
@@ -234,20 +370,24 @@ be normal even when the group catalog contains entries.
 ## Frontend live reload
 
 Local Compose builds the FE development target. Vite watches the read-only
-mounts for `fe/src`, `fe/index.html` and `fe/public`. Open the usual gateway
+mounts for `fe/src`, `fe/index.html`, `fe/vite.config.ts` and `fe/public/branding`.
+Compose mounts the repository’s `dist/` read-only at `/app/public/static`
+for downloads under `/static/`. Treat everything in `dist/` as public.
+Open the usual gateway
 on port 8080. nginx forwards the `/__vite_hmr` WebSocket on the same origin.
 The FE has no published host port. Site branding overrides mount under
-`/app/public/branding`. Rebuild the FE image after dependency or Vite config
-changes. The production image continues to serve the built assets with nginx.
+`/app/public/branding`. Rebuild the FE image after dependency changes.
+The production image continues to serve the built assets with nginx.
 
-## Connector, Jibre and customization reload
+## Connector, Jibre, MCP and customization reload
 
-The launcher uses the same images for the enabled connectors and Jibre as
-before. Compose mounts each service directory at `/source` and `common/src`
-at `/shared`, both read-only. A Python supervisor polls Python files every
-750 ms and stops the old process before starting its replacement. This also
-applies to Slack, Teams and Jabber when enabled. Allow active deliveries to finish
-before editing a worker.
+Compose mounts each enabled messaging connector’s `connector/<platform>/` directory
+or Jibre’s `jibre/` directory at `/source` and `common/src` at `/shared`,
+both read-only. The MCP service mounts only its own `mcp/` source at
+`/source` and the same reload script. A Python supervisor polls Python files every
+750 ms and stops the old process before starting its replacement. Allow active deliveries to finish
+before editing a worker. The optional email worker uses its image entrypoint
+and has no source mount. Relaunch to rebuild it after source changes.
 
 The gateway watches `local/default.conf` and rerenders nginx configuration
 on edits. The launcher renders `local/librechat.yaml` with the model and
@@ -257,20 +397,38 @@ command. Relaunch after changing the Chat template, dependencies, launcher,
 supervisor or environment. Mock services and upstream data stores have no
 source watchers.
 
+## Scheduled Chats
+
+In Chat, open Scheduled Chats and choose a saved agent you can access.
+The local LibreChat template enables both use and creation under
+`interface.schedules`. LibreChat runs the schedules itself. The launcher
+does not create a schedule or change individual user accounts.
+
 ## Internal service URLs
 
 Compose sets the browser origin separately from the service URLs that Docker
-containers use. All four connectors inherit `JARVIS_URL` and `MONGO_URL` from
+containers use. All six connectors inherit `JARVIS_URL` and `MONGO_URL` from
 `x-connector-transport`. The API and onboarding worker inherit the private
 Jibre endpoint, internal Chat endpoint and public Chat URL from
-`x-chat-transport`. Only the API needs
-the Jabber and Teams MCP endpoints.
+`x-chat-transport`. BE uses `JABBER_URL=http://jabber:8000`,
+`TEAMS_URL=http://teams:8000` and `TELEGRAM_URL=http://telegram:8000` for
+private service-account delivery. It posts JSON to `/message` or
+`/onboarding` with the exact configuration in `X-Jarvis-Config-Id`.
+Success means submission was accepted. Do not retry an unconfirmed send.
 
-Compose builds Slack, Jabber, Teams and Mattermost from the repository root so each
-image can install `common/`. Each connector has a private network to MongoDB.
-The backend supplies policy and a credential ID. The connector reads that ID
-from `jarvis.connector_credentials` and opens the encrypted service credential
-using its own configuration bearer. Keep the backend encryption key private.
+Compose builds [Slack](../connector/slack/README.md),
+[Jabber](../connector/jabber/README.md), [Teams](../connector/teams/README.md),
+[Telegram](../connector/telegram/README.md),
+[Mattermost](../connector/mattermost/README.md) and [Email](../connector/email/README.md)
+from the repository root so each image can install `common/`.
+
+The launcher generates an independent 32-byte random key for each enabled
+platform and reuses it from `local/.state/keys` on subsequent launches.
+BE gets the enabled platform keys as a JSON object in `CONNECTOR_CREDENTIAL_KEYS`.
+Each connector receives only its own `CREDENTIAL_KEY` and uses it to decrypt
+records from `jarvis.connector_credentials` over its MongoDB network. These
+keys protect stored credentials and never travel in HTTP headers. Keep the
+key file private. Connectors do not receive the backend encryption key.
 
 The local replica set runs without database authentication. Network isolation
 does not enforce collection permissions. Use only disposable local data here.
@@ -279,7 +437,23 @@ on `jarvis.connector_credentials`.
 
 The API and onboarding worker reach stock LibreChat directly through
 `LIBRECHAT_INTERNAL_URL=http://librechat:3080` on the private
-`librechat_native` network. The API also uses this endpoint for skills.
+`librechat_native` network. Both use the owner’s bearer for native skill
+requests to `/api/skills`. LibreChat checks the owner’s skill permissions.
+
+The launcher builds `jarvis-mcp:local` from `mcp/`. LibreChat calls the
+single `jarvis` server at `http://mcp:8000/api/mcp` over `mcp_chat`.
+Onboarding supplies each user’s `JARVIS_USER_KEY` through LibreChat’s
+native plugin settings. LibreChat sends it as a bearer on each request.
+Leave the placeholder in the template. No personal key belongs in Compose.
+
+MCP looks up the active credential digest in `jarvis.mcp_credentials` over
+`mcp_db`. For a deployment with database authentication, grant MCP only
+`find` on that collection. The local replica set has no database access
+controls. MCP forwards the verified identity and personal bearer over
+`mcp_tools` to `http://be:8002/internal/tools` for an independent owner and
+permission check. Both services use the same organization and Chat URL.
+All three MCP networks are internal. Neither the MCP endpoint nor its
+`GET /health` route is published through nginx or a host port.
 
 Set the scheme directly in each endpoint URL. HTTP needs no separate
 permission. HTTPS verifies the server certificate. HTTP sends credentials
@@ -290,9 +464,10 @@ and browser restrictions can still apply.
 
 1. Use the bundled LDAP directory or configure a shared external OIDC
    provider for Jarvis and Chat.
-2. In **Overview → Connectors** connect any combination of Cisco Jabber, Slack, Teams and
-   Mattermost. Configure a dedicated Jarvis account for each. Leave
-   receiving disabled until the identity source and monitored group are ready.
+2. In **Overview → Connectors** connect any combination of Cisco Jabber, Slack, Teams,
+   Telegram and Mattermost. Configure a dedicated account for each. Saving
+   activates the connection. For [Telegram](#telegram-connector), configure
+   Default for private walk-ins.
    For Slack, grant `users:read` and `users:read.email` for account email lookup.
    For Jabber, enter the trusted XEP-0055 search service domain in the
    connector setup form. Without it, Jabber cannot verify users
@@ -300,14 +475,15 @@ and browser restrictions can still apply.
 3. Each connector resolves native senders and group members before forwarding
    inbound messages. The backend authorizes the resulting Jarvis identities.
    An editable name or message field cannot establish ownership.
-4. Enable receiving for services that should handle incoming messages.
-   Proactive onboarding uses the enabled dedicated accounts independently.
-   Each connector looks up the recipient and opens a direct channel if needed.
+4. Proactive onboarding uses the configured accounts independently.
+   Telegram users initiate the private chat with the bot. Other connectors
+   look up the recipient and open a direct channel if needed.
    Missing or ambiguous matches stop delivery to that recipient.
 
 | Integration | Instance | Sender | Direct channel |
 | --- | --- | --- | --- |
 | Cisco Jabber | Lowercase XMPP hostname | Bare JID | Bare peer JID scoped to the service account |
+| Telegram | Bot ID | Verified numeric Telegram user ID | Private chat ID |
 | Slack | Workspace ID | Slack user ID | DM conversation ID |
 | Mattermost | Verified site URL including path prefix | Mattermost user ID | Direct channel ID |
 
@@ -336,6 +512,7 @@ strings. Compose passes each list to its connector as `REQUIRE_OPT_IN_CHANNELS`.
 | `MATTERMOST_REQUIRE_OPT_IN_CHANNELS` | Channel name | `["town-square","off-topic"]` |
 | `SLACK_REQUIRE_OPT_IN_CHANNELS` | Slack conversation ID | `[]` |
 | `JABBER_REQUIRE_OPT_IN_CHANNELS` | Bare room JID | `[]` |
+| `TELEGRAM_REQUIRE_OPT_IN_CHANNELS` | Unused for private chats | `[]` |
 | `TEAMS_REQUIRE_OPT_IN_CHANNELS` | Teams group chat ID | `[]` |
 
 Matching groups start inactive at discovery, even under opt-out. The
@@ -354,12 +531,22 @@ is available. Cisco archive recovery requires Message Archive Management on
 the Jarvis account. Without it, messages during a disconnect may be unavailable.
 This recovery never opens a personal Cisco session.
 
-**Docker networking.** Compose sets `JARVIS_URL=http://be:8000` for all four
-connectors. Each calls BE directly on its own service network using its own
-credentials. BE has no published host port. nginx denies browser requests to
-`/api/v1/internal/` and `/api/v1/workers/`. The internal Jabber and Teams MCP endpoints accept
-authorized outbound requests from the backend. Teams uses `http://teams:8000/mcp`
-without publishing port 8000 to the host.
+**Docker networking.** Connectors call `JARVIS_URL=http://be:8000` directly.
+This listener serves only `/api/v1/internal/*` and `/api/v1/workers/*`.
+nginx routes public API requests, including `/api/health`, to `be:8001` and
+blocks the two private prefixes and `/api/mcp`. No BE port is published.
+The bundled Graph scraper ingests in process. External producers still
+authenticate. Use trusted containers only, since internal Jarvis calls
+have no service bearer check.
+
+For personal sends, BE posts only `user_id`, `config_id`, `channel` and
+`text` to `http://<platform>:8091/send`. This port has no host mapping or
+nginx route. A supported connector sends the first three fields to
+`POST /api/v1/workers/{platform}/personal`. BE checks current ownership,
+binding and permission and returns only a credential ID. The connector
+checks the encrypted MongoDB record’s 60-second expiry, matching identifiers,
+channel and send permission before sending. Unsupported connectors return
+HTTP 501. There is no service-account fallback.
 
 ### Mattermost onboarding buttons
 
@@ -417,7 +604,7 @@ Set these in the launch environment before starting Jarvis Docker.
 | Variable | Purpose |
 | --- | --- |
 | `LITELLM_BASE_URL` | Trusted HTTP or HTTPS OpenAI-compatible inference base reachable from Chat, including any required path such as `/v1`. Defaults to `LITELLM_URL` when set. The local environment defaults to the bundled proxy. Without it, the reserved `https://litellm.invalid/v1` placeholder leaves inference unavailable. |
-| `LIBRECHAT_MODEL` | Approved model alias available to each owner. Defaults to `gpt-4o-mini`. |
+| `LIBRECHAT_MODEL` | Approved model alias for Chat, API agent creation and onboarding. All three use the `LiteLLM` endpoint. Defaults to `gpt-4o-mini`. |
 | `LITELLM_URL` and `LITELLM_MASTER_KEY` | Optional backend provisioning base and secret for generating missing personal keys. The backend appends `/key/generate`. |
 
 To supply your own personal key, use Jarvis Settings. The backend calls the native LibreChat
@@ -430,15 +617,15 @@ A synced credential alone does not prove that LiteLLM will accept the model.
 
 Jarvis authorizes each operation against the active owner and task. Only
 the API and onboarding worker receive `JIBRE_URL=http://jibre:8000`.
-They authenticate with the launcher-generated `JIBRE_TOKEN` over the
-internal `jibre_service` network. Port 8000 is private.
+They reach Jibre over the internal `jibre_service` network. Jibre port 8000
+is private and requires no service bearer.
 
 Jibre exposes only `POST /v1/token`. The request body contains only
 `email`. Jibre looks up the account through `MONGO_URI` on `jibre_db`
 and returns `access_token` (a native LibreChat JWT), `expires_in` (60)
 and `owner_id`. The caller checks that `owner_id` matches the expected
-owner before sending the bearer directly to LibreChat’s native key or
-chat API. The token is reusable until it expires exactly 60 seconds after
+owner before sending the bearer directly to LibreChat’s native key, skill
+or chat API. The token is reusable until it expires exactly 60 seconds after
 issuance. Jibre stores no grants and has no HTTP connection to Chat.
 
 Jibre and Chat share the same
@@ -448,8 +635,26 @@ key and IV. The gateway forwards Chat traffic to port 3080.
 
 ## Personal history imports
 
-For personal exports, create an Alfred upload
-token under Connections. See [the independent local importer](../../alfred/apps/alfred-jabber/README.md).
+When installers are available, download the appropriate [Alfred desktop client](../alfred/README.md)
+from the frontend. Place the installers in the repository’s `dist/alfred/`
+directory using the filenames below. The local launcher creates `dist/`
+if missing. It does not create installers.
+
+| Platform | Download path |
+| --- | --- |
+| Windows | `/static/alfred/Alfred-Setup.exe` |
+| macOS | `/static/alfred/Alfred.dmg` |
+| Linux | `/static/alfred/alfred-linux` |
+
+The gateway forwards `/static/alfred/` to the frontend and `/api/alfred/`
+to the backend. Alfred initiates an authenticated WebSocket at
+`/api/alfred/ws` for reverse MCP requests to its local proxy. The gateway
+forwards the upgrade to `be:8001` and allows an hour between reads.
+The Alfred connector runs inside the API, with no separate connector
+service. When the browser opens `/?alfred_state=…`, the gateway serves the
+frontend root without forwarding the query or logging the state. The
+browser retains the state for sign-in.
+
 No personal Cisco session is opened. Only user-selected exports are imported.
 The standalone Alfred uploader requires an HTTPS deployment.
 Use disposable transcripts only. Mattermost imports use the site saved by the administrator.

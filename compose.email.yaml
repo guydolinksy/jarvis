@@ -1,0 +1,6 @@
+# Attach infrastructure to the Email networks only when opted in.
+services:
+  mongo:
+    networks: [email_db]
+  be:
+    networks: [email_service]

@@ -3,6 +3,10 @@ set -eu
 cd "$(dirname "$0")/.."
 export PATH="$PATH:/usr/local/bin:/opt/homebrew/bin"
 umask 077
+if ! [[ "${JARVIS_RECORD_RETENTION_DAYS:-90}" =~ ^0*[1-9][0-9]*$ ]]; then
+  echo "Set JARVIS_RECORD_RETENTION_DAYS to a positive integer" >&2
+  exit 1
+fi
 MOCK_LDAP="${LOCAL_LDAP:-${MOCK_LDAP:-}}"
 if [[ -z "${MOCK_LDAP:-}" && -z "${OIDC_ISSUER:-}" && "${JARVIS_BROWSER_HOST:-localhost}" == localhost ]]; then
   MOCK_LDAP=true
@@ -33,6 +37,7 @@ export CHAT_ISSUER="${OIDC_ISSUER:-https://localhost:8443/mock/dex}"
 CHAT_DB=$(python3 local/oidc.py)
 export CHAT_DB
 mkdir -p local/.state
+(umask 022; mkdir -p dist)
 # One browser hostname for all public URLs and the nginx server name.
 export JARVIS_BROWSER_HOST="${JARVIS_BROWSER_HOST:-localhost}"
 label='[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?'
@@ -69,7 +74,7 @@ if [ ! -f local/.state/keys ]; then
     echo "CREDS_IV=$(openssl rand -hex 16)"
   } > local/.state/keys
 fi
-for k in MM_DEX_SECRET LOCAL_OIDC_SECRET CHAT_DEX_SECRET MOCK_READER_PASSWORD MOCK_USER_PASSWORD MOCK_DB_PASSWORD MOCK_LDAP_PASSWORD JIBRE_TOKEN JARVIS_MCP_TOKEN SLACK_WORKER_TOKEN JABBER_MCP_TOKEN JABBER_CONFIG_TOKEN MATTERMOST_WORKER_TOKEN; do
+for k in LOCAL_RUSTFS_ROOT_SECRET LOCAL_RUSTFS_BE_SECRET MM_DEX_SECRET LOCAL_OIDC_SECRET CHAT_DEX_SECRET MOCK_READER_PASSWORD MOCK_USER_PASSWORD MOCK_DB_PASSWORD MOCK_LDAP_PASSWORD; do
   if ! grep -q "^$k=" local/.state/keys; then
     echo "$k=$(openssl rand -hex 32)" >> local/.state/keys
   fi
@@ -101,10 +106,10 @@ fi
 sed -e "s|__JARVIS_MODEL__|$LIBRECHAT_MODEL|g" -e "s|__JARVIS_LITELLM_BASE__|$LITELLM_BASE_URL|g" local/librechat.yaml > local/.state/librechat.yaml
 chmod 644 local/.state/librechat.yaml
 files=(-f compose.yaml)
-builds=(be fe jibre)
+builds=(be fe jibre mcp)
 # One selection drives both Compose profiles and the API catalog.
 if [[ -z "${CONNECTORS_ENABLED:-}" ]]; then
-  CONNECTORS_ENABLED='["slack","jabber","mattermost","teams"]'
+  CONNECTORS_ENABLED='["slack","jabber","mattermost","teams","telegram"]'
 fi
 export CONNECTORS_ENABLED
 COMPOSE_PROFILES=$(python3 - <<'PYTHON'
@@ -114,31 +119,39 @@ try:
 except ValueError:
     names = None
 if (not isinstance(names, list) or
-        any(name not in ('slack', 'jabber', 'mattermost', 'teams') for name in names) or
+        any(name not in ('slack', 'jabber', 'mattermost', 'teams', 'telegram', 'email') for name in names) or
         len(set(names)) != len(names)):
-    raise SystemExit('CONNECTORS_ENABLED must be a JSON array of unique slack, jabber, mattermost or teams IDs')
+    raise SystemExit('CONNECTORS_ENABLED must be a JSON array of unique slack, jabber, mattermost, teams, telegram or email IDs')
 print(','.join(names))
 PYTHON
 )
 export COMPOSE_PROFILES
 disabled=()
-for platform in slack jabber mattermost teams; do
+for platform in slack jabber mattermost teams telegram email; do
   if [[ ",$COMPOSE_PROFILES," == *",$platform,"* ]]; then
     builds+=("$platform")
-    if [[ "$platform" == teams ]]; then
-      for k in TEAMS_MCP_TOKEN TEAMS_CONFIG_TOKEN; do
-        if ! grep -q "^$k=" local/.state/keys; then
-          echo "$k=$(openssl rand -hex 32)" >> local/.state/keys
-        fi
-      done
-      files+=(-f compose.teams.yaml)
-      if [[ -n "${TEAMS_CA_FILE:-}" ]]; then
-        if [[ "$TEAMS_CA_FILE" != /* || ! -f "$TEAMS_CA_FILE" || ! -r "$TEAMS_CA_FILE" ]]; then
-          echo "TEAMS_CA_FILE must be an absolute path to a readable PEM file" >&2
+    prefix=$(printf '%s' "$platform" | tr '[:lower:]' '[:upper:]')
+    key_name="${prefix}_CREDENTIAL_KEY"
+    if ! grep -q "^$key_name=" local/.state/keys; then
+      secret=$(openssl rand -hex 32)
+      printf '%s=%s\n' "$key_name" "$secret" >> local/.state/keys
+      printf -v "$key_name" '%s' "$secret"
+      unset secret
+    fi
+    export "$key_name"
+    if [[ "$platform" == email ]]; then
+      files+=(-f compose.email.yaml)
+    elif [[ "$platform" == teams || "$platform" == telegram ]]; then
+      files+=(-f "compose.$platform.yaml")
+      ca_var="${prefix}_CA_FILE"
+      ca_file="${!ca_var:-}"
+      if [[ -n "$ca_file" ]]; then
+        if [[ "$ca_file" != /* || ! -f "$ca_file" || ! -r "$ca_file" ]]; then
+          echo "$ca_var must be an absolute path to a readable PEM file" >&2
           exit 1
         fi
-        export TEAMS_CA_FILE
-        files+=(-f compose.teams-ca.yaml)
+        export "$ca_var"
+        files+=(-f "compose.$platform-ca.yaml")
       fi
     fi
   else
@@ -154,6 +167,13 @@ for platform in slack jabber mattermost teams; do
     done
   fi
 done
+CONNECTOR_CREDENTIAL_KEYS=$(python3 - <<'PYTHON'
+import json, os
+names = json.loads(os.environ['CONNECTORS_ENABLED'])
+print(json.dumps({name: os.environ[name.upper() + '_CREDENTIAL_KEY'] for name in names}))
+PYTHON
+)
+export CONNECTOR_CREDENTIAL_KEYS
 if [[ "${MOCK_LDAP:-false}" == true ]]; then
   if [[ "$JARVIS_BROWSER_HOST" != localhost ]]; then
     echo "Local LDAP requires localhost" >&2

@@ -1,5 +1,9 @@
 version: 1.3.19
 cache: true
+interface:
+  schedules:
+    use: true
+    create: true
 endpoints:
   custom:
     - name: LiteLLM
@@ -12,21 +16,16 @@ endpoints:
       modelDisplayLabel: Assistant
 mcpSettings:
   allowedDomains:
-    - gateway
+    - mcp
 mcpServers:
-  workspace:
+  jarvis:
     type: streamable-http
-    url: http://gateway:8080/api/mcp
+    url: http://mcp:8000/api/mcp
     startup: false
     headers:
-      Authorization: 'Bearer ${JARVIS_MCP_TOKEN}'
-      X-Jarvis-User: '{{LIBRECHAT_USER_ID}}'
-    serverInstructions: true
-  workspace-inbound:
-    type: streamable-http
-    url: http://gateway:8080/api/mcp/inbound
-    startup: false
-    headers:
-      Authorization: 'Bearer ${JARVIS_MCP_TOKEN}'
-      X-Jarvis-User: '{{LIBRECHAT_USER_ID}}'
+      Authorization: 'Bearer {{JARVIS_USER_KEY}}'
+    customUserVars:
+      JARVIS_USER_KEY:
+        title: Jarvis personal credential
+        description: Managed by Jarvis during onboarding.
     serverInstructions: true
