@@ -1,69 +1,61 @@
 # Alfred desktop client plan
 
-Planning baseline · 17 December 2026
+## Alfred requirements
 
-Alfred is the local desktop project alongside Jarvis. The proposed Murmur fork is based on `bashycodes/murmur` for local recording and transcription, proxy access to pluggable local MCP servers, and pluggable local scrapers. It exposes standard MCP to compatible harnesses and can submit scrape results to any ingestion service implementing the contract below.
+Implementation order and remaining decisions. The [desktop setup](alfred/README.md) and [registration API](connector/alfred/README.md) describe current behavior. API and tool names below are proposed unless identified as existing.
 
-The upstream project documents a Rust dictation core, Windows Tauri and Android apps, and on-device speech recognition. Windows is the provisional first desktop platform. Two-sided call capture and a macOS desktop shell remain unverified. Confirm the first managed OS and target call app before estimating recording work. Source retrieved 14 December 2026. [Murmur repository](https://github.com/bashycodes/murmur)
+### What the user sees
 
-## Device pairing during onboarding
+1. A completed call produces a private LibreChat conversation. Its opening message says **transcript uploaded** and identifies the call. The reply summarizes decisions, lists sourced action items and distinguishes saved tasks from suggestions. No audio leaves the computer by default.
+2. Selecting Task Management or asking in chat sets up one workday Morning Brief. Show the next run only after confirmation. The scheduled agent calls [contact_user](JARVIS-SERVER-PLAN.md#private-contact-as-jarvis) as Jarvis for each private message. Use the verified owner’s current primary unless the owner chose a private connector or channel. Send one short message per open task between counted 🌅 START and 🏁 FINISH messages.
+3. Users enable collectors and local MCP tools in Alfred, see recording status and inspect upload activity. LibreChat accesses those tools through Alfred’s local proxy only.
 
-This is the planned Alfred sign-in flow. It replaces manual token creation and MCP header setup for the user. Client implementation is deferred.
+### Desktop workflow boundary
 
-1. When Jarvis detects a new member of a monitored OIDC group, it resolves the verified user and their private onboarding channel. Jarvis generates a short, random pairing code bound to the organization and immutable OIDC identity.
-2. Jarvis sends **one private onboarding message** from the Jarvis account containing the download link for the signed Alfred installer, the pregenerated code, its expiry and instructions to enter it locally. Keep the code separate from the URL. Insert it at delivery time so it stays out of model context, LibreChat history, logs and analytics.
-3. The user installs Alfred, opens it and enters the code. Alfred sends the code and a fresh device identity to the trusted Jarvis pairing endpoint over HTTPS. The trusted Jarvis origin comes from the deployment configuration.
-4. Jarvis checks the code, expiry and current group eligibility. It atomically consumes the code and registers one device for that user. Concurrent attempts cannot register another device with the same code.
-5. Alfred saves the resulting device credential in the operating system’s secure credential store. It uses that credential to obtain separate, short-lived permissions for approved MCP connections and local collectors. Users do not copy API keys or authentication headers.
+Adding a path starts local monitoring. Snapshots stay in memory and include only file metadata. Monitoring does not upload files. Alfred Core schedules the [trusted workflows](docs/connector-workflows.md) and supplies the paired credential from the operating system's store when opening a Jarvis session. Separately, each registered collector keeps pending items and recovery state in its own queue. A disconnected device retains that queue.
 
-### Lifecycle and recovery
+The desktop initiates reverse MCP. On the server, authenticate the device and bind the owner before dispatching an upload or accepting a relay. Only a completed transcript takes the private inbound path. The installed LibreChat skill decides how to review it.
 
-Jarvis stores a verifier for each outstanding code and maintains device registrations, owner, permissions and revocation state in MongoDB. Rate-limit redemption attempts. Reject expired, reused, revoked or invalid codes. A replacement invalidates the prior unused code. An interrupted registration can be recovered through a fresh code issued to the verified user. Each additional device pairs separately.
+## Jarvis changes required
 
-Users and administrators can review and revoke individual devices in Jarvis. Check device status and current group grants before issuing or accepting access. Revocation blocks further tool calls and uploads for that device. Removing a platform grant disables its capabilities. Re-pairing requires a fresh code. Code lifetime, retry limits and credential renewal intervals remain deployment decisions.
+### 1. Review new records and update tasks before delivery
 
-## Local Jabber import
+Use Jarvis MCP `search_conversations` without a keyword to page through Elasticsearch by storage time. The private RustFS originals and their search documents share one expiry instant. Access to both depends on current grants. Use [Jarvis - Storage](skills/jarvis-storage.json) for `morning-brief/state.json`. Load the existing task list and review everything stored for the owner since the last successful checkpoint. Reconcile changes, save the revised list and checkpoint together, then send the complete current open list, including unchanged tasks. Follow the [Morning Brief review and delivery rules](JARVIS-SERVER-PLAN.md#morning-brief). This runs in Jarvis without an Alfred desktop process.
 
-The independent importer in `../alfred/apps/alfred-jabber` reads selected Cisco Jabber HTML or text exports. It requires no personal XMPP credentials, Cisco server session or access to the active client database. Preview is local. The existing standalone importer uses a manual upload token. The planned Alfred collector obtains an upload-only credential through pairing for `POST /api/v1/alfred/jabber/records`. Jarvis derives the owner from the device registration and checks current Jabber entitlement on every upload. The Jarvis service account handles its own direct messages independently.
+### 2. Synchronize local MCP configuration
 
-Keep this implementation independent of Murmur source pending permission from the upstream rights holder. Do not distribute upstream code.
+On save, advertise the new prefixes over the paired WebSocket. LibreChat discovers them through `alfred_routes` and uses `alfred_call` for the selected device and prefix. Keep local destinations and secrets on the device. Use the single Jarvis MCP server for discovery and invocation.
 
-## Client responsibilities
+### 3. Finish pairing and calendar support
 
-| Component | Scope |
-|---|---|
-| Recording | Reuse upstream speech capture and transcription where suitable. Add explicit start and stop actions and visible recording status for the approved call scenario. Keep raw audio local by default. Approve transcript transfer separately. |
-| MCP proxy | Expose standard remote MCP endpoints reachable from the agent runtime. Authenticate incoming requests, authorize access to local capabilities, route to the selected plugin, and handle the plugin’s own authentication. |
-| Local scrapers | Run approved collectors against endpoint-accessible apps, exports, or files. Each scraper declares its configuration, source scope, permissions, and checkpoint behavior. Persist checkpoint and pending upload state locally. |
-| Onboarding | Enter the code from the Jarvis onboarding message once on each device. Alfred handles registration, credential renewal and authorization for configured plugins and collectors. |
+Issue private, short-lived single-use manual codes with expiry and instructions. Keep live secrets out of reusable skills, history, logs, analytics and model context. Add device credential renewal. Accept separately authorized Outlook calendar occurrences and return authorized single-occurrence changes with provider revision and confirmation state. See [calendar requirements](JARVIS-SERVER-PLAN.md#calendar).
 
-## Planned APIs and plugin contracts
+## Alfred implementation order
 
-The transport and ingestion field names below are proposals. Each interface can be used independently.
+### Desktop foundation
 
-### Agent harness → Alfred MCP proxy
+1. **Controls.** Configure each local collector. Provide explicit recording controls and live status in the web app. Show recording details in tooltips or the status menu, with web controls available on desktops without a tray. Show upload successes, failures and pending work for 1h, 1d, 1w and 1m (one month).
+2. **Core.** Schedule pulls from local components. Use the [connector contract](connector/alfred/README.md). Send ordinary artifacts as arrays to `/api/alfred/ingest` and each completed transcript as a one-element array only to `/api/alfred/transcript`. Associate returned IDs with input positions. Keep collector checkpoints and pending data inside each component. No upload-result callback to components.
+3. **Local MCP proxy.** Implement the desktop side of the [connector protocol](connector/alfred/README.md). Open `/api/alfred/ws` with the paired credential, register configured prefixes on connection and save, respond to heartbeats and re-register after reconnecting. Forward calls by prefix to a mounted or localhost MCP server and return the matching response over the socket. Keep local destinations and credentials on the device. Keep inbound network access closed.
+4. **Desktop integration.** Offer Open Alfred and one submenu per registered integration on Windows, macOS and supported Linux trays. Show the integration name, live status and enabled actions. The web app exposes the same control surface when native menus are unavailable. Register each component through the [Integration protocol](alfred/src/alfred/core.py). Keep display code independent of provider logic.
 
-- Pairing registers the device’s approved MCP endpoints with Jarvis. The harness obtains short-lived authorization for the user, device and permitted tools. The device credential stays on the device.
-- Alfred verifies authorization before tool discovery and invocation, enforces local capability policy and uses each plugin’s own authentication when required. Pairing does not grant access to unrelated third-party accounts or override OS permissions.
-- Use standard MCP over HTTPS with Streamable HTTP for the proposed pilot. Confirm a trusted network path between the runtime and Alfred. If the device is offline, report unavailability. An expired request requires a fresh call.
+| API | Behavior |
+| --- | --- |
+| `key` | Stable integration ID for settings, queue and menu dispatch |
+| `menu()` | Return `Menu(name, status, actions)`. Render the name as a submenu with status first and one entry per `Action(key, label, enabled)`. |
+| `await action(key)` | Run a currently enabled action selected from the menu or local web app. |
+| `await pull(queue)` | Read the pairing-specific checkpoint. Stage items and the next checkpoint together. |
+| `await close()` | Release local resources at shutdown. |
 
-### Alfred proxy → local MCP plugin
+With no registered integrations, provide access to Alfred and its settings without showing fictitious collectors or recording activity.
 
-Use standard MCP over the plugin’s supported transport, such as local `stdio` or loopback HTTP. A plugin declares its identity, version, supported transport, required permissions and capabilities. Alfred controls which plugins can run and which capabilities each endpoint exposes.
+### Source integrations on hold
 
-### Local scraper → ingestion API
+5. **alfred-jabber.** Integrate Murmur’s local call detection, recording and transcription from the sibling checkout’s `apps/murmur-windows/src/meetings/{detect,record,transcript}.rs` and local ASR crates. Produce timestamped transcripts. Keep raw audio local by default. Persist checkpoints and pending work, and recover interrupted processing. Exclude Jabber export files and personal server sessions.
+6. **alfred-outlook mail.** Adapt the [local Inbox collector](alfred/README.md#outlook-inbox) to the pull interface with its own durable checkpoints, pending items and recovery. Keep it independent of server IMAP.
+7. **Calendar.** Refresh separately authorized calendars from one year back through one year ahead. Expand recurrences locally. Preserve individual occurrence and calendar IDs, recurrence flags, original timezone, revisions, ongoing meetings, moved exceptions, cancellations, private items and all Outlook properties. Include importance, sensitivity, organizer, attendee roles and responses, availability, categories, reminders, online meeting details and false or zero values. Apply authorized changes only to the selected occurrence. Reconcile conflicts and distinguish pending changes from provider confirmation. Keep mail and calendar sync independent.
 
-- **Proposed route** — `POST /api/v1/ingest` over HTTPS. For Jarvis, Alfred obtains a producer credential scoped to the paired user, device and approved source. Supply it in the authentication header. This credential is separate from credentials for serving MCP or accessing a local source.
-- **Request** — A JSON message containing `source_id`, `record_id`, `source_version`, `operation` (`upsert` or `delete`), and `provenance`. Upserts include `access` and either `content` or an approved `artifact_ref`. Hold content whose permissions cannot be established.
-- **Response and retries** — Advance the local checkpoint after acceptance or duplicate acknowledgment. Retry temporary failures with the same source, record, and version identity. Surface permanent validation or authorization failures. Use stable versions and send permission changes and deletions so search visibility follows the source.
-- **Interoperability** — Jarvis is one ingestion destination and accepts the same messages from other authorized producers. Its API documentation is generated and served automatically by FastAPIOffline.
+### Later
 
-[MCP transports](https://modelcontextprotocol.io/specification/latest/basic/transports) · [MCP authorization](https://modelcontextprotocol.io/specification/latest/basic/authorization)
-
-## Proposed pilot and decisions
-
-- **Week 1.** Confirm the managed desktop OS, call app, installer distribution, supported local plugin transport, and direct network path from the harness to the Client. Review which parts of upstream Murmur can be reused for the approved recording scenario.
-- **Week 2, subject to approval.** Use one desktop, one read-only local MCP plugin, and one scraper. Start with synthetic or explicitly approved records. Include call capture only after approving the capture scope and endpoint. Proposed checks cover delivery to the correct private channel, successful pairing, expired and replayed codes, device revocation, isolation between MCP and collector permissions, offline behavior and resuming an interrupted upload.
-- **Priorities.** Support the personal-task pilot first, then local call recording and MCP, meeting coordination, and command mode or voice. Tetris kickoff and approval decisions were recorded Done. Installation, work-data access, recording, and verification remain separate owner decisions.
-
-Requirements evidence supplied in the planning thread includes owner note `3AB0FB02A5706E1F0FAC`, Eden’s pilot note `ACC7176E8DAFD7C59E614283C766FDEB`, Albert request `3A64EADAF6C10505ABCA`, and the subsequent owner corrections.
+8. **Credentials.** Add manual code entry and renewal through the OS vault. Decide whether to include manual instructions in the skill and support replacement codes or interrupted pairing recovery.
+9. **Future work.** Voice and command mode.

@@ -4,6 +4,6 @@ Mattermost reuses the direct channel for the same pair of accounts. Reopening it
 
 The service account needs access to channel metadata, membership and posts. The connector submits each message once with the actual channel ID and authoritative roster. The backend routes independently to each eligible member who has that chat active. The creator has no special role. An invitation never grants access to personal history.
 
-See [group routing and discovery defaults](channel-routing.md) and the [Mattermost connector guide](../mattermost/README.md) for implementation details.
+See [group routing and discovery defaults](channel-routing.md) and the [Mattermost connector guide](../connector/mattermost/README.md) for implementation details.
 
 [Back to the deployment overview](../README.md#deployment)

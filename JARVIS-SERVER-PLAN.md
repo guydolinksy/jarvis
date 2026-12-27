@@ -2,7 +2,7 @@
 
 Planning baseline · 17 December 2026
 
-Jarvis is a Kubernetes application for organization management, central scrapers, source-independent ingestion, Elastic search, and a web AI harness. The harness owns agents and personal MCP connections. A local application such as Murmur can expose standard MCP and submit ingestion messages using the same contracts available to other integrations.
+Jarvis is a Kubernetes application for organization management, central scrapers, source-independent ingestion, Elastic search, and a web AI harness. The harness owns agents and personal MCP connections. Alfred uses a dedicated connector for uploads and local MCP configuration.
 
 ## Components
 
@@ -14,14 +14,39 @@ Jarvis is a Kubernetes application for organization management, central scrapers
 | Secrets | Define `encryption_key` on the Pydantic `BaseSettings` class. Supply the key through deployment secret configuration. Store sensitive values encrypted in MongoDB and call `decrypt()` at the point of use. Exclude plaintext secrets from logs, telemetry, and persistent writes. |
 | Telemetry | Support optional OTLP export of metrics and spans. Organization analytics are held in MongoDB and shown in the management UI. |
 | Central scrapers | Schedule configured integrations reachable from Kubernetes. Workers use scoped credentials and advance their source checkpoints after ingestion acknowledges the records. Outlook via delegated Microsoft Graph is an initial candidate. |
-| Elastic | Index authorized content with provenance and document permissions. Apply access checks before returning results. Propagate updates, permission changes, and deletes. |
+| RustFS | Store private originals separately from the owner’s durable workspace. Apply import expiry only to originals. |
+| Elasticsearch | Serve text and chronological search. Index content, source identifiers, owner scope, private object key, storage time and expiry. Check current grants before returning data. |
 | LibreChat | Provide SSO, named agents, skills, and user-owned MCP configuration. Separate web sessions, agent runs, and durable background jobs. Available models depend on LibreChat provider configuration. Claude is optional. |
+
+### Connector workflows
+
+Users configure connections and choose skills as before. A saved account has its own session, read position and delivery route. A change of credential for the same account preserves progress. On the next real interaction, verify continuity before reusing a chat across an account or server change.
+
+Run [trusted workflows](docs/connector-workflows.md) in the existing server, platform worker and desktop processes. Keep authorization in Jarvis and schedule model-driven work through LibreChat. A worker starts the relevant Python workflow and supplies a scoped session. The local connector implements provider operations and protocol state. A workflow decides when to call those operations, which results to persist and when it is safe to advance a checkpoint.
 
 ### Local connector setup
 
-Local Compose starts all four connectors by default. Administrators configure platform accounts and connection settings in the setup UI. The deployment supplies credentials for internal service communication.
+Local Compose starts the five chat connectors by default. Email is opt-in. Administrators configure platform accounts and connection settings in the setup UI. Jarvis services communicate on private listeners without service bearer tokens. Route public API requests to port 8001, connector traffic to BE port 8000 and LibreChat MCP traffic to the dedicated MCP service on port 8000. Reserve BE port 8002 for the MCP service. Keep Jibre private to BE and onboarding. See [connector networking](docs/connector-networking.md).
 
 Each organization can add, edit and remove multiple configurations for each platform, including different service accounts on the same server. Saving activates sending and receiving for that account. Removing it stops both. Each connector processes every saved configuration independently. Use the configuration ID to scope credentials, sessions, cursors, routing, authorization and delivery. Require an explicit selection when a target is ambiguous.
+
+### Personal connections
+
+Users choose an onboarding skill to open the corresponding setup flow in My Connections. Keep personal credentials and connection management private to the owner. The [Alfred requirements](MURMUR-CLIENT-PLAN.md#alfred-requirements) cover device pairing and local Outlook collection. In My Connections, each administrator-defined email configuration has an independent IMAP password, sync state and Allow send switch. SMTP inherits the IMAP password unless the owner supplies a separate one. Both use the signed-in mailbox. Only administrators set hostnames and ports. Service notifications use a separate account.
+
+### Onboarding actions
+
+Recipients choose an offered skill directly from the welcome. Slack and Telegram remove each used button and keep the others in order. Mattermost keeps its native actions. Teams, Jabber and HTML email display clickable skill names. Jarvis asks the signed-in recipient to confirm before acting. A preview, forwarded link or mail scanner cannot select a skill. Plain text keeps the name and message without adding an action URL.
+
+Use [Slack Socket Mode](connector/slack/README.md) for Block Kit actions. Require both the bot token and a separate app-level token with `connections:write` from the same Slack app for every service configuration. Continue polling for messages. Verify the workspace, service configuration, recipient, private channel and original post before consuming a button. Each action lasts 24 hours and submits the onboarding reply at most once. Editing the remaining buttons does not submit another reply.
+
+### Telegram
+
+Use a dedicated [Telegram bot](connector/telegram/README.md) per configuration. Poll the Bot API for private messages. A verified DM or plain `/start` can enroll a walk-in through Default without a domain account. Key standalone identities by organization and numeric Telegram user ID across bots. Keep each bot’s private conversations, polling position and delivery authorization separate. Ignore group and channel updates.
+
+Add one native inline button per onboarding skill. A verified click within 24 hours submits the onboarding reply privately once. Remove the clicked button while preserving the welcome and any remaining buttons. Receive callbacks through long polling.
+
+**My Connections → Link Accounts** lets a signed-in user prove control of the private chat and confirm the Telegram ID. Use the domain account for future linked messages. Keep prior conversations and credentials separate. Reserve `@telegram.jarvis.invalid` for downstream services that require an address. Exclude it from domain identity and email delivery.
 
 ### Microsoft Teams
 
@@ -29,9 +54,9 @@ Use a dedicated work account and direct Teams Web HTTP requests for chat messagi
 
 ### Release packaging and air-gapped installations
 
-Jarvis packages BE, FE, Jibre, GS and the four Jarvis connectors as local Helm subcharts. Each owns its image pin in `chart/charts/<component>/values.yaml`. CI releases all eight images. Enable the connectors independently with `slack.enabled`, `jabber.enabled`, `mattermost.enabled` and `teams.enabled` (all default to false). Slack, Jabber, Mattermost and Teams themselves are external services. Never add the messaging platforms as chart dependencies.
+Jarvis packages BE, FE, MCP, Jibre, GS and the six Jarvis connectors as local Helm subcharts. Each owns its image pin in `chart/charts/<component>/values.yaml`. CI releases all eleven images. Enable the connectors independently with `slack.enabled`, `jabber.enabled`, `mattermost.enabled`, `teams.enabled`, `telegram.enabled` and `email.enabled` (all default to false). Slack, Jabber, Mattermost, Teams and Telegram themselves are external services. Never add the messaging platforms as chart dependencies.
 
-CI increments each of the eight image patch versions independently. After all eight pushes succeed, it stages the new pins, updates the chart versions, bundles the upstream dependencies and publishes the Helm package. The source pins advance after publication.
+CI increments each of the eleven image patch versions independently. After all eleven pushes succeed, it stages the new pins, updates the chart versions, bundles the upstream dependencies and publishes the Helm package. The source pins advance after publication.
 
 Before transferring the release to an isolated network, collect the packaged chart and all required images, including upstream images. Mirror them into a registry reachable from the site. Select the namespace at installation and supply ingress, registry, image and network settings through site values. Installation must work without fetching external chart dependencies.
 
@@ -43,15 +68,49 @@ During onboarding, the backend sends the owner’s email to Jibre’s only endpo
 
 The route and field names below are proposals. FastAPIOffline automatically generates and serves the ingestion API documentation.
 
+### Alfred registration and downloads
+
+The frontend serves Windows, macOS and Linux installers from [persistent storage](docs/onboarding.md#publish-alfred-installers). The desktop opens the public Jarvis site with a short-lived `alfred_state` query parameter. The browser keeps pending state in the same tab across OIDC sign-in. The signed-in owner confirms the device before the Alfred connector consumes the state atomically. List and revoke devices under My Connections. Revocation returns permission denied on subsequent device requests without an outbound notification.
+
+The [Alfred connector](connector/alfred/README.md) runs in the BE API process. Its registration endpoints use `/api/alfred/`. Keep the controls on localhost. Route remote MCP requests over the paired outbound WebSocket to the local proxy. Do not expose an unauthenticated network listener. Keep personal settings and connection references in `config.json`, credential values in the OS vault and collected data in the configured data folder.
+
+### Alfred uploads
+
+Use [one desktop request per completed transcript](MURMUR-CLIENT-PLAN.md#jarvis-changes-required). POST /api/alfred/ingest accepts arrays of metadata and data pairs and returns inserted IDs in order. POST /api/alfred/transcript calls that same upload function and submits a private inbound Alfred channel message containing the ID, metadata and an instruction to load the appropriate review skill. Avoid skill names and lookups in connector code. Retrieve by ID through owner-scoped Jarvis MCP. Route all local MCP calls through the Alfred connector and local proxy.
+
+### Alfred WebSocket
+
+Alfred opens `/api/alfred/ws` on the public Jarvis origin using the paired device credential. Only the device initiates the connection. The [connector protocol](connector/alfred/README.md) advertises prefixes, keeps local targets and secrets on the desktop and correlates each request with its reply. Use the existing Jarvis MCP server to discover the owner’s devices with `alfred_routes` and relay `tools/list` or `tools/call` with `alfred_call`. Require an exact device ID and advertised prefix. Recheck ownership and revocation for each call.
+
+### Source records and retention
+
+Users can search by topic or ask what arrived during a time interval, including older material imported late. Both use Jarvis MCP `search_conversations`. Supply `query` for text matches or omit it for chronological review. Use UTC storage times in `(after, through]`, keeping the server cutoff fixed across pages. Each call checks the verified organization, owner and current source or device authorization. Keep internal object keys out of MCP results.
+
+Store original messages, mail, file artifacts and transcripts in private RustFS outside the personal workspace. Use Elasticsearch for retrieval, including source and record IDs, searchable content, ownership, private object key, storage time and expiry. MongoDB retains operational state such as configuration, credentials, grants, collector checkpoints and analytics. No MongoDB import collection, per-message metadata or object pointers. Calendar events keep their separate calendar grants and storage.
+
+Assign a single UTC expiry instant to each imported original and its Elasticsearch document. The default retention is 90 days for new imports (`JARVIS_RECORD_RETENTION_DAYS` in Compose and `recordRetentionDays` in Helm). Enforce expiry when reading even if cleanup is delayed. Handle interrupted writes and deletions without exposing unconfirmed originals or advancing a collector past failed work. Keep personal documents and Morning Brief state outside this expiry policy.
+
 ### Authorized producer → Jarvis ingestion
+
+**TODO — Microsoft Graph.** Decide how the bundled Graph scraper should submit records and how Jarvis should verify the source and owner. Keep ingestion in process for now. Leave the former Graph producer token removed.
+
+The following generic API applies to other producers only.
 
 - **Proposed route** — `POST /api/v1/ingest` over HTTPS, with a scoped producer credential in the authentication header.
 - **Request** — A JSON message containing `source_id`, `record_id`, `source_version`, `operation` (`upsert` or `delete`), and `provenance`. An upsert also carries `access` and either `content` or an approved `artifact_ref`. Bind the producer to its allowed sources server-side.
-- **Response** — Acknowledge an accepted submission or a duplicate. Distinguish retryable failures from permanent validation or authorization failures. Acknowledgment transfers responsibility for processing to Jarvis. An accepted record may await indexing.
+- **Response** — Acknowledge an accepted submission or a duplicate. Distinguish retryable failures from permanent validation or authorization failures. Acknowledgment transfers responsibility for processing to Jarvis. A partial write cannot count as a completed import.
 - **Retry behavior** — Use source, record, and version as the idempotency identity. Reject conflicting payloads for the same identity. Apply version ordering so a late update cannot overwrite newer permissions or resurrect a deleted record. Producers advance checkpoints only after acceptance or duplicate acknowledgment.
 - **Permissions** — Validate source grants before indexing. Hold records with unresolved permissions out of search. Central scrapers, desktop scrapers, and other authorized sources share this contract.
 
 ### Agent harness → configured MCP endpoint
+
+**Jarvis MCP identity boundary.** A user sees one `jarvis` tool server in LibreChat. Route every model-facing Jarvis MCP call through a dedicated MCP service, including turns started by connectors. Authenticate the acting owner on every request before forwarding an operation. The source workload, HTTP Origin and a claimed user ID alone cannot establish ownership. Reject missing, expired, ambiguous or conflicting identity evidence. Discard caller-supplied identity headers and derive the forwarded organization and user from the verified binding. Scope sessions to that owner and recheck authorization in BE. Only the MCP service may reach the trusted forwarding endpoint. Keep Jibre and connector operations unreachable from user-configurable MCP connections.
+
+Onboarding generates a random credential for each verified owner. BE uses Jibre to authorize a native LibreChat [plugin credential installation](https://github.com/LibreChat-AI/LibreChat/blob/v0.8.9/api/server/controllers/UserController.js#L181-L256) for `mcp_jarvis`. LibreChat stores the encrypted credential. Jarvis retains only its SHA-256 digest and account binding. The server configuration uses the per-user variable `JARVIS_USER_KEY`. No browser sign-in is needed to provision it.
+
+The dedicated [MCP service](mcp/README.md) authenticates the bearer on each request. It sends a private JSON request to BE at `POST /internal/tools` with the verified binding and personal credential. BE independently checks the credential, organization, active owner and authorization for the requested operation. Neither service trusts an identity header. Keep these requests private and exclude credentials from logs and tool arguments.
+
+BE and connectors communicate directly through their private APIs in both directions. The dedicated MCP service handles the model-facing protocol. BE posts to `/message` and `/onboarding` on Jabber, Teams and Telegram with the selected configuration ID. Keep personal sends distinct from service-account sends.
 
 The harness maintains a standard MCP base URL and authentication header for each user connection. The agent runtime calls that URL directly using the endpoint’s supported remote MCP transport, with Streamable HTTP over HTTPS as the proposed pilot transport. The harness protects the header and applies the correct user’s configuration in interactive and background runs. The endpoint must be reachable from the runtime. Surface offline endpoints as tool availability errors. The Jarvis management app stays outside this request path.
 
@@ -59,23 +118,62 @@ The harness maintains a standard MCP base URL and authentication header for each
 
 LibreChat is the chosen web harness. Pin the application and Helm chart releases for the pilot. Deploy web/API replicas with shared MongoDB, Redis Streams, shared file storage where needed, and consistent signing and encryption secrets. The chart can autoscale the web/API pods. Confirm independent scaling of background execution for the pinned release. Confirm user-scoped MCP base URLs and authentication headers in both interactive and unattended runs. [Helm chart](https://www.librechat.ai/docs/local/helm_chart) · [Redis](https://www.librechat.ai/docs/configuration/redis) · [MCP configuration](https://www.librechat.ai/docs/configuration/librechat_yaml/object_structure/mcp_servers)
 
+### Personal storage
+
+Users can save and retrieve private files across chats and scheduled runs. [Jarvis - Storage](skills/jarvis-storage.json) installs automatically on Default. Expose storage_list, storage_read, storage_write and storage_delete through the existing Jarvis MCP server. Keep LibreChat calling LiteLLM directly.
+
+BE resolves relative paths before authorization, rejects traversal outside the private root and adds the verified organization and normalized username. Return relative paths only. Use a private RustFS bucket with persistent storage in Compose and Helm or an external S3 endpoint. Supply the connection to BE through environment variables backed by a Secret in Helm.
+
 ### Cohorts and platform mining
 
 OIDC registration comes only from deployment configuration. Jarvis exposes no sign-in configuration page or settings API. Every deployment, including the local environment, requires an administrator group. Grant administrator access only when a valid signed ID token contains that exact group in a well-formed array under `groups`. Missing or invalid groups grant no administrative access. Email links accounts and grants no privileges.
 
-GS publishes all available LDAP group names and IDs to the organization’s MongoDB catalog even with no cohorts. The API reads fresh catalog entries for searchable suggestions in the cohort editor. Each cohort selects one or more groups and stores its own system prompt, Onboarding Message and suggested connections. Use the authenticated OIDC email directly for sign-in. Identify users by organization and normalized email. Require unambiguous connector matches. Administrators can enter IDs manually before sync. GS queries members over LDAPS only for configured groups. Every configured group participates in automatic onboarding. A changed address creates a new identity. Never silently move account bindings. A proactive invitation can precede the first Jarvis or LibreChat sign-in. Persist all monitored group memberships in MongoDB before evaluating newcomers. For each new person or administrator-requested repeat, choose the matching cohort with the lowest priority number. Default (null) is for replies to new verified walk-in DMs only. It does not trigger an LDAP query or compete with real group matches. Adding Default or replaying old DMs after deletion does not initiate onboarding. Sort only by priority. Equal priorities have no defined winner. Without a match, leave new users eligible for later onboarding. A repeat preserves personal settings and conversation history. Administrators can also copy a template for a verified person awaiting first enrollment. Keep one onboarding conversation per user. Keep observed membership separate from template selection. Keep the cohort ID off the user account. A cohort never grants authorization.
+GS publishes all available LDAP group names and IDs to the organization’s MongoDB catalog even with no cohorts. The API reads fresh catalog entries for searchable suggestions in the cohort editor. Each cohort selects one or more groups and stores its own system prompt, Onboarding Message and suggested connections. Use the authenticated OIDC email directly for sign-in. Identify users by organization and normalized email. Require unambiguous connector matches. Administrators can enter IDs manually before sync. GS queries members over LDAPS only for configured groups. Every configured group participates in automatic onboarding. A changed address creates a new identity. Never silently move account bindings. A proactive invitation can precede the first Jarvis or LibreChat sign-in. Persist all monitored group memberships in MongoDB before evaluating newcomers. For each new person or administrator-requested repeat, choose the matching cohort with the lowest priority number. Default (null) selects walk-in onboarding on a new verified DM and can be assigned to skills. It does not trigger an LDAP query or compete with real group matches. Adding Default or replaying old DMs after deletion does not initiate onboarding. Sort only by priority. Equal priorities have no defined winner. Without a match, leave new users eligible for later onboarding. A repeat preserves personal settings and conversation history. Administrators can also copy a template for a verified person awaiting first enrollment. Keep one onboarding conversation per user. Keep observed membership separate from template selection. Keep the cohort ID off the user account. A cohort never grants authorization.
 
-The onboarding conversation uses the Jarvis MCP server at /api/mcp. LibreChat authenticates the call and supplies its signed-in user identity. The server resolves that binding and authorizes the selected platform. Direct the user to an authenticated Jarvis form for credentials. Encrypt the account details in MongoDB and never put credentials in chat, tool arguments or model context. Use MCP to check status and queue mining for that user and platform.
+Jarvis exposes one MCP server named `jarvis` at `/api/mcp`. MCP initialization points to installed Jarvis skills. The [Jarvis overview](skills/jarvis.json) uses Auto use on Default. Skills such as [Jarvis - Calendar](skills/jarvis-calendar.json) and [Jarvis - Conversations](skills/jarvis-conversations.json) describe how to use its tools. LibreChat supplies the acting owner’s personal credential. The server resolves that binding and authorizes the selected platform. Direct the user to an authenticated Jarvis form for credentials. Encrypt the account details in MongoDB and never put credentials in chat, tool arguments or model context. Use MCP to check status and queue mining for that user and platform.
 
-### Three independent messaging capabilities
+Interactive and connector turns use the same owner-authorized Jarvis tools. For direct, self and group triggers, pass verified platform, configuration, chat type, sender and recipient separately from the message text. The native skills provide conversation search instructions for web and connector chats. The model controls the tool call. Keep the direct LibreChat-to-LiteLLM connection and omit a separate connector lookup.
+
+### Four independent messaging capabilities
 
 - **Invited chats.** The dedicated Jarvis account receives direct messages and messages in supported chats it joins. Invitations authorize routing only.
-- **Direct onboarding.** Automatic and repeat onboarding send one direct welcome through each configured Jarvis service account with a verified recipient. Personal connections and previous chats do not select destinations. The connector resolves the recipient and opens the direct channel without any prior contact. Keep each configuration’s direct conversation separate while retaining the user’s onboarding record. Never send the onboarding message to the group or retry an uncertain send automatically.
-- **Personal ingestion.** Slack and Mattermost workers poll for MongoDB-backed tasks through the backend. Each lease supplies the configured user’s credentials, scope and checkpoint. Submit authorized records to the backend for Elastic indexing and advance only after acknowledgment. Jabber personal imports use Alfred.
+- **Direct onboarding.** Automatic and repeat onboarding send one direct welcome through each configured Jarvis service account with a verified recipient. Personal connections and previous chats do not select destinations. The connector resolves the recipient and opens the direct channel without any prior contact on platforms that support it. Telegram requires prior private contact with that bot. Keep each configuration’s direct conversation separate while retaining the user’s onboarding record. Never send the onboarding message to the group or retry an uncertain send automatically.
+- **Personal ingestion.** Slack, Mattermost and email workers poll for MongoDB-backed tasks through the backend. Each lease supplies a scoped credential reference, scope and checkpoint. The worker reads the encrypted credentials from MongoDB. Submit authorized records to the backend for Elastic indexing and advance only after acknowledgment. Alfred core pulls from local Jabber and Outlook components.
+
+- **Send as user.** An owner can authorize a supported personal account to send an explicit message under their real platform identity. Keep this separate from Jarvis service messages, invitations and personal ingestion.
+
+### Send as user
+
+Open **Restrictions** to edit and save outbound rules for your account. Add categories, connections or channels manually. Choose **Drop**, **Ask** or **Allow** independently for **Send as Me** and **Send as 🧞** (Jarvis). Jarvis stores the rules encrypted for the signed-in owner. Connectors do not consult them yet. Saving rules does not change outbound behavior.
+
+A category has a name and a description for a future model to judge against the outbound message. A matching channel overrides connection and category rules. A matching connection overrides categories. Within the highest matching scope, use the strictest decision for the selected sender. Drop outranks Ask, which outranks Allow. For example, a channel set to Ask overrides a connection set to Drop. Two matching categories set to Allow and Drop yield Drop when no channel or connection matches.
+
+The current implementation exposes internal connector operations only. The following approval workflow is deferred. In **My Connections**, the owner would authorize a specific personal account independently of history access. Resolve the sender and destination unambiguously. For Ask, show the exact sender, destination and text in a private preview with Send, Edit and Cancel. Drop blocks submission. Allow proceeds only with the owner’s existing permissions and intent. A group trigger does not authorize another person to act as the owner. Keep automatic replies private.
+
+| Connector | Personal sending |
+| --- | --- |
+| Slack | Use a [user token with chat:write](https://docs.slack.dev/reference/methods/chat.postMessage/) bound to the verified workspace and sender. |
+| Mattermost | Use the owner’s personal session on the exact site after verifying posting rights and identity. |
+| Email | Use separately authorized personal SMTP submission. Bind From to the verified mailbox. IMAP import alone grants no send permission. |
+| Teams, Telegram, Jabber | Leave unavailable with the current service accounts, bot and local import paths. Revisit only with an approved personal sending mechanism. |
+| Alfred | A possible future route for a local client such as Outlook. Device pairing or export access alone grants no send permission. |
+
+### Internal connector calls
+
+Send a private `POST /send` to the selected connector on port 8091. The request contains only `user_id`, `config_id`, `channel` and `text`. The connector requests a reference for the current binding from BE, reads the encrypted record from MongoDB and checks the owner, configuration, destination, expiry and permission before sending. Keep the endpoint off public ingress. A successful response includes the provider message ID. An uncertain result may already have reached the provider and must not be retried automatically.
+
+Slack and Mattermost check the personal account and selected channel. Email requires Allow send on the selected connection and a single recipient. Disabled sending returns an error before contacting SMTP. Teams, Telegram and Jabber return unsupported with their current service identities. The embedded Alfred connector reports unsupported in process. No connector consults Restrictions at this stage.
+
+### Future approval workflow
+
+1. Advertise personal sending independently for each connection. Keep the existing administrator service-account tools and permissions separate. Describe the personal workflow in a skill on the existing `jarvis` MCP server.
+2. Derive the owner from the verified session. Bind a private draft to the organization, owner, connection, native account, destination and exact content. Recheck them, the current grant and the applicable rules before submitting. For Ask, edits require a fresh confirmation.
+3. Submit once using the owner’s authorized credential. Correlate the platform receipt with the draft to suppress connector echoes and duplicate sends. Record outcome and identifiers without storing credentials or message bodies in logs. An uncertain outcome requires independent verification before another send.
+4. Before rollout, verify the sender shown to the recipient, cancellation, ambiguous matches, revocation after preview, changed account bindings, duplicate confirmations, uncertain delivery and isolation between two recipients of the same group trigger.
 
 ### Direct messages and invited groups
 
-Configure a dedicated Jarvis account for each connection. Each connector resolves incoming senders and members before forwarding messages and independently looks up outbound recipients on its platform. Require a unique match in the configured instance. A verified direct message records activity immediately, even before LibreChat sign-in. For a new sender, create the Jarvis user and start onboarding. Retain the first message until the owner binding is ready. For agent execution, require an onboarded user with a unique bound LibreChat account. Group chat membership alone cannot establish identity.
+Configure a dedicated Jarvis account for each connection. Each connector resolves incoming senders and members before forwarding messages and independently looks up outbound recipients on its platform. Require a unique match in the configured instance. A verified direct message records activity immediately, even before LibreChat sign-in. For a new sender, create the Jarvis user and start onboarding. Use the enrollment message for onboarding only. For agent execution, require an onboarded user with a unique bound LibreChat account. Group chat membership alone cannot establish identity.
 
 For each group message, the connector submits one inbound event with configuration ID, platform, instance, actual channel ID, stable message ID, sender, timestamp, text and authoritative membership. The backend selects every verified onboarded member with routing active for that chat. Apply identical rules to the sender, creator, owner and other members. A sender without an eligible account cannot prevent delivery to eligible members. Ignore service echoes and withhold delivery when membership evidence is incomplete. Recheck access before delivery.
 
@@ -91,23 +189,66 @@ Rotating credentials on the same service account preserves the primary selection
 
 ### Jabber delivery isolation
 
-Each Jabber configuration shares its own dedicated Jarvis account session between direct messages and authorized MCP sends. The service account archive may recover missed messages when Cisco supports XMPP Message Archive Management. Never sign in to personal accounts on the server. Alfred reads selected personal exports locally and sends them to /api/v1/alfred/jabber/records using an upload-only token. This is independent of routing incoming messages addressed to Jarvis.
+Each Jabber configuration shares its own dedicated Jarvis account session between direct messages and authorized service-account sends. The service account archive may recover missed messages when Cisco supports XMPP Message Archive Management. Never sign in to personal accounts on the server. Alfred handles local call recording and transcription. The older standalone export importer is outside the new desktop scope. This is independent of routing incoming messages addressed to Jarvis.
 
 ### Group-scoped resource library
 
-Publish only skills, agents and prompt templates. An administrator assigns eligible OIDC group IDs to a resource. Keep publication and administration behind separate administrator authorization. An administrator using the ordinary library follows the same membership checks as any other reader.
+Publish only skills, agents and prompt templates. An administrator assigns eligible OIDC group IDs to a resource. Default option and push rules reach all users during onboarding. They confer no LDAP membership or access to unrelated resources. Keep publication and administration behind separate administrator authorization. An administrator using the ordinary library follows the same membership checks as any other reader.
 
 Resolve current group membership independently on every catalog list, detail and pull, including direct requests by ID. Bind evidence to the authenticated issuer and subject. Reject unavailable or ambiguous evidence. Never use onboarding history, a saved group assignment or browser-supplied group names to authorize access. Keep membership out of stored copies and request logs.
 
-A pull takes a snapshot in the caller’s account. Source edits, withdrawal or leaving a group affect future catalog requests. Existing personal copies remain independent. No subscription, synchronization job or ongoing source link is needed. See the [resource library](docs/resource-library.md).
+For each allowed group, choose Available in UI, Auto install, Highlight in onboarding or Auto use. The last three modes add missing personal copies during initial and repeat onboarding. Only Highlight in onboarding enables and requires a message. Install the skill before sending its welcome message. Auto install and Auto use are silent. Auto use also sets LibreChat’s native alwaysApply flag without replacing personal edits. A button or confirmed link submits `Onboard skill <name>` as a normal LibreChat user turn. Keep typed replies unchanged. Replies never install skills. For each skill, the lowest numeric priority among matching rows determines the action. An unconfigured Default option or push comes last. A winning pull row grants catalog access only and suppresses the onboarding action.
+
+Skills live in the owner’s native LibreChat account. Agents and prompt templates remain independent Jarvis copies. Source edits, withdrawal or leaving a group affect future catalog requests. Existing personal resources stay in place. See the [resource library](docs/resource-library.md).
 
 ### Per-user skills
 
-Use the beta Agent Management API to create or update user-scoped skills. Create a skill with `POST /api/agents/v1/skills` and write its `SKILL.md` with `PUT /api/agents/v1/skills/{id}/files/{path}`. Each allowlisted machine OIDC client acts as one existing LibreChat user in one tenant, with that user's permissions. Plan provisioning around that identity binding. Configure the intended agent to load the skill and verify that activation behavior on the pinned release. [Skills](https://www.librechat.ai/docs/features/skills) · [Agent Management API](https://www.librechat.ai/docs/features/agents_api)
+Open **Resources** to compare the available catalog with the signed-in owner’s native LibreChat skills. Match by native name. Add a missing skill, show a matching skill as current and offer an explicit pull when the content checksums differ. Auto-push adds missing skills only. A personal edit stays intact until the owner chooses to replace it.
+
+Use the verified owner’s short-lived Jibre authorization with [LibreChat’s native skills API](https://github.com/LibreChat-AI/LibreChat/blob/v0.8.9/api/server/routes/skills.js). Check ownership independently of the visibility of shared entries. Do not grant access by matching a display name alone. Connector turns use the native skill catalog and leave code execution to the configured runtime. Installation and [per-turn activation](https://www.librechat.ai/docs/features/skills) are separate. Installing a skill does not start a scheduler or provision a sandbox.
+
+### Meeting coordination
+
+The [Meeting Coordination skill](skills/meeting-coordination.json) proposes up to three times and shows whose availability is unknown. The owner chooses a time and approves the invitation. Recheck the provider before booking. If an authorized calendar tool is unavailable, offer a draft and mark the meeting unbooked.
+
+### Calendar
+
+Open **Calendar** to browse the owner's private calendar. The tab is read-only. Show recurring, private and all-day indicators immediately. Details include the source calendar, local times, original time zone, location, description, importance, sensitivity, recurrence, organizer, invitees with roles and responses, availability, reminders, categories, online meeting details and all other supplied Outlook properties. Display these as labeled values. Preserve unknown flag names, false values and zero values. The [Jarvis - Calendar skill](skills/jarvis-calendar.json) documents the MCP contract. Its stored JSON selects Auto install. No code assigns skills by name.
+
+Use `GET /api/v1/calendar/events?start=…&end=…` with offset-aware timestamps for the displayed range, including visible days outside the current month. BE queries MongoDB within the signed-in organization and owner. Return only stored events where `start < rangeEnd AND end > rangeStart`. A recurring flag does not extend an event's interval. Keep calendars out of Elasticsearch and general search.
+
+- In My Connections, let the owner select source calendars, see sync coverage and freshness, and revoke each connection. The original provider remains authoritative. Sync only authorized calendars from provider integrations or Alfred. Mailbox access alone gives no calendar access.
+- Store each supplied event directly in MongoDB `calendar_events`. Encrypt event details and provider flags. Retain the original time zone, recurrence information and exception identifiers when present. Neither the backend nor the viewer expands recurrence rules. An event spanning multiple visible dates remains one record.
+- Track encrypted provider cursors, covered dates and last successful sync per source calendar in `calendar_sync`. Apply additions, moves, exceptions and cancellations before advancing the cursor. On a cursor reset, rebuild coverage from the provider. Missing or stale coverage means unknown availability. A successful empty day means free.
+- Derive organization and owner from the authenticated session on every read and write. Check current source grants before querying. Exclude other users' calendars even for administrators. Revoke access immediately on disconnect and remove the affected records and cursors. Include both collections in synchronous user deletion.
+
+Alfred Outlook expands recurring meetings before upload over a rolling window from one year ago through one year ahead. Periodically sync each dated item with its recurring flag and occurrence identity. MCP edits and Outlook write-back affect only that individual item. No series or future-occurrence operations. Check the source revision and report pending changes separately from confirmed provider updates. The MCP surface covers listing calendars, querying events, reading an event, creating, updating, moving, responding, cancelling and deleting. Calendar sync and provider booking require runtime support. Importing the skill supplies instructions only.
+
+### Morning Brief
+
+On explicit selection of [Task Management](skills/task-management.json), follow [Jarvis - Localize](skills/jarvis-localize.json) and [Jarvis - Scheduled Tasks](skills/jarvis-scheduled-tasks.json) to set up one native LibreChat schedule. Follow [Jarvis - Agents](skills/jarvis-agents.json) to reuse or create an owned agent. Resolve timezone, workdays and holiday calendar. Ask for missing information. Default to 08:00 local time. Reuse the same schedule on repeated setup. Run the brief in a fresh chat and skip nonworking dates. No Jarvis schedule worker. Importing a skill alone does not create a schedule.
+
+Use [Jarvis - Storage](skills/jarvis-storage.json) to read and conditionally replace `morning-brief/state.json`. Keep `reviewedThrough` and `tasks` in the same JSON document. Transcript Review merges confirmed actions without changing the checkpoint. Refresh previously saved schedule prompts by repeating setup.
+
+1. Load the owner’s full task list and last successful review timestamp. Call `search_conversations` without a query, with `after` set to the checkpoint. On the first run omit after to review retained history. Use the returned through timestamp as the cutoff.
+2. Pass each `next_cursor` as `cursor` until exhausted for the same interval. Require a complete final page before advancing the checkpoint. Review authorized records, including late imports, conversations, email, files, calendar data and [transcript actions](skills/transcript-review.json). Use storage time so older events imported today are included. Ranked search alone cannot establish complete coverage.
+3. Reconcile new evidence with the full list. Add new commitments, update changed items, and close or reopen tasks only on clear evidence. Preserve untouched open items and their sources.
+4. Save the updated list and checkpoint together after a complete review. Leave the checkpoint unchanged on incomplete reads or failed saves. Records arriving after the cutoff belong to the next run.
+5. Send the full updated open list, including unchanged items. Freeze its count before delivery.
+
+The scheduled agent calls Jarvis MCP `contact_user` sequentially for 🌅 Morning Brief START, one short message per task with its source, then 🏁 Morning Brief FINISH. Both markers show the same count. For zero tasks send both markers. Identify partial results and distinguish total source failure from zero tasks. Wait for each acceptance and report any interruption in the scheduled chat. Do not repeat uncertain sends.
+
+### Private contact as Jarvis
+
+`contact_user({"text":"Your brief is ready"})` sends as Jarvis to the verified MCP owner. Use the current primary by default and eligible private onboarding routes when there is no primary. Optional `connector` and `channel` select an exact service configuration or unambiguous platform and an existing verified private DM, respectively. Explicit selectors must match one authorized destination together. Reject ambiguity, groups and foreign routes. No model-supplied recipient, personal sender credentials or automatic relay of LibreChat responses. A queued result acknowledges acceptance only. See [routing details](docs/channel-routing.md#private-contact-from-jarvis-mcp).
 
 ### Scheduled tasks
 
-Use LibreChat Scheduled Chats for recurring prompts to saved agents where a fresh chat for each run is appropriate. The feature is experimental and opt-in. It supports recurring schedules and custom cron, requires Redis Streams in multi-replica deployments, and can require explicit authorization for unattended MCP calls. The documented public Agents API does not list schedule-management endpoints. If Jarvis needs to manage schedules through an API use a Jarvis-owned schedule to invoke Responses in LibreChat. [Scheduled Chats](https://www.librechat.ai/docs/features/scheduled_chats) · [Scheduled Chats configuration](https://www.librechat.ai/docs/configuration/scheduled_chats) · [Agents API](https://www.librechat.ai/docs/features/agents_api)
+The repository pins LibreChat v0.8.9. [Helm defaults](chart/values.yaml) and Compose enable native schedules. Native scheduled conversations require schedule access, creation permission and a saved agent. Each run starts a fresh conversation with a fixed prompt. The built-in weekdays choice is Monday through Friday. Use a custom schedule for other weeks and check holidays separately.
+
+The [v0.8.9 server](https://github.com/LibreChat-AI/LibreChat/blob/v0.8.9/api/server/index.js) mounts [authenticated schedule routes](https://github.com/LibreChat-AI/LibreChat/blob/v0.8.9/api/server/routes/schedules.js), including `POST /api/schedules` and `PATCH /api/schedules/:id`. These are internal UI endpoints, separate from the public Agents API. A user can create a schedule in LibreChat’s schedule editor when enabled. Jarvis MCP uses these routes as the verified owner. Use `schedule_list` to inspect schedules and saved agents, `agent_create` when a saved agent is needed and `schedule_upsert` for any recurring prompt, including Morning Brief during onboarding. Confirm the next run from the native response.
+
+[Scheduled Chats](https://www.librechat.ai/docs/features/scheduled_chats) require [configuration](https://www.librechat.ai/docs/configuration/scheduled_chats) including Redis Streams for multiple replicas and a durable checkpointer for pausing agents. The optional scheduled MCP consent feature grants read-only, time-limited access. [LibreChat v0.8.9 checks enrollment](https://github.com/LibreChat-AI/LibreChat/blob/v0.8.9/packages/api/src/schedules/authorization/execution.ts#L146-L192) before applying that policy. Keep contact_user classified as a write. If approval or policy prevents the call, report it in the scheduled conversation.
 
 ### Options considered
 

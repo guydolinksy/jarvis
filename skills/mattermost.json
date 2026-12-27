@@ -1,0 +1,13 @@
+{
+  "kind": "skill",
+  "name": "Mattermost",
+  "description": "[Connect Mattermost](/?platform=mattermost) to keep selected conversations up to date in Jarvis.",
+  "body": "# Connect Mattermost\n\n1. Open [My Connections](/?platform=mattermost) and choose your Mattermost site and service account.\n2. Enter the IDs of the channels you want Jarvis to follow. Include only conversations you have permission to share.\n3. Choose **Generate a token and sync**. Check the site address and authorize Jarvis with your own Mattermost account. Enter credentials only in the secure form. Your site and account need permission to create personal access tokens. If your sign-in method requires SSO, you can supply an existing token for a manual import instead.\n4. Confirm the connection. With a generated token, Jarvis refreshes the selected conversations every five minutes after a successful sync. A personal token can have broader permissions than the channels you select.\n\nTo stop syncing, revoke the connection in My Connections. Check Mattermost’s security settings to remove any remaining token. Do not send passwords or tokens in chat.",
+  "groups": [
+    {
+      "group_id": null,
+      "mode": "option",
+      "onboarding_message": "[Connect Mattermost](/?platform=mattermost) to authorize a personal access token and keep selected conversations up to date."
+    }
+  ]
+}

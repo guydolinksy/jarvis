@@ -1,27 +1,28 @@
 # Direct messages and invited groups
 
-Local Compose starts all four connectors by default. Configure each platform in **Overview → Connectors** before use.
+Local Compose starts the five chat connectors by default. The optional [email worker](../connector/email/) handles inbox sync and outbound mail separately. Configure each platform in **Overview → Connectors** before use.
 
-In Helm, enable the desired connectors via `slack.enabled`, `mattermost.enabled`, `jabber.enabled` and `teams.enabled`. All default off. Keep the onboarding worker running for directory refresh and queued delivery. Receiving invited chats, sending an admin-requested onboarding DM and importing personal history are independent capabilities. See the connector guides for available channel types and permissions. Slack DM scopes alone are insufficient for groups.
+In Helm, enable the desired connectors via `slack.enabled`, `mattermost.enabled`, `jabber.enabled`, `teams.enabled` and `telegram.enabled`. All default off. Keep the onboarding worker running for directory refresh and queued delivery. Receiving invited chats, sending an admin-requested onboarding DM and importing personal history are independent capabilities. See the connector guides for available channel types and permissions. Slack DM scopes alone are insufficient for groups.
 
-Use the same OIDC issuer for Jarvis and LibreChat. Configure the shared registration once in the LibreChat Secret. Configure integrations in Jarvis via `/api/v1/settings/{platform}`. Saving each account activates sending and receiving immediately, subject to authorization. Remove it via `DELETE /api/v1/settings/{platform}/{config_id}` to stop both. Each account has its own credentials, routes and cursors. No per-user mapping is required.
+Use the same OIDC issuer for Jarvis and LibreChat. Configure the shared registration once in the LibreChat Secret. Configure integrations in Jarvis via `/api/v1/settings/{platform}`. Saving each account activates sending and receiving immediately, subject to authorization. Remove it via `DELETE /api/v1/settings/{platform}/{config_id}` to stop both. Each account has its own credentials, routes and cursors. Telegram account linking is optional.
 
 | Platform | Dedicated service settings | Trusted instance and sender ID |
 | --- | --- | --- |
-| slack | team_id, user_id, token with `im:read`, `im:history`, `users:read` and `users:read.email` | Workspace team_id and stable Slack user ID |
+| slack | team_id, user_id, app-level token with `connections:write`, bot token with `im:read`, `im:history`, `users:read` and `users:read.email` | Workspace team_id and stable Slack user ID |
 | mattermost | Public site URL including any path prefix and dedicated account token in Overview → Connectors. Verify the returned account before saving. | Verified HTTPS site URL and stable Mattermost user ID. Local development permits its exact loopback URL. |
-| teams | In the Teams admin UI, enter the dedicated work account username and password. Select the Teams Web region here only (`emea` by default, `amer` or `apac`). See the [Teams guide](../teams/README.md). | Service account email and native Teams user ID |
+| teams | In the Teams admin UI, enter the dedicated work account username and password. Select the Teams Web region here only (`emea` by default, `amer` or `apac`). See the [Teams guide](../connector/teams/README.md). | Service account email and native Teams user ID |
+| telegram | Add the [bot token](../connector/telegram/README.md) in the admin UI. Press Start or send a private message. | Verified bot ID and numeric Telegram user ID. Private chats only. |
 | jabber | Enter the host, account JID, password and directory search JID in the admin UI. | Lowercase Cisco host and bare sender JID |
 
 GS queries members of explicitly configured groups. It does not
 resolve or publish platform account IDs. Each connector checks its own
 instance for an unambiguous, trusted identity match in both directions.
-BE supplies unambiguous normalized email addresses over the internal API.
-Each connector posts a short-lived snapshot of verified native IDs to
+For connectors with an email directory, BE supplies normalized addresses over the internal API.
+Each such connector posts a short-lived snapshot of verified native IDs to
 `/api/v1/internal/{platform}/identities` for its instance and service account.
 Resolve incoming senders and group members before forwarding the event.
 For an invitation, resolve the intended user to a platform account and
-open a direct channel even if the person has never contacted Jarvis.
+open a direct channel where the platform permits it. Telegram requires prior private contact with that bot.
 Trim and casefold email addresses. Reject ambiguous or stale matches and any attempt to move a bound native ID to another LDAP user. Display names and message text are
 insufficient evidence. A verified direct message records activity before LibreChat provisioning
 finishes. A new sender starts onboarding with the winning cohort. A cohort with
@@ -30,6 +31,18 @@ cohort matches an unenrolled sender, the custom or default walk-in error goes ba
 through the receiving service. A message handled this way stays out of
 LibreChat. The backend separately enforces account
 bindings, organization scope and conversation access.
+
+## Slack onboarding buttons
+
+[Slack setup](../connector/slack/README.md) requires a bot token and an app-level Socket Mode token with `connections:write` for each service configuration. Permit outbound HTTPS to Slack and secure WebSocket connections to the URL Slack returns. No public callback is needed. Message polling continues independently. A valid button click selects one skill in its original private conversation. Duplicate clicks cannot start another turn. The connector updates the original message with the remaining buttons.
+
+## Telegram walk-ins
+
+The connector checks that a private message comes from the numeric user ID of the chat. A first DM or plain `/start` can trigger the Default welcome. The next eligible message starts the conversation. Without a matching cohort, each new DM receives the walk-in error until enrollment succeeds. Telegram usernames, display names and addresses typed in chat do not establish identity.
+
+Telegram delivers inline button clicks through the existing long poll. Each click belongs to the original bot, configuration, private chat, welcome message and recipient. Jarvis checks the current binding and the 24-hour expiry before accepting the stored skill name as a reply. Duplicate clicks cannot create a second turn. The connector edits the keyboard on the original message and leaves the welcome text intact.
+
+The same Telegram ID represents one standalone user across bots in an organization. Contact with one bot does not authorize another bot to initiate a chat. To use a domain account, open **My Connections → Link Accounts**, open the bot and press **Start**, then enter the eight-digit code in Jarvis and verify the displayed Telegram ID before confirming. Linking affects future messages. It does not copy earlier conversations, credentials or personal settings.
 
 ## Discovery and settings
 
@@ -57,7 +70,7 @@ If a user deletes a mapped LibreChat conversation, the next eligible message sta
 
 The onboarding worker verifies each recipient’s active identity, membership, chat setting and conversation ownership. It reserves a conversation when needed and freezes the parent message ID and deterministic user message ID. An empty chat uses the all-zero parent UUID. Group text retains the original sender.
 
-The worker sends the owner’s email to Jibre’s private `POST /v1/token` endpoint. It verifies the returned owner ID and uses the native 60-second bearer token to submit the turn directly to LibreChat at `POST /api/agents/chat/LiteLLM`. LibreChat writes both turns using the owner’s history, prompt, personal credential and restricted `workspace-inbound` MCP tools. Relay only the result of a verified connector turn, including a safe notice for generation errors such as HTTP 429. Never forward answers generated directly in the LibreChat UI. Reply to a one-to-one message in the original DM and thread using the same service account. For group messages, send each eligible member’s result privately through their primary Jarvis connection, including the sender’s. Never post an answer in the group. Suppress echoes and duplicate sends.
+The worker sends the owner’s email to Jibre’s private `POST /v1/token` endpoint. It verifies the returned owner ID and uses the native 60-second bearer token to submit the turn directly to LibreChat at `POST /api/agents/chat/LiteLLM`. As in web chats, the model is instructed to call `search_conversations` on every turn. The tool searches only the verified recipient’s authorized history. The connector worker does no separate lookup. LibreChat writes both turns using the owner’s history, prompt and personal credential. Jarvis exposes one MCP server, `jarvis` at `/api/mcp`. Relay only the result of a verified connector turn, including a safe notice for generation errors such as HTTP 429. Never forward answers generated directly in the LibreChat UI. Reply to a one-to-one message in the original DM and thread using the same service account. For group messages, send each eligible member’s result privately through their primary Jarvis connection, including the sender’s. Never post an answer in the group. Suppress echoes and duplicate sends.
 
 Reconcile uncertain execution against the persisted user turn and its assistant reply. A token receipt alone does not prove delivery. Fail the affected delivery on conflicting history. Do not silently rebase a turn or repeat uncertain tool calls.
 
@@ -65,7 +78,7 @@ Reconcile uncertain execution against the persisted user turn and its assistant 
 
 Choose a Jarvis account in **My connections** to receive private answers triggered by group messages. This choice applies across platforms and is independent of personal history imports. It does not change which groups are active. This also applies to your own posts in the group.
 
-The first verified direct message that activates a user sets the primary connection. If no primary is set, Jarvis sends the private answer to the user through the eligible accounts used for onboarding. Mattermost, Teams, Jabber and Slack each use direct messages. The first verified DM back selects that connection. A manual selection takes precedence over later messages.
+The first verified direct message that activates a user sets the primary connection. If no primary is set, Jarvis sends the private answer to the user through the eligible accounts used for onboarding. Mattermost, Teams, Telegram, Jabber and Slack each use direct messages. The first verified DM back selects that connection. A manual selection takes precedence over later messages.
 
 If the primary is definitively unreachable, Jarvis clears it and falls back to the other eligible accounts. A timeout or missing confirmation does not establish failure. Jarvis does not resend an answer whose delivery is uncertain.
 
@@ -73,6 +86,18 @@ Rotating credentials on the same service account preserves the primary selection
 
 ## Direct messages
 
-Slack, Teams and Mattermost use native DM IDs. Jabber uses the peer’s bare JID within the service account. A linked onboarding DM continues its seeded conversation. Other DMs create a conversation on the first eligible message. Automatic and repeat onboarding target each configured account on deployed platforms independently of previous user chats. An administrator can also request a direct onboarding message via `POST /api/v1/settings/{platform}/{config_id}/onboard`. HTTP 202 confirms acceptance only. Map the DM before sending and never blindly retry an uncertain send. A reply is scoped to its inbound event. This does not authorize unrelated sends or [importing personal history](onboarding.md).
+Slack, Teams, Telegram and Mattermost use native DM IDs. Jabber uses the peer’s bare JID within the service account. A linked onboarding DM continues its seeded conversation. Other DMs create a conversation on the first eligible message. Automatic and repeat onboarding target each configured account on deployed platforms independently of previous user chats. An administrator can also request a direct onboarding message via `POST /api/v1/settings/{platform}/{config_id}/onboard`. HTTP 202 confirms acceptance only. Map the DM before sending and never blindly retry an uncertain send. A reply is scoped to its inbound event. This does not authorize unrelated sends or [importing personal history](onboarding.md).
 
 [Back to the deployment overview](../README.md#deployment)
+
+## Private contact from Jarvis MCP
+
+When an owner asks Jarvis to contact them, including through a scheduled prompt, use `contact_user`. The verified personal MCP credential determines the owner. The tool accepts no recipient. Jarvis sends through its configured service account.
+
+| Request | Destination |
+| --- | --- |
+| `{"text":"Your brief is ready"}` | Current primary, or eligible private routes if no primary exists |
+| `{"text":"Your brief is ready","connector":"mattermost"}` | The owner’s unambiguous Mattermost route |
+| `{"text":"Your brief is ready","connector":"<configuration ID>","channel":"<DM ID>"}` | The owner’s verified private channel on that configuration |
+
+A channel alone must resolve uniquely. Omit blank selectors. Reject unknown, conflicting, ambiguous, group and other-user destinations without switching to another route. Never use task content as routing instructions. A queued result confirms acceptance only. Send each part of a brief in order and stop on an uncertain result. Automatic connector replies remain tied to the incoming turn.

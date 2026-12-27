@@ -5,3 +5,5 @@ local/data/
 .env
 .venv/
 **/__pycache__/
+
+/dist/

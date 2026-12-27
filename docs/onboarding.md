@@ -1,11 +1,38 @@
 # Cohorts and personal mining
 
+## Offer a personal connection
+
+Import a file from [skills](../skills/) in **Overview → Skills**. Choose the audience and **Highlight in onboarding**. Configure a cohort for each group that should receive the message. Use the Jarvis public address that recipients can reach from their devices. A localhost address works only on the host running Jarvis.
+
+| Skill | What the user authorizes |
+| --- | --- |
+| [Mattermost](../skills/mattermost.json) | Choose a site and channel IDs, then authorize token creation and recurring sync. [Mattermost permissions](https://docs.mattermost.com/developers/integrate/reference/personal-access-token) apply. |
+| [Outlook](../skills/outlook.json) | Generate a dedicated upload token and start the [local collector](../alfred/README.md#outlook-inbox) with classic Outlook open. |
+| [Email](../skills/email.json) | Connect each administrator-defined service independently with an IMAP app password. Allow send is off by default. Enable it to use the same password for SMTP or enter an SMTP override. |
+| [Alfred](../skills/alfred.json) | Choose a Windows, macOS or Linux installer. Register the computer in My Connections after checking the account and device name. |
+
+The signed-in owner can revoke a personal connection in **My Connections**. Revocation blocks reads through that connection immediately. Jarvis reconciles the associated search entries and private originals against remaining grants. Shared content stays available to other authorized owners. Keep credentials out of skill JSON and messages.
+
+## Publish Alfred installers
+
+[CI Publish](../ci/README.md) calls the [Alfred release script](../alfred/build-release.sh) and places versioned packages and stable relative links under `dist/alfred/`. Compose mounts the repository's `dist/` read-only at the frontend’s `/static/` URL. No installers ship in the frontend image.
+
+For Helm, copy the contents of `dist/` to the root of the persistent volume selected by `workloads.fe.staticExistingClaim`. Preserve the `alfred/` directory and relative links. FE mounts that volume read-only at `/srv/jarvis/static`. A Mac release without `ALFRED_WINDOWS_BUILDER` skips Windows. Keep any previous Windows package and link in place.
+
+| System | Public path |
+| --- | --- |
+| Windows | `/static/alfred/Alfred-Setup.exe` |
+| macOS | `/static/alfred/Alfred.dmg` |
+| Linux | `/static/alfred/alfred-linux` |
+
+Before making the skill available, provide the packages for the deployment. The skill links resolve against the public Jarvis origin. Updating the JSON file in source control does not update an existing skill in the catalog.
+
 ## Delete a user
 
 In **Overview**, select the delete action on a user’s row. Review their name
 and ID, type `DELETE` and confirm. Only administrators can do this. They cannot
 delete themselves. Jarvis reports success once it has removed the user’s
-Jarvis records, search data and stored LibreChat mappings. LibreChat accounts,
+Jarvis settings, private workspace, import access, search data and stored LibreChat mappings. LibreChat accounts,
 conversations and files stay intact, as do external accounts and shared data.
 
 Deletion does not exclude anyone from directory sync. If the person still
@@ -45,10 +72,32 @@ A verified first DM creates a Jarvis user. Automatic and repeat onboarding
 use the winning cohort. Without a match, new users remain eligible for
 later onboarding. Jarvis sends a direct welcome via
 each configured account on a deployed platform where the recipient
-has a verified identity. The connector finds the platform account without a
-prior conversation, personal connection or Jarvis login. GS only provides
+has a verified identity. On platforms with directory lookup, the connector can find the account before first contact. A Telegram bot can respond only after private contact. GS only provides
 directory discovery and membership information. A queued request does not
 confirm delivery.
+
+## Choose a skill from a welcome
+
+Jarvis installs skills marked **Highlight in onboarding** before sending the welcome. Only these skills appear in the welcome. Each action belongs to its intended recipient and lasts 24 hours.
+
+| Where you receive the welcome | How to choose a skill |
+| --- | --- |
+| Slack and Telegram | Press a skill button to start a private LibreChat turn. That button disappears and the others stay in order. |
+| Mattermost | Press a native skill button in the direct message. |
+| Teams, Jabber and HTML email | Open the linked skill name, sign in to Jarvis if prompted and confirm the selection. Opening or previewing the link alone does nothing. |
+| Plain-text clients | Read the skill name and description. No generated action URL appears. |
+
+For example, choosing **Email** submits `Onboard skill Email` as your visible user message. Confirming a link from an email invitation starts the turn in your private **Getting started** conversation in LibreChat. Jarvis preserves manually typed replies exactly. None of these actions installs a skill.
+
+For Slack, follow the [app setup guide](../connector/slack/README.md) to enable interactivity and Socket Mode. Every Slack configuration requires a bot token (`xoxb-`) and an app-level token (`xapp-`) with `connections:write` from the same app. Leave a saved token blank when editing to keep it.
+
+## Telegram without a domain account
+
+Set up a Telegram bot and a **Default** cohort to let people onboard with a private text message or **Start**. Anyone who can reach the bot can use this path. Review the Default prompt and [skills](resource-library.md#configure-a-skill) before enabling it. Keep internal material restricted to the appropriate groups.
+
+Each skill in a Telegram welcome has a button with its name. Tap a button to submit `Onboard skill <name>` as your next reply. Only that button disappears. The rest stay in order and can each be used once within 24 hours of the welcome. After the last click the message remains without buttons. If the buttons expire, type the skill name in the chat.
+
+Jarvis identifies a standalone user by organization and numeric Telegram ID. The user can later choose **My Connections → Link Accounts** from a signed-in domain account. Confirm the Telegram ID only if it is your own. Earlier conversations and credentials remain separate.
 
 ## Cohorts
 
@@ -103,7 +152,7 @@ At sign-in and session refresh, Jarvis uses the authenticated OIDC user's
 `email` and organization directly. No LDAP match, GS record, cohort or
 email verification flag is required. Connectors must resolve each native
 account unambiguously. Group authorization remains independent.
-The onboarding worker uses organization and normalized email for enrollment,
+For email identities the onboarding worker uses organization and normalized email for enrollment,
 invitations and delivery. It receives no OIDC configuration and never looks
 up a user by issuer or subject. Require a unique Chat owner and preserve
 the exact owner and native account bindings. Reject mismatches. Sign-in
@@ -139,7 +188,7 @@ Before upgrading, back up the databases and stop old workers. Store all monitore
 including memberships beyond the first match. Reuse an existing welcome chat
 only after verifying its owner and tenant. Historical chat content is retained.
 
-The chart renders a nonsecret LibreChat ConfigMap named by `librechat.librechat.existingConfigYaml`. The `jarvis` Streamable HTTP MCP server uses the private backend Service origin plus `/api/mcp`. LibreChat supplies the service token from its environment and identifies the signed-in user via `X-Jarvis-User`. Preserve Authorization and the user header at the gateway, suppress request body and header logging and route the entire /api prefix to BE. Use `chatConfig` for additional LibreChat settings. Restart LibreChat after changing this mounted file or rotating its token. Allow the Jarvis origin through any MCP destination restrictions and provision the site CA in LibreChat. Keep scheduled chats opt-in and require explicit unattended authorization.
+The chart renders a nonsecret LibreChat ConfigMap named by `librechat.librechat.existingConfigYaml`. LibreChat sends the owner's personal credential to the dedicated `jarvis` MCP service at `/api/mcp`. Onboarding installs it through Jibre and LibreChat’s native user plugins API, independently of LiteLLM keys. Only the MCP service should reach BE port 8002. Never put this credential in skill text, agent prompts or chat messages. Send public API traffic to port 8001. Suppress request body and header logging. Use `chatConfig` for additional LibreChat settings. Restart LibreChat after changing this mounted file. Allow the Jarvis origin through any MCP destination restrictions and provision the site CA in LibreChat. Keep scheduled chats opt-in and require explicit unattended authorization.
 
 For optional personal mining on Slack and Mattermost, users follow the onboarding link to a signed-in Jarvis form to submit credentials. Never paste platform secrets into conversations or model prompts. Jarvis encrypts them in MongoDB. The MCP tools initiate setup and queue mining for the linked user. Group prompts, user mappings, account credentials, source scopes and checkpoints stay out of Helm values.
 

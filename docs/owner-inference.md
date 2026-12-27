@@ -6,11 +6,47 @@ Set `ownerLLM.models` to a nonempty list of approved LiteLLM aliases. The chart 
 
 ## Direct LiteLLM access
 
-Set `ownerLLM.baseURL` to the trusted OpenAI-compatible HTTP or HTTPS base, including the path expected by LiteLLM (for example, `https://litellm.site.invalid/v1`). LibreChat sends inference directly to this URL using `apiKey: user_provided`. The endpoint name `LiteLLM` must match the credential name used by the backend. Keep the Jarvis MCP bearer and user header on the MCP connection only. Allow LibreChat egress to the configured Jarvis and LiteLLM ports. Add a workload-specific egress rule for a custom port.
+Set `ownerLLM.baseURL` to the trusted OpenAI-compatible HTTP or HTTPS base, including the path expected by LiteLLM (for example, `https://litellm.site.invalid/v1`). LibreChat sends inference directly to this URL using `apiKey: user_provided`. The endpoint name `LiteLLM` must match the credential name used by the backend. Allow LibreChat egress to the configured Jarvis and LiteLLM ports. Add a workload-specific egress rule for a custom port.
+
+## Private Jarvis MCP connection
+
+Onboarding configures a personal Jarvis credential in the owner’s LibreChat account. LibreChat uses it for Jarvis tools. Keep this credential separate from the personal LiteLLM key and the short-lived LibreChat JWT issued by Jibre. No shared service token or identity header is required.
+
+Configure the stock LibreChat server entry as follows for Compose. In Helm, use the release’s internal MCP Service hostname.
+
+```yaml
+mcpServers:
+  jarvis:
+    type: streamable-http
+    url: http://mcp:8000/api/mcp
+    startup: false
+    serverInstructions: true
+    headers:
+      Authorization: 'Bearer {{JARVIS_USER_KEY}}'
+    customUserVars:
+      JARVIS_USER_KEY:
+        title: Jarvis personal credential
+        description: Managed by Jarvis during onboarding.
+```
+
+Build `jarvis-mcp` from `./mcp/Dockerfile` with context `./mcp`. The private `mcp` service exposes `POST /api/mcp` and `GET /health` on port 8000. Only this service handles MCP initialization, ping, notifications, tool listing and tool calls. Keep both the MCP endpoint and the backend’s tool listener off public ingress.
+
+| MCP setting | Value |
+|---|---|
+| `MONGO_URL` | MongoDB URI with read-only access to `jarvis.mcp_credentials` |
+| `ORG_ID` | Same organization as the backend, defaulting to `default` |
+| `JARVIS_URL` | `http://be:8002` in Compose or the release-specific backend Service on port 8002 in Helm |
+| `LIBRECHAT_URL` | Same value as the backend uses to validate an optional `Origin` header |
+
+Generate each personal credential with `secrets.token_urlsafe(32)` (43 ASCII characters). Store one record per user in `jarvis.mcp_credentials` with the Jarvis UID as `_id`, organization as `org`, 24-hex-character LibreChat ID as `owner`, Boolean `active` and `digest` computed as `sha256(raw_token.encode("ascii")).hexdigest()`. Store no plaintext token in this collection. Enforce unique indexes on `(org, digest)` and `(org, owner)`.
+
+For every MCP request, the service requires exactly one bearer and resolves the active credential by organization and digest. It discards caller-supplied identity headers. For tool operations it forwards the same personal bearer to `POST /internal/tools` on the backend’s private port 8002. The JSON body contains the verified `uid`, `owner`, `org` and `operation` (`list` or `call`). Calls also carry the tool `name` and `arguments`.
+
+The backend independently hashes the bearer and checks the active credential, organization, exact owner binding, enrollment and permission flags on every operation. Identity fields alone cannot authorize a request. Successful lists return `{"tools":[...]}` and calls return the tool result under `output`, both with HTTP 200. Failures return safe HTTP errors. The MCP service translates these results into MCP responses.
 
 ## Private Jibre token service
 
-Jibre exposes only `POST /v1/token` on the private `JIBRE_URL` origin. The API or onboarding worker authorizes the operation and authenticates to Jibre with `Authorization: Bearer <JIBRE_TOKEN>`. The JSON body contains only the owner's email.
+Jibre exposes only `POST /v1/token` on the private `JIBRE_URL` origin. Jibre does not authenticate callers. The API or onboarding worker authorizes the operation and sends only the owner's email in the JSON body, without a service bearer.
 
 ```json
 {"email":"engineer@example.test"}
@@ -28,7 +64,7 @@ Jibre needs MongoDB permissions to read users and insert missing accounts. It st
 
 ## Deployment and upgrades
 
-Give Jibre a random `JIBRE_TOKEN` of at least 32 characters, the LibreChat database URI and the same `JWT_SECRET` used by LibreChat for access tokens. Treat Jibre as a trusted signer. Compromise of that secret permits user impersonation. Rotate it together with LibreChat. Keep refresh and credential encryption secrets exclusively in LibreChat. Never log tokens, authorization headers, keys or request bodies.
+Give Jibre the LibreChat database URI and the same `JWT_SECRET` used by LibreChat for access tokens. Treat Jibre as a trusted signer. Compromise of that secret permits user impersonation. Rotate it together with LibreChat. Keep refresh and credential encryption secrets exclusively in LibreChat. Never log tokens, authorization headers, keys or request bodies.
 
 Restrict Jibre to the API and onboarding worker. Allow Jibre to reach MongoDB. Allow the API and onboarding worker to reach LibreChat’s regular internal service. Use encrypted transport across hosts. Keep Jibre off public gateways and ingress. See [site configuration](helm-deployment.md).
 
