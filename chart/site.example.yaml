@@ -1,5 +1,7 @@
 # Example overlay for a site-managed HTTPS gateway and an existing search service.
 # Replace all hosts, peer selectors and Secret names with site values.
+# Retain newly stored source records for this many days.
+recordRetentionDays: 90
 global:
   imagePrefix: mirror.site.invalid/apps/
   librechat:
@@ -23,7 +25,11 @@ oidc:
 ownerLLM:
   baseURL: https://litellm.site.invalid/v1
   models: [gpt-4o-mini]  # Replace with approved LiteLLM aliases.
-# Send /chat and /branding to the frontend without stripping the prefix.
+# Route /static/, /chat and /branding unchanged to FE and /api/alfred/ to BE.
+# Place Alfred-Setup.exe, Alfred.dmg and alfred-linux under alfred/ at the claim root.
+# workloads:
+#   fe:
+#     staticExistingClaim: fe-static
 # Set both chat domains below to publicUrl plus /chat. Register the callback
 # at /chat/oauth/openid/callback. Restart chat pods after branding changes
 # so the mounted startup configuration is refreshed.
@@ -36,8 +42,11 @@ branding:
 ingress:
   # When Mattermost is enabled, route exactly /api/mattermost/action to
   # <release>-mattermost:8080 before the general /api rule. Preserve POST and body.
-  # Forward remaining /api traffic to the API, preserving the method and
-  # JSON confirmation body for DELETE /api/v1/overview/users/{uid}.
+  # Route public API calls and health only to <release>-be:8001.
+  # Preserve /api/alfred/ws and Authorization on the HTTP/1.1 WebSocket
+  # upgrade to that same port. Allow long-lived bidirectional connections.
+  # Keep 8000 (connectors), 8002 (gateway to BE) and connector 8091 private.
+  # Preserve the method and JSON confirmation body for DELETE /api/v1/overview/users/{uid}.
   enabled: false
 network:
   ingressFrom:
@@ -60,7 +69,7 @@ elasticCA:
 # (override with internalOrigins.librechat). The JWT is reusable for 60 seconds
 # (expires_in: 60). Jibre needs MongoDB access and makes no Chat HTTP calls.
 # Jibre reads MONGO_URI and the access-signing JWT_SECRET from the existing
-# Chat Secret, plus JIBRE_TOKEN from the API Secret. Keep refresh and
+# Chat Secret. Keep refresh and
 # credential encryption keys exclusive to LibreChat.
 # All Chat replicas must share writable ReadWriteMany storage for /app/uploads
 # and /app/client/public/images. Keep both mounts exclusive to Chat.
@@ -86,6 +95,7 @@ librechat:
 #   be: {existingConfigMap: oidc-trust, key: ca.pem}
 #   slack: {existingConfigMap: slack-trust, key: roots.crt}
 #   teams: {existingConfigMap: teams-trust}
+#   telegram: {existingConfigMap: telegram-trust}
 #   jabber: {existingConfigMap: xmpp-trust}
 #   mattermost: {existingConfigMap: mattermost-trust}
 # For Chat add -f librechat-ca.yaml and optionally supply
@@ -93,27 +103,33 @@ librechat:
 # ConfigMaps. Never include private keys. Restart consumers after rotating
 # existing ConfigMaps and restart Chat after changing its bundle.
 
-# Upgrade the backend, onboarding worker and LibreChat configuration together.
+# Mirror jarvis-mcp and create Secret jarvis-mcp with MONGO_URL using a
+# dedicated TLS account with only find on jarvis.mcp_credentials.
+# Match workloads.mcp.orgId to the API ORG_ID (default "default").
+# Set network.mcpMongoTo to your MongoDB peers. Keep these routes private:
+# LibreChat -> <release>-mcp:8000/api/mcp -> <release>-be:8002/internal/tools.
+# Jarvis provisions JARVIS_USER_KEY per user. Keep it out of Helm and Secrets.
+# Upgrade BE, onboarding, MCP and LibreChat configuration together.
 # Remove former managed endpoint and MCP entries from custom site overlays.
-# The endpoint is now LiteLLM. MCP selectors are workspace and workspace-inbound.
+# Use LiteLLM for models and jarvis for the single Jarvis MCP server.
 # Stored conversations, agents and per-user keys are not rewritten. Reconnect
 # each owner's key under LiteLLM through the normal credential flow and reselect
 # the new tools for affected agents. Start a new conversation if the old one
 # retains a retired selector. Keep history and credentials intact for rollback.
 
-# Before enabling slack, jabber, teams or mattermost, create a separate MongoDB
-# user per connector. Grant only the find action on database jarvis,
-# collection connector_credentials. Use TLS and a dedicated custom role.
-# Store that user's connection URI under MONGO_URL in the existing release
-# namespace Secret named by workloads.<connector>.secret. Override the key
-# with workloads.<connector>.mongoUrlKey. Preserve existing bearer keys.
+# For each enabled connector, including email, generate a separate random
+# key of at least 32 ASCII characters. Store CONNECTOR_CREDENTIAL_KEYS in
+# jarvis-api as a JSON object mapping platform names to their keys.
+# In each workloads.<connector>.secret store only its own CREDENTIAL_KEY
+# and a dedicated TLS MONGO_URL with find on jarvis.connector_credentials.
+# These keys encrypt stored credentials and never travel in HTTP headers.
 # For Mattermost, also set MONGODB_URI in jarvis-mattermost-worker for
 # the same MongoDB cluster as BE. Use separate credentials scoped to
 # jarvis.actions so BE can remove actions during user deletion.
 # Match workloads.mattermost.orgId to the BE organization.
 # Do not supply the BE database account, encryption key or messaging secrets.
 # Configure messaging accounts through BE. Connectors use the BE credential
-# ID to read the encrypted record and their existing bearer to decrypt it.
+# ID to read the encrypted record and their CREDENTIAL_KEY to decrypt it.
 # Restart affected connector Deployments after rotating Secret data.
 # Under network above, set connectorMongoTo to the MongoDB peers, e.g.
 #   connectorMongoTo:
@@ -123,12 +139,34 @@ librechat:
 
 # Teams is optional. Set teams.enabled to true after creating the release
 # namespace Secret jarvis-teams-mcp (override workloads.teams.secret).
-# Store distinct TEAMS_MCP_TOKEN and TEAMS_CONFIG_TOKEN values plus the
-# read-only MONGO_URL described above. BE reads only the two tokens.
-# BE calls TEAMS_MCP_URL on the private Teams Service at port 8000, path /mcp.
+# Supply CREDENTIAL_KEY and MONGO_URL as described above.
+# BE uses TEAMS_URL, JABBER_URL and TELEGRAM_URL for private HTTP calls
+# to /message and /onboarding on each enabled connector's port 8000.
 # The connector calls JARVIS_URL and needs HTTPS access to Microsoft sign-in
 # and Teams Web. Account for these destinations in network.httpsTo.teams.
 # Configure the dedicated work account username and password in Jarvis Admin.
 # Interactive sign-in is unsupported. No bot, app registration, browser
 # automation or personal ingestion is involved. Mirror jarvis-teams for
 # isolated registries. Teams still needs Microsoft cloud connectivity.
+
+# Set telegram.enabled to true after creating jarvis-telegram-mcp in the
+# release namespace with CREDENTIAL_KEY and MONGO_URL. Allow HTTPS to api.telegram.org
+# from BE (getMe for linking) and the connector (polling and sends). Include
+# Bot API peers in network.httpsTo.be and network.httpsTo.telegram when
+# restricting egress. No webhook or public ingress is needed. Keep one replica
+# with Recreate. Configure each bot token in Jarvis Admin only.
+
+# Set email.enabled=true after supplying the email CREDENTIAL_KEY and
+# read-only MONGO_URL in jarvis-email-worker.
+# Configure mail accounts in Jarvis Admin. Restrict network.mailTo to the
+# mail servers. Implicit TLS defaults to IMAPS 993 and SMTPS 465.
+
+# See STORAGE.md. Mirror both images below global.imagePrefix.
+storage:
+  rustfs:
+    rootSecret: site-rustfs-root
+    credentialsSecret: site-rustfs-api
+    storageClass: ""  # Cluster default
+    size: 20Gi
+  # To use an existing private bucket instead, set the complete Secret name.
+  # externalSecret: site-private-s3

@@ -16,6 +16,8 @@ dependencies:
     repository: oci://ghcr.io/librechat-ai/librechat-chart
   - name: be
     version: "0.1.0"
+  - name: mcp
+    version: "0.1.0"
   - name: jibre
     version: "0.1.0"
   - name: fe
@@ -32,6 +34,12 @@ dependencies:
   - name: teams
     version: "0.1.0"
     condition: teams.enabled
+  - name: telegram
+    version: "0.1.0"
+    condition: telegram.enabled
+  - name: email
+    version: "0.1.0"
+    condition: email.enabled
   - name: gs
     version: "0.1.0"
     condition: gs.enabled

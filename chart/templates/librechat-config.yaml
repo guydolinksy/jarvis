@@ -1,4 +1,4 @@
-{{- $origin := include "jarvis.backendTarget" (dict "origin" (include "jarvis.beOrigin" .) "url" .Values.internalOrigins.mcp) }}
+{{- $origin := printf "http://%s-mcp:8000" .Release.Name }}
 {{- $config := deepCopy .Values.chatConfig }}
 {{- $mcp := default dict $config.mcpSettings }}
 {{- $domains := default list $mcp.allowedDomains }}
@@ -6,13 +6,9 @@
 {{- $_ := set $mcp "allowedDomains" (uniq (append $domains $mcpHost)) }}
 {{- $_ := set $config "mcpSettings" $mcp }}
 {{- $servers := default dict $config.mcpServers }}
-{{- $mcpKey := required "Set librechatMcpTokenKey" .Values.librechatMcpTokenKey }}
-{{- if not (regexMatch "^[A-Za-z_][A-Za-z0-9_]*$" $mcpKey) }}
-{{- fail "librechatMcpTokenKey must be an environment variable name" }}
-{{- end }}
-{{- $headers := dict "Authorization" (printf "Bearer ${%s}" $mcpKey) "X-Jarvis-User" "{{LIBRECHAT_USER_ID}}" }}
-{{- $_ := set $servers "workspace" (dict "type" "streamable-http" "startup" false "url" (printf "%s/api/mcp" $origin) "headers" $headers) }}
-{{- $_ := set $servers "workspace-inbound" (dict "type" "streamable-http" "startup" false "url" (printf "%s/api/mcp/inbound" $origin) "headers" $headers) }}
+{{- $headers := dict "Authorization" "Bearer {{JARVIS_USER_KEY}}" }}
+{{- $vars := dict "JARVIS_USER_KEY" (dict "title" "Jarvis personal credential" "description" "Managed by Jarvis during onboarding.") }}
+{{- $_ := set $servers "jarvis" (dict "type" "streamable-http" "startup" false "serverInstructions" true "url" (printf "%s/api/mcp" $origin) "headers" $headers "customUserVars" $vars) }}
 {{- $_ := set $config "mcpServers" $servers }}
 {{- $models := .Values.ownerLLM.models }}
 {{- if or (not (kindIs "slice" $models)) (empty $models) }}
@@ -24,8 +20,8 @@
 {{- end }}
 {{- end }}
 {{- $base := include "jarvis.backendTarget" (dict "url" .Values.ownerLLM.baseURL "allowPath" true) }}
-{{- if or (hasKey .Values.librechat.librechat.configEnv $mcpKey) (hasKey .Values.librechat.librechat.configEnv "LITELLM_MASTER_KEY") }}
-{{- fail "Keep the MCP token in the Chat Secret and provisioning credentials in the API Secret" }}
+{{- if hasKey .Values.librechat.librechat.configEnv "LITELLM_MASTER_KEY" }}
+{{- fail "Keep provisioning credentials in the API Secret" }}
 {{- end }}
 {{- $endpoints := default dict $config.endpoints }}
 {{- $custom := default list $endpoints.custom }}

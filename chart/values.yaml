@@ -11,9 +11,11 @@ oidc:
 # BE uses this only for OIDC. For LibreChat also apply librechat-ca.yaml.
 trust:
   be: {pem: "", existingConfigMap: "", key: ca.pem}
+  email: {pem: "", existingConfigMap: "", key: ca.pem}
   slack: {pem: "", existingConfigMap: "", key: ca.pem}
   jabber: {pem: "", existingConfigMap: "", key: ca.pem}
   teams: {pem: "", existingConfigMap: "", key: ca.pem}
+  telegram: {pem: "", existingConfigMap: "", key: ca.pem}
   mattermost: {pem: "", existingConfigMap: "", key: ca.pem}
   librechat: {pem: ""}
 # One release per namespace. Override hosts, image prefix and Secret names per site.
@@ -22,6 +24,8 @@ gs:
 # Each enabled connector is deployed and listed in the admin Add catalog.
 # Helm sets CONNECTORS_ENABLED on backend workloads from these flags (default []).
 # Enabling a platform creates no account. Add accounts in management after deployment.
+email:
+  enabled: false
 slack:
   enabled: false
   requireOptInChannels: []
@@ -29,6 +33,9 @@ jabber:
   enabled: false
   requireOptInChannels: []
 teams:
+  enabled: false
+  requireOptInChannels: []
+telegram:
   enabled: false
   requireOptInChannels: []
 mattermost:
@@ -44,14 +51,9 @@ branding:
   logo: ""
   favicon: ""
 # Empty origins use private HTTP Services. Override with HTTP or HTTPS origins.
-ingestUrl: ""
-# Connectors use the release BE Service directly over HTTP on port 8000.
 internalOrigins:
-  mcp: ""  # LibreChat to Jarvis. The chart appends the MCP routes.
   jibre: ""
   librechat: ""  # Stock internal API for BE and onboarding
-  teams: ""  # The chart appends /mcp.
-  jabber: ""  # The chart appends /mcp.
 podSecurityContext:
   runAsNonRoot: true
   fsGroup: 10001
@@ -78,15 +80,19 @@ ingress:
   host: management.example.org
   className: ""
   tlsSecret: jarvis-tls
+  # Supply site-specific WebSocket upgrade and idle timeout settings here
+  # if required by the controller for /api/alfred/ws.
   annotations: {}
 network:
-  # The private Jibre policy stays in force even with site-managed policies.
+  # Disabling this retains Jibre and MCP policies and BE and connector ingress rules.
   enabled: true
   # Replace with peers for the actual ingress controller or gateway.
   ingressFrom:
     - podSelector: {}  # Same namespace only until site peers are supplied.
   # Restrict connector MongoDB egress to site NetworkPolicy peers.
   connectorMongoTo: []
+  # Restrict the gateway's read-only MongoDB connection to site peers.
+  mcpMongoTo: []
   ports:
     dns: 53
     http: 80
@@ -94,6 +100,8 @@ network:
     mongo: 27017
     ldaps: 636
     xmpp: 5222
+    imaps: 993
+    smtps: 465
     redis: 6379
     elastic: 9200
   # Optional NetworkPolicy peers for both HTTP and HTTPS rules, keyed by workload.
@@ -101,23 +109,33 @@ network:
   httpsTo: {}
   # Optional peers for the configured Cisco XMPP session.
   xmppTo: []
+  # Restrict implicit TLS to the configured mail servers.
+  mailTo: []
   # A component entry replaces all generated egress rules for that component.
   egressByComponent: {}
   additionalEgress: []
 resources:
   requests: {cpu: 100m, memory: 128Mi}
   limits: {memory: 512Mi}
+# Positive integer for new source records only. See STORAGE.md.
+recordRetentionDays: 90
 workloads:
+  mcp:
+    replicas: 2
+    port: 8000
+    health: /health
+    orgId: "default"  # Match BE's ORG_ID.
+    secret: jarvis-mcp
+    mongoUrlKey: MONGO_URL
   jibre:
     replicas: 1
     port: 8000
-    # Keys in global.librechat.existingSecretName and workloads.be.secret.
+    # MongoDB key in global.librechat.existingSecretName.
     mongoUriKey: MONGO_URI
-    tokenKey: JIBRE_TOKEN
   be:
     command: ["python", "-m", "jarvis", "api"]
     replicas: 2
-    port: 8000
+    port: 8001  # Public API and health. Private connector and MCP ports are fixed.
     health: /api/health
     secret: jarvis-api
   indexer:
@@ -133,32 +151,40 @@ workloads:
     replicas: 1
     secret: jarvis-onboarding
   fe:
+    # Optional existing claim for /static/. Put Alfred installers under alfred/.
+    staticExistingClaim: ""
     replicas: 2
     port: 8080
     health: /healthz
+  email:
+    replicas: 1
+    strategy: Recreate
+    secret: jarvis-email-worker
+    mongoUrlKey: MONGO_URL
   slack:
     replicas: 1
     strategy: Recreate
     secret: jarvis-slack-worker
     mongoUrlKey: MONGO_URL
-    tokenKey: JARVIS_WORKER_TOKEN
   jabber:
-    # One persistent service-account session for direct chats and MCP sends.
+    # One persistent service-account session for chats and HTTP sends.
     replicas: 1
     strategy: Recreate
     port: 8000
     secret: jarvis-jabber-mcp
     mongoUrlKey: MONGO_URL
-    mcpTokenKey: JABBER_MCP_TOKEN
-    configTokenKey: JABBER_CONFIG_TOKEN
   teams:
     replicas: 1
     strategy: Recreate
     port: 8000
     secret: jarvis-teams-mcp
     mongoUrlKey: MONGO_URL
-    mcpTokenKey: TEAMS_MCP_TOKEN
-    configTokenKey: TEAMS_CONFIG_TOKEN
+  telegram:
+    replicas: 1
+    strategy: Recreate
+    port: 8000
+    secret: jarvis-telegram-mcp
+    mongoUrlKey: MONGO_URL
   mattermost:
     replicas: 1
     strategy: Recreate
@@ -167,7 +193,6 @@ workloads:
     actionUriKey: MONGODB_URI
     secret: jarvis-mattermost-worker
     mongoUrlKey: MONGO_URL
-    tokenKey: JARVIS_WORKER_TOKEN
 elastic:
   enabled: true
   fullnameOverride: jarvis-search
@@ -263,20 +288,35 @@ librechat:
   volumeMounts:
     - name: uploads
       mountPath: /app/uploads
-# First model is the onboarding and new-channel default. Use LiteLLM aliases.
+# The first LiteLLM alias is the default for agent creation, onboarding and new channels.
 ownerLLM:
   baseURL: https://litellm.example.org/v1  # OpenAI-compatible HTTP or HTTPS base, without credentials.
   models: [gpt-4o-mini]
-# Environment key supplied by global.librechat.existingSecretName.
-librechatMcpTokenKey: JARVIS_MCP_TOKEN
 # Non-secret LibreChat options merged with the mandatory identity-bound Jarvis server.
 chatConfig:
   version: "1.3.19"
   interface:
-    schedules: false
+    schedules:
+      use: true
+      create: true
   cache: true
   endpoints:
     agents:
       remoteApi:
         background:
           enabled: true
+
+# See STORAGE.md for the two release-namespace Secrets and external alternative.
+storage:
+  # Supplying a complete S3 Secret replaces bundled RustFS and its bootstrap.
+  externalSecret: ""
+  rustfs:
+    rootSecret: jarvis-rustfs-root
+    credentialsSecret: jarvis-rustfs-api
+    image: rustfs/rustfs:1.1.0
+    clientImage: rustfs/rc:v0.1.40
+    storageClass: ""
+    size: 20Gi
+    resources:
+      requests: {cpu: 100m, memory: 256Mi}
+      limits: {memory: 1Gi}

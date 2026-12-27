@@ -1,0 +1,182 @@
+{{- if not .Values.storage.externalSecret }}
+{{- $r := .Values.storage.rustfs }}
+{{- $root := required "Set storage.rustfs.rootSecret" $r.rootSecret }}
+{{- $api := required "Set storage.rustfs.credentialsSecret" $r.credentialsSecret }}
+{{- range $component, $w := .Values.workloads }}
+{{- if eq $root (default "" $w.secret) }}
+{{- fail (printf "Keep the RustFS root Secret out of workloads.%s.secret" $component) }}
+{{- end }}
+{{- end }}
+{{- if eq $root $api }}
+{{- fail "Use a dedicated RustFS root Secret separate from API credentials" }}
+{{- end }}
+{{- $name := printf "%s-rustfs" .Release.Name }}
+{{- $labels := dict "app.kubernetes.io/instance" .Release.Name "jarvis.io/component" "rustfs" }}
+{{- $job := dict "app.kubernetes.io/instance" .Release.Name "jarvis.io/component" "rustfs-bootstrap" }}
+{{- $pod := mergeOverwrite (deepCopy .Values.podSecurityContext) (dict "runAsUser" 10001 "runAsGroup" 10001) }}
+apiVersion: v1
+kind: Secret
+metadata:
+  name: {{ .Release.Name }}-s3
+  namespace: {{ .Release.Namespace }}
+type: Opaque
+stringData:
+  JARVIS_S3_ENDPOINT: http://{{ $name }}:9000
+  JARVIS_S3_REGION: us-east-1
+  JARVIS_S3_BUCKET: jarvis-private
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ $name }}
+  namespace: {{ .Release.Namespace }}
+spec:
+  clusterIP: None
+  selector: {{ toJson $labels }}
+  ports: [{name: s3, port: 9000}]
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: {{ $name }}
+  namespace: {{ .Release.Namespace }}
+spec:
+  serviceName: {{ $name }}
+  replicas: 1
+  selector:
+    matchLabels: {{ toJson $labels }}
+  volumeClaimTemplates:
+    - metadata: {name: data}
+      spec:
+        accessModes: [ReadWriteOnce]
+        {{- with $r.storageClass }}
+        storageClassName: {{ . | quote }}
+        {{- end }}
+        resources:
+          requests: {storage: {{ $r.size | quote }}}
+  template:
+    metadata:
+      labels: {{ toJson $labels }}
+    spec:
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      imagePullSecrets: {{ toJson .Values.imagePullSecrets }}
+      securityContext: {{ toJson $pod }}
+      nodeSelector: {{ toJson .Values.nodeSelector }}
+      tolerations: {{ toJson .Values.tolerations }}
+      affinity: {{ toJson .Values.affinity }}
+      containers:
+        - name: rustfs
+          image: {{ printf "%s%s" .Values.global.imagePrefix $r.image | quote }}
+          imagePullPolicy: {{ .Values.imagePullPolicy }}
+          securityContext: {{ toJson .Values.containerSecurityContext }}
+          resources: {{ toJson $r.resources }}
+          ports: [{name: s3, containerPort: 9000}]
+          readinessProbe:
+            tcpSocket: {port: s3}
+          env:
+            - {name: RUSTFS_CONSOLE_ENABLE, value: "false"}
+            - {name: RUSTFS_REGION, value: us-east-1}
+            - {name: RUSTFS_VOLUMES, value: /data}
+            - {name: RUSTFS_OBS_LOG_DIRECTORY, value: /tmp/logs}
+            {{- range $key := list "RUSTFS_ACCESS_KEY" "RUSTFS_SECRET_KEY" }}
+            - name: {{ $key }}
+              valueFrom:
+                secretKeyRef: {name: {{ $root | quote }}, key: {{ $key }}}
+            {{- end }}
+          volumeMounts:
+            - {name: data, mountPath: /data}
+            - {name: tmp, mountPath: /tmp}
+      volumes:
+        - name: tmp
+          emptyDir: {}
+---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: {{ .Release.Name }}-s3-{{ .Release.Revision }}
+  namespace: {{ .Release.Namespace }}
+spec:
+  activeDeadlineSeconds: 600
+  backoffLimit: 9
+  template:
+    metadata:
+      labels: {{ toJson $job }}
+    spec:
+      restartPolicy: Never
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      imagePullSecrets: {{ toJson .Values.imagePullSecrets }}
+      securityContext: {{ toJson $pod }}
+      nodeSelector: {{ toJson .Values.nodeSelector }}
+      tolerations: {{ toJson .Values.tolerations }}
+      affinity: {{ toJson .Values.affinity }}
+      containers:
+        - name: bootstrap
+          image: {{ printf "%s%s" .Values.global.imagePrefix $r.clientImage | quote }}
+          imagePullPolicy: {{ .Values.imagePullPolicy }}
+          securityContext: {{ toJson .Values.containerSecurityContext }}
+          resources: {{ toJson .Values.resources }}
+          command: ["/bin/sh", "-ec"]
+          args:
+            - |
+              {{- .Files.Get "files/rustfs-bootstrap.sh" | nindent 14 }}
+          env:
+            - {name: HOME, value: /tmp}
+            {{- range $key := list "RUSTFS_ACCESS_KEY" "RUSTFS_SECRET_KEY" }}
+            - name: {{ $key }}
+              valueFrom:
+                secretKeyRef: {name: {{ $root | quote }}, key: {{ $key }}}
+            {{- end }}
+            {{- range $key := list "JARVIS_S3_ACCESS_KEY" "JARVIS_S3_SECRET_KEY" }}
+            - name: {{ $key }}
+              valueFrom:
+                secretKeyRef: {name: {{ $api | quote }}, key: {{ $key }}}
+            {{- end }}
+            - name: JARVIS_S3_ENDPOINT
+              valueFrom:
+                secretKeyRef: {name: {{ .Release.Name }}-s3, key: JARVIS_S3_ENDPOINT}
+          volumeMounts:
+            - {name: tmp, mountPath: /tmp}
+      volumes:
+        - name: tmp
+          emptyDir: {medium: Memory}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ $name }}
+  namespace: {{ .Release.Namespace }}
+spec:
+  podSelector:
+    matchLabels: {{ toJson $labels }}
+  policyTypes: [Ingress, Egress]
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/instance: {{ .Release.Name }}
+            matchExpressions:
+              - {key: jarvis.io/component, operator: In, values: [be, indexer, scraper, rustfs-bootstrap]}
+      ports: [{protocol: TCP, port: 9000}]
+  egress: []
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ $name }}-bootstrap
+  namespace: {{ .Release.Namespace }}
+spec:
+  podSelector:
+    matchLabels: {{ toJson $job }}
+  policyTypes: [Ingress, Egress]
+  ingress: []
+  egress:
+    - ports:
+        - {protocol: UDP, port: {{ .Values.network.ports.dns }}}
+        - {protocol: TCP, port: {{ .Values.network.ports.dns }}}
+    - to:
+        - podSelector:
+            matchLabels: {{ toJson $labels }}
+      ports: [{protocol: TCP, port: 9000}]
+{{- end }}

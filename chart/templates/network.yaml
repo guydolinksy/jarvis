@@ -1,26 +1,27 @@
-{{- $beOrigin := include "jarvis.beOrigin" . }}
+{{- $connectors := list "slack" "jabber" "mattermost" "teams" "telegram" "email" }}
 {{- $beClients := list }}
-{{- if eq (include "jarvis.backendTarget" (dict "origin" $beOrigin "url" .Values.internalOrigins.mcp)) $beOrigin }}
-{{- $beClients = append $beClients "librechat" }}
-{{- end }}
-{{- range $platform := list "slack" "jabber" "mattermost" "teams" }}
+{{- range $platform := $connectors }}
 {{- if get (default dict (index $.Values $platform)) "enabled" }}
 {{- $beClients = append $beClients $platform }}
 {{- end }}
 {{- end }}
 {{- $ports := .Values.network.ports }}
-{{- if eq (include "jarvis.backendTarget" (dict "origin" $beOrigin "url" .Values.ingestUrl)) $beOrigin }}
-{{- $beClients = append $beClients "scraper" }}
-{{- end }}
-{{- $workloads := dict "jibre" .Values.workloads.jibre }}
+{{- $workloads := dict "jibre" .Values.workloads.jibre "be" .Values.workloads.be "mcp" .Values.workloads.mcp }}
 {{- if .Values.network.enabled }}
 {{- $workloads = merge (dict "librechat" (dict "port" .Values.librechat.service.containerPort)) (deepCopy .Values.workloads) }}
 {{- if .Values.gs.enabled }}
 {{- $_ := set $workloads "gs" (dict) }}
 {{- end }}
+{{- else }}
+{{- range $platform := $connectors }}
+{{- $_ := set $workloads $platform (index $.Values.workloads $platform) }}
+{{- end }}
 {{- end }}
 {{- range $component, $w := $workloads }}
-{{- if or (not (has $component (list "slack" "jabber" "mattermost" "teams"))) (get (default dict (index $.Values $component)) "enabled") }}
+{{- if or (not (has $component $connectors)) (get (default dict (index $.Values $component)) "enabled") }}
+{{- $connector := has $component $connectors }}
+{{- $imports := has $component (list "be" "indexer" "scraper") }}
+{{- $ingressOnly := and (or $connector (eq $component "be")) (not $.Values.network.enabled) }}
 ---
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
@@ -32,16 +33,25 @@ spec:
     matchLabels:
       app.kubernetes.io/instance: {{ $.Release.Name }}
       jarvis.io/component: {{ $component }}
-  policyTypes: [Ingress, Egress]
-  {{- if $w.port }}
+  policyTypes: {{ ternary "[Ingress]" "[Ingress, Egress]" $ingressOnly }}
+  {{- if or $w.port $connector }}
   ingress:
-    {{- if eq $component "librechat" }}
+    {{- if $connector }}
     - from:
         - podSelector:
             matchLabels:
               app.kubernetes.io/instance: {{ $.Release.Name }}
-              jarvis.io/component: fe
-    {{- else if has $component (list "jabber" "teams" "jibre") }}
+              jarvis.io/component: be
+      ports: [{protocol: TCP, port: 8091}]
+    {{- end }}
+    {{- if $w.port }}
+    {{- if has $component (list "librechat" "mcp") }}
+    - from:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/instance: {{ $.Release.Name }}
+              jarvis.io/component: {{ ternary "librechat" "fe" (eq $component "mcp") }}
+    {{- else if has $component (list "jabber" "teams" "telegram" "jibre") }}
     - from:
         - podSelector:
             matchLabels:
@@ -58,14 +68,22 @@ spec:
     {{- end }}
       ports:
         - {protocol: TCP, port: {{ $w.port }}}
-    {{- if and (eq $component "be") $beClients }}
+    {{- if eq $component "be" }}
+    - from:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/instance: {{ $.Release.Name }}
+              jarvis.io/component: mcp
+      ports: [{protocol: TCP, port: 8002}]
+    {{- if $beClients }}
     - from:
         - podSelector:
             matchLabels:
               app.kubernetes.io/instance: {{ $.Release.Name }}
             matchExpressions:
               - {key: jarvis.io/component, operator: In, values: {{ toJson $beClients }}}
-      ports: [{protocol: TCP, port: {{ $w.port }}}]
+      ports: [{protocol: TCP, port: 8000}]
+    {{- end }}
     {{- end }}
     {{- if eq $component "librechat" }}
     - from:
@@ -76,9 +94,11 @@ spec:
               - {key: jarvis.io/component, operator: In, values: [be, onboarding]}
       ports: [{protocol: TCP, port: {{ $w.port }}}]
     {{- end }}
+    {{- end }}
   {{- else }}
   ingress: []
   {{- end }}
+  {{- if $ingressOnly }}{{ continue }}{{ end }}
   {{- if hasKey $.Values.network.egressByComponent $component }}
   egress: {{ toJson (index $.Values.network.egressByComponent $component) }}
   {{- else if eq $component "fe" }}
@@ -106,6 +126,18 @@ spec:
       {{- with $.Values.gs.directoryTo }}
       to: {{ toJson . }}
       {{- end }}
+    {{- else if eq $component "mcp" }}
+    - ports: [{protocol: TCP, port: {{ $ports.mongo }}}]
+      {{- with $.Values.network.mcpMongoTo }}
+      to: {{ toJson . }}
+      {{- end }}
+    {{- else if eq $component "email" }}
+    - ports:
+        - {protocol: TCP, port: {{ $ports.imaps }}}
+        - {protocol: TCP, port: {{ $ports.smtps }}}
+      {{- with $.Values.network.mailTo }}
+      to: {{ toJson . }}
+      {{- end }}
     {{- else if ne $component "jibre" }}
     - ports:
         - {protocol: TCP, port: {{ $ports.http }}}
@@ -114,19 +146,19 @@ spec:
       to: {{ toJson . }}
       {{- end }}
     {{- end }}
-    {{- if has $component (list "slack" "jabber" "mattermost" "teams") }}
+    {{- if $connector }}
     - ports: [{protocol: TCP, port: {{ $ports.mongo }}}]
       {{- with $.Values.network.connectorMongoTo }}
       to: {{ toJson . }}
       {{- end }}
     {{- end }}
-    {{- if has $component (list "be" "indexer" "onboarding" "librechat" "jibre") }}
+    {{- if has $component (list "be" "indexer" "scraper" "onboarding" "librechat" "jibre") }}
     - ports:
         - {protocol: TCP, port: {{ $ports.mongo }}}
         {{- if eq $component "librechat" }}
         - {protocol: TCP, port: {{ $ports.redis }}}
         {{- end }}
-        {{- if and (not $.Values.elastic.enabled) (has $component (list "be" "indexer")) }}
+        {{- if and (not $.Values.elastic.enabled) $imports }}
         - {protocol: TCP, port: {{ $ports.elastic }}}
         {{- end }}
     {{- else if eq $component "jabber" }}
@@ -136,20 +168,28 @@ spec:
       to: {{ toJson . }}
       {{- end }}
     {{- end }}
-    {{- if and $.Values.elastic.enabled (has $component (list "be" "indexer")) }}
+    {{- if and $.Values.elastic.enabled $imports }}
     - to:
         - podSelector:
             matchLabels:
               elasticsearch.k8s.elastic.co/cluster-name: {{ $.Values.elastic.fullnameOverride }}
       ports: [{protocol: TCP, port: {{ $ports.elastic }}}]
     {{- end }}
-    {{- if has $component $beClients }}
+    {{- if eq $component "librechat" }}
+    - to:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/instance: {{ $.Release.Name }}
+              jarvis.io/component: mcp
+      ports: [{protocol: TCP, port: 8000}]
+    {{- end }}
+    {{- if or $connector (eq $component "mcp") }}
     - to:
         - podSelector:
             matchLabels:
               app.kubernetes.io/instance: {{ $.Release.Name }}
               jarvis.io/component: be
-      ports: [{protocol: TCP, port: {{ $.Values.workloads.be.port }}}]
+      ports: [{protocol: TCP, port: {{ ternary 8000 8002 $connector }}}]
     {{- end }}
     {{- if has $component (list "be" "onboarding") }}
     - to:
@@ -166,17 +206,29 @@ spec:
               jarvis.io/component: jibre
       ports: [{protocol: TCP, port: {{ $.Values.workloads.jibre.port }}}]
     {{- end }}
-    {{- range $platform := list "jabber" "teams" }}
+    {{- if and $imports (not $.Values.storage.externalSecret) }}
+    - to:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/instance: {{ $.Release.Name }}
+              jarvis.io/component: rustfs
+      ports: [{protocol: TCP, port: 9000}]
+    {{- end }}
+    {{- range $platform := $connectors }}
     {{- if and (get (default dict (index $.Values $platform)) "enabled") (eq $component "be") }}
     - to:
         - podSelector:
             matchLabels:
               app.kubernetes.io/instance: {{ $.Release.Name }}
               jarvis.io/component: {{ $platform }}
-      ports: [{protocol: TCP, port: 8000}]
+      ports:
+        - {protocol: TCP, port: 8091}
+        {{- if has $platform (list "jabber" "teams" "telegram") }}
+        - {protocol: TCP, port: 8000}
+        {{- end }}
     {{- end }}
     {{- end }}
-    {{- if not (has $component (list "jibre" "gs")) }}
+    {{- if not (has $component (list "jibre" "gs" "mcp")) }}
     {{- with $.Values.network.additionalEgress }}
     {{- toYaml . | nindent 4 }}
     {{- end }}

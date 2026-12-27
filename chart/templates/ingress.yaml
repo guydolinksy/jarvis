@@ -20,6 +20,14 @@ spec:
     - host: {{ required "ingress.host is required" .Values.ingress.host | quote }}
       http:
         paths:
+          {{- $alfredWS := "/api/alfred/ws" }}
+          - path: {{ $alfredWS | quote }}
+            pathType: Exact
+            backend:
+              service:
+                name: {{ .Release.Name }}-be
+                port:
+                  number: {{ .Values.workloads.be.port }}
           {{- $action := include "jarvis.mattermostActionPath" . }}
           {{- $mattermost := get (default dict .Values.mattermost) "enabled" }}
           {{- if $mattermost }}
@@ -31,12 +39,31 @@ spec:
                 port:
                   number: {{ .Values.workloads.mattermost.port }}
           {{- end }}
-          {{- range .Values.ingress.paths }}
-          {{- if or (eq .component "mattermost") (and $mattermost (eq .path $action)) }}
-          {{- fail "The chart manages the exact Mattermost action route automatically" }}
+          {{- $managedRoutes := dict "/static/" "fe" "/api/alfred/" "be" }}
+          {{- range $path, $component := $managedRoutes }}
+          {{- $w := index $.Values.workloads $component }}
+          - path: {{ $path | quote }}
+            pathType: Prefix
+            backend:
+              service:
+                name: {{ $.Release.Name }}-{{ $component }}
+                port:
+                  number: {{ default $w.port $w.servicePort }}
           {{- end }}
-          {{- if has .component (list "jabber" "teams" "jibre" "librechat-internal") }}
-          {{- fail "Jabber MCP, Teams MCP, Jibre and the internal Chat Service are internal only" }}
+          {{- range $route := .Values.ingress.paths }}
+          {{- $path := printf "%s/" (trimSuffix "/" .path) }}
+          {{- range $prefix, $target := $managedRoutes }}
+          {{- if and (hasPrefix $prefix $path) (ne $target $route.component) }}
+          {{- fail (printf "Route %s to %s" $prefix $target) }}
+          {{- end }}
+          {{- end }}
+          {{- if hasKey $managedRoutes $path }}{{ continue }}{{ end }}
+          {{- if eq .path $alfredWS }}{{ continue }}{{ end }}
+          {{- if not (has .component (list "be" "fe")) }}
+          {{- fail "Only the public BE listener and FE accept custom ingress routes" }}
+          {{- end }}
+          {{- if and $mattermost (eq .path $action) }}
+          {{- fail "The chart manages the exact Mattermost action route automatically" }}
           {{- end }}
           {{- $w := index $.Values.workloads .component }}
           - path: {{ .path | quote }}
