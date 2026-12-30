@@ -30,22 +30,23 @@ The browser loads GET /api/v1/me using the session cookie. A missing or expired 
 
 | Screen | Access | Backend calls |
 | --- | --- | --- |
-| #overview | Administrator | GET /overview/users, /discovery and /analytics, GET/POST /cohorts, PUT/DELETE /cohorts/{id}, GET/PUT /admin/walk-in-error, GET/POST /admin/resources and PUT/DELETE /admin/resources/{id} for skills, POST /onboarding/direct and /onboarding/again, DELETE /overview/users/{uid}, GET /settings/connectors, GET/POST /settings/{platform}, PUT/PATCH/DELETE /settings/{platform}/{config_id}, POST /settings/mattermost/verify |
+| #overview | Administrator | GET /overview/users, /discovery and /analytics, GET/POST /cohorts, PUT/DELETE /cohorts/{id}, GET/PUT /admin/walk-in-error, GET/POST /admin/resources and PUT/DELETE /admin/resources/{id} for skills, POST /onboarding/direct and /onboarding/again, DELETE /overview/users/{uid}, GET /settings/connectors, GET/POST /settings/{platform}, PUT/PATCH/DELETE /settings/{platform}/{config_id}, POST /settings/mattermost/verify and /settings/graph/{config_id}/authorize |
 | #search | Signed in | POST /search |
 | #calendar | Signed in, owner only | GET /calendar/events with start, end and optional cursor |
 | #library | Signed in | GET /resources and /resources/{id}, POST /resources/{id}/pull, GET /copies and /copies/{id} |
 | #catalog | Administrator | GET and POST /admin/resources, PUT and DELETE /admin/resources/{id} |
-| #connections | Signed in | POST /api/alfred/preview and /api/alfred/register, GET /api/alfred/devices, DELETE /api/alfred/devices/{id}, GET and POST /settings/telegram/links, POST /settings/telegram/links/confirm, GET /platforms and /onboarding, PUT and DELETE /platforms/{platform}, POST /platforms/mattermost/token and /platforms/{platform}/mine, POST and DELETE /alfred/jabber/token, GET/POST/DELETE /alfred/outlook/token |
+| #connections | Signed in | POST /api/alfred/preview and /api/alfred/register, GET /api/alfred/devices, DELETE /api/alfred/devices/{id}, GET and POST /settings/telegram/links, POST /settings/telegram/links/confirm, GET /platforms and /onboarding, PUT and DELETE /platforms/{platform}, POST /platforms/mattermost/token and /platforms/mattermost/mine, POST /platforms/graph/{config_id}/authorize, PUT and DELETE /platforms/graph/{config_id}, POST and DELETE /alfred/jabber/token, GET/POST/DELETE /alfred/outlook/token |
 | #restrictions | Signed in | GET and PUT /settings/restrictions, GET /settings/primary-connection and /settings/chats for suggestions |
 | #settings | Signed in | GET /settings, PUT /settings/prompt and PUT /settings/litellm, GET and PUT /settings/chats, PUT /settings/chats/policy |
 
-The backend enforces roles and document access. The UI displays only configured flags for existing credentials. The Mattermost setup wizard holds a verified token in memory until save or cancellation. Other key and credential inputs are cleared on submission, including on failure. The browser does not persist credentials in application storage or display API error bodies. Search results and provenance are rendered as text.
+The backend enforces roles and document access. The UI displays only configured flags for existing credentials. The Mattermost setup wizard holds a verified token in memory until save or cancellation. Other key and credential inputs are cleared on submission, including on failure. The browser does not persist credentials in application storage or display raw API error bodies. Only allowlisted connector diagnostics are shown for configuration errors. Search results and provenance are rendered as text.
 
 ## Site branding
 
 The frontend serves three public files under `/branding/`. Override individual files in `/srv/jarvis/branding/` at deployment. Keep the other bundled files in place. No rebuild is needed.
 
-- `site.json` defaults to `{"name":"Assistant","title":"Management"}`. The navigation bar uses `name`. Browser tabs show the current page followed by `title`. Missing or blank values retain neutral defaults.
+- `site.json` contains one field and defaults to `{"name":"Assistant"}`. Set `{"name":"Jarvis"}` or `{"name":"Donna"}` and reload. The initial HTML title is Assistant. Once loaded, the console shows the site name alone before sign-in and appends it to each signed-in page title, for example `Calendar | Donna`. A missing, blank or non-string name or an unreadable file leaves Assistant as the default.
+- Helm uses `branding.name` for this file, the Chat title (for example `Chat | Donna`), installed app name and backend `SITE_NAME`. Navigation, the Slack app and bot manifest, Mattermost consent and private chat invitations use the same name. Existing Slack apps keep their saved names.
 - `logo.svg` is the navigation image, displayed at 34 × 34 pixels on a dark background.
 - `favicon.svg` is the browser icon.
 
@@ -77,11 +78,21 @@ Users → Onboard user lists current LDAP users awaiting first enrollment. The p
 
 ## Restrictions
 
-Add, edit or remove category, connection and channel rows. Describe categories for a future classifier of outbound text. Pick a platform and exact connection ID, then a channel ID within that connection. Suggestions come from your connections and chats. Manual IDs are unverified. Configuration IDs require 32 lowercase hexadecimal characters. Channel IDs accept 1–512 characters without surrounding whitespace, line breaks or null characters. Category names and descriptions allow 1–160 and 1–4,000 characters respectively after trimming. Changing a platform clears the connection and channel. Changing a connection clears the channel.
+Add, edit or remove category, connection and channel rows. Describe which outgoing messages each category covers. Pick a platform and exact connection ID, then a channel ID within that connection. Suggestions come from your connections and chats. Manual IDs are unverified. Configuration IDs require 32 lowercase hexadecimal characters. Channel IDs accept 1–512 characters without surrounding whitespace, line breaks or null characters. Category names and descriptions allow 1–160 and 1–4,000 characters respectively after trimming. Changing a platform clears the connection and channel. Changing a connection clears the channel.
 
-**Send as Me** and **Send as 🧞** are independent and start at **Ask**. The most specific matching scope would win, in order of channel, connection, then category. Within that scope, Drop would block, Ask would require approval and Allow would permit sending, in that priority order.
+The console displays the rules returned by `GET /settings/restrictions`. If you have no saved settings, the list is empty. Opening the tab creates no rules.
 
-Choose **Save restrictions** to save up to 200 rules to your account. Removing every rule and saving clears the list. GET and PUT use `{"rules":[...]}` with lowercase `me` and `assistant` decisions and the fields for each scope. The server determines the owner. Unsaved edits survive console navigation in this tab until reload, tab closure or sign-out. Failed saves leave edits available. Connectors do not yet classify messages or enforce saved rules.
+Only the onboarding skill supplies **clear intent** as the first editable category, limited to trusted private chats. It calls the owner-scoped Jarvis MCP tool `restrictions_initialize({rules:[...]})`, which returns `{created:boolean}`. Initialization creates settings only when absent. It preserves your edits and any deliberately saved empty list.
+
+Each row has a **Trusted private only** checkbox. When checked, the rule applies only to a request from a trusted private chat. Message context can help identify intent but cannot establish trust. Manually added rows and saved rows without `trusted_private_only` start unchecked.
+
+**Send as Me** and **Send as 🧞** are independent and start at **Ask** for manually added rows. The most specific matching scope wins, in order of channel, connection, then category. Within that scope, the strictest choice wins. **Drop** blocks the message. **Ask** blocks the proposed send and forwards one private approval request to your verified primary DM. **Allow** permits sending only after authorization and a check for newer messages at the destination.
+
+If the request originated in your verified primary DM, Jarvis skips forwarding. If that chat is missing or unreachable, Jarvis drops the request without trying another route. A queued request does not confirm delivery.
+
+The native LibreChat skill **Approval Replies** interprets your reply in your verified primary DM. If you clearly approve one identifiable proposal, the skill reissues it once with the same sender, configuration, destination, text and original `at` timestamp. Jarvis rechecks current authorization, Restrictions and freshness. A newer message at the destination blocks the send. Another **Ask** stops the attempt. A refusal, an ambiguous reply or a requested edit does not authorize the original proposal.
+
+Choose **Save restrictions** to save up to 200 rules to your account. Removing every rule and saving clears the list. GET and PUT use `{"rules":[...]}` with lowercase `me` and `assistant` decisions, the boolean `trusted_private_only` and the fields for each scope. The server determines the owner. Unsaved edits survive console navigation in this tab until reload, tab closure or sign-out. Failed saves leave edits available. Jarvis checks the saved rules on each `send_message` call.
 
 ## Calendar
 
@@ -95,13 +106,13 @@ Calendar displays only stored events whose start precedes the range end and whos
 
 Open **Resources → Available** to search by name, native skill name, description or type. Preview loads the current original. **My copies** lists your own native LibreChat skills, including skills created outside Jarvis, plus your saved agents and prompt templates. Use **Refresh** to check for changes.
 
-The catalog compares skills by canonical native name, such as `jarvis-calendar` for Jarvis - Calendar. **Add to LibreChat** installs a missing skill. **Pull update** requires confirmation before replacing a different personal version. Current skills need no action. A name conflict or unavailable comparison prevents updates. Skill pulls send the reviewed catalog `checksum` and personal `local_checksum` (null for a missing skill). If either version changed, refresh and review again. No update runs automatically from this screen.
+The catalog compares skills by canonical native name, such as `jarvis-calendar` for Calendar. **Add to LibreChat** installs a missing skill. **Pull update** requires confirmation before replacing a different personal version. Current skills need no action. A name conflict or unavailable comparison prevents updates. Skill pulls send the reviewed catalog `checksum` and personal `local_checksum` (null for a missing skill). If either version changed, refresh and review again. No update runs automatically from this screen.
 
 For agents and prompt templates, **Save to My copies** sends a bodyless POST. The first pull saves a snapshot in Jarvis. A repeat returns the same unchanged copy. These copies persist after a source changes, disappears or becomes inaccessible.
 
 The backend verifies the signed-in subject and current OIDC UserInfo groups independently for every catalog list, preview and pull, including direct IDs. The browser sends no membership assertions and stores no group list. Search and type filters operate only on returned resources. The same-origin HttpOnly credential cookie (Secure on HTTPS) is scoped to /api/v1/resources. If the catalog credential expires, the console checks GET /me. A valid Jarvis session keeps My copies available and shows a sign-in link to renew catalog access. An expired Jarvis session returns to normal sign-in. If access cannot be verified, the console clears catalog results. Personal copies use the Jarvis session independently.
 
-Administrators manage skills in **Overview → Skills**, immediately above Cohorts. The badge counts configured skills. Select **Add skill** and enter a name, optional description and `SKILL.md` content. The editor and imports allow up to 128 UTF-16 units for the title, 1,024 for the description and 100,000 for the body. The preview shows the lowercase, hyphenated LibreChat name. Rename reserved commands and names starting with `claude-` or `anthropic-`. Jarvis generates a native name when the normalized name exceeds 64 characters or the title has no usable ASCII letters or digits. Choose 1–100 distinct entries in **Allowed groups**. Search by directory name or ID. To add a group before sync, type the ID and choose **Add exact LDAP ID**. Expand the group count to review assignments. Select **Edit** to change or remove the skill.
+Administrators manage skills in **Overview → Skills**, immediately above Cohorts. The badge counts configured skills. Select **Add skill** and enter a name, optional description and `SKILL.md` content. The editor and imports allow up to 128 UTF-16 units for the title, 1,024 for the description and 100,000 for the body. The preview shows the lowercase, hyphenated LibreChat name. Rename reserved commands and names starting with `claude-` or `anthropic-`. The server generates an identifier when a title contains no usable ASCII letters or digits. Keep derived names within 64 characters. Choose 1–100 distinct entries in **Allowed groups**. Search by directory name or ID. To add a group before sync, type the ID and choose **Add exact LDAP ID**. Expand the group count to review assignments. Select **Edit** to change or remove the skill.
 
 Select a mode for each allowed group, including **Default**. Expand the skill’s group count to review the saved modes.
 
@@ -120,7 +131,7 @@ On **Default**, **Auto install**, **Highlight in onboarding** and **Auto use** a
 
 For each skill, the lowest numeric priority wins across matching configured directory groups and eligible Default rules. A winning pull rule suppresses lower-priority installations and highlights. Equal priorities have no defined winner. Highlighted skills appear in priority order.
 
-Choose **Export JSON** or **Export JSONL** beside a skill to download one skill object containing `kind` (always `skill`), `name`, `description`, `body` and `groups`. Each group includes `group_id`, `mode` and `onboarding_message`, including retained text for pull, push and always rows. The file omits the resource ID and server metadata.
+Choose **Export JSON** or **Export JSONL** beside a skill to download one skill object containing `kind` (always `skill`), `name`, `description`, `body` and `groups`. The optional `native_name` fixes the LibreChat identifier independently of the display name. For example, a skill titled Storage can keep `jarvis-storage` through import, title edits and export. Use 1–64 lowercase ASCII letters or digits with single hyphens between words. Reserved names and prefixes still apply. Omit this field to derive the identifier from the title. Each group includes `group_id`, `mode` and `onboarding_message`, including retained text for pull, push and always rows. The file omits the resource ID and server metadata.
 
 Choose **Import skill** beside **Add skill** and select one or more JSON or JSONL files. Each nonblank JSONL line contains one skill object. The browser validates each entry locally and identifies errors by file and line. One valid entry opens an editable **New skill** draft. Review it and choose **Save** to create a new skill. Selecting several entries opens a review with each validation result. Expand a valid entry to inspect its content, groups and modes. **Import ready skills** sends each ready entry once to POST /admin/resources. Existing skills stay unchanged.
 
@@ -158,15 +169,19 @@ Only verified, unenrolled walk-ins who match no cohort receive the active reply,
 
 ### Responding to a highlighted skill
 
-Open the linked skill name in Teams, Jabber or HTML email and sign in as the invitation recipient. The `/#onboarding_action=<token>` fragment stays out of the page request and server access logs. Jarvis removes it from the address bar and keeps the token in tab storage through sign-in. If tab storage is blocked, reopen the original link after signing in. The console previews the offer with `POST /onboarding/actions/preview`. Opening or cancelling leaves the link unused. Only explicit confirmation calls `POST /onboarding/actions/confirm`. Both requests send only `{token}`. Each link is valid once for 24 hours. Confirmation submits `Onboard skill <name>` to the original private chat on Teams or Jabber, or to Getting started in LibreChat for email. Email confirmation also shows the authored setup instructions and a link to Resources filtered by skill name. Typed replies keep their original text.
+Open the linked skill name in Teams, Jabber or HTML email and sign in as the invitation recipient. The `/#onboarding_action=<token>` fragment stays out of the page request and server access logs. Jarvis removes it from the address bar and keeps the token in tab storage through sign-in. If tab storage is blocked, reopen the original link after signing in. The console previews the offer with `POST /onboarding/actions/preview`. Opening or cancelling leaves the link unused. Only explicit confirmation calls `POST /onboarding/actions/confirm`. Both requests send only `{token}`. Each link is valid once for 24 hours. Confirmation submits `Onboard skill <name>` to the original private chat on Teams or Jabber, or to LibreChat for email. Jarvis returns the completed answer in the invitation email thread. Email confirmation also shows the authored setup instructions and a link to Resources filtered by skill name. Typed replies keep their original text.
 
 ### Connection links
 
 Signed-in users open **My connections** or follow a skill link. The requested setup appears first after login. Use `[Connect email](/?platform=email)`, `[Connect Mattermost](/?platform=mattermost)` or `[Connect Outlook](/?platform=outlook)`. Opening a link does not grant access. Only a recognized platform name is forwarded during SSO. GET /onboarding provides chat links. GET /platforms provides authorized account settings and job status. Background updates keep connection status current without resetting an unchanged form.
 
-For Slack and Mattermost, PUT /platforms/{platform} sends configuration and credentials directly to Jarvis over the current browser origin. Slack takes workspace, user and channel IDs plus a user OAuth token. For Mattermost, select the site and service account listed in `GET /platforms` under `sites`. The console sends the selected `config_id` alongside `channel_ids` in `config`. It never picks the first server or account. Changing the selection clears the draft token and channel IDs. Saving replaces the user’s single Mattermost import binding. Mining uses the saved binding. Secrets are never populated from GET responses or sent to LibreChat. POST /platforms/{platform}/mine queues a pull. DELETE /platforms/{platform} disconnects the account. For Slack, choose **Revoke access** in Jarvis and revoke the OAuth token separately in Slack.
+For Slack and Mattermost, PUT /platforms/{platform} sends configuration and credentials directly to Jarvis over the current browser origin. For Slack, choose a configured workspace and service account, then enter your Slack user ID, channel IDs and user OAuth token. Choose **Connect and sync** to start ongoing sync of the selected channels. The Slack card shows sync status automatically. When several Slack services share your workspace, select one by connector name, bot member ID and configuration ID. This determines which service’s sync interval applies. The selected `config_id` travels with the workspace ID. Every grant requires an explicit `config_id`, even if the workspace has only one service. Missing or malformed saved IDs produce a contract error. Jarvis never infers a service from the workspace. For Mattermost, select the site and service account listed in `GET /platforms` under `sites`. The console sends the selected `config_id` alongside `channel_ids` in `config`. It never picks the first server or account. Changing the selection clears the draft token and channel IDs. Saving replaces the user’s single Mattermost import binding. Mining uses the saved binding. Secrets are never populated from GET responses or sent to LibreChat. For manual Mattermost tokens, POST /platforms/mattermost/mine queues a pull. DELETE /platforms/{platform} disconnects the account. For Slack, choose **Revoke access** in Jarvis and revoke the OAuth token separately in Slack.
 
 **Mattermost** also offers **Generate a token and sync**. The onboarding link preselects this option for an unconfigured account. Consent starts unchecked and the manual token option remains available. Select a site, enter the channel IDs, your Mattermost login, password and any required MFA code. Review the site and authorize token creation and continuous sync. POST /platforms/mattermost/token uses a temporary login and checks the account email. Jarvis stores the generated token encrypted and ends the temporary session. **Revoke access** stops syncing and requests removal of the generated token from Mattermost where possible. Revoke manually supplied tokens directly in Mattermost. If the site changes, review the current site and channels before reconnecting. The saved connection remains revocable even if the site is unavailable.
+
+**Microsoft Graph** shows a separate card for each service. Check its name and configuration ID, choose **Connect with Microsoft** and sign in with your own account. **Allow send from my mailbox** starts off. To enable it later, check the box and choose **Authorize sending** to consent through Microsoft. To stop sending while retaining mail sync, uncheck it and choose **Disable sending**. **Disconnect** removes access through that service only. Calendar access is separate.
+
+The personal authorization request sends only `allow_send` to `POST /platforms/graph/{config_id}/authorize`. The signed-in session identifies the owner. Disabling sends uses `PUT /platforms/graph/{config_id}` with `{"allow_send":false}`. Disconnect uses DELETE on the same path.
 
 **Email** shows one card per administrator-defined service and keeps stale saved connections available for revocation. Check the service name, exact configuration ID and signed-in address on each card. Both IMAP and SMTP use that address. Only administrators set the hosts and ports. Create an app password with the provider and choose **Connect and sync email** to sync current and future Inbox messages. **Sync now** queues an individual Inbox sync using the saved connection.
 
@@ -186,9 +201,25 @@ OIDC subjects and native connector IDs are used for authentication and binding c
 
 ## Alfred devices
 
-Open **My connections → Alfred devices** to download the client for Windows, macOS or Linux. In Alfred, choose **Connect to Jarvis**. Sign in if prompted. Check the proposed device name and your Jarvis email, then choose **Register device** only if you initiated the request. The name is supplied by the device. **Cancel** discards the local request. Unconfirmed requests expire after ten minutes. **Revoke access** removes one registration. Alfred learns of revocation on its next request.
+### Manual pairing
+
+1. Open **My connections → Alfred devices** and check the account shown under **Pair with a code**.
+2. Choose **Generate pairing code**. Enter the five groups of four characters in Alfred on your own device. Keep the code private. It works once within ten minutes. **Replace code** invalidates the previous code across all tabs.
+3. After Alfred confirms pairing, select **Refresh devices** to hide the code and check the registered device. Use **Revoke access** for an unexpected device.
+
+**Hide code** removes the code from view. Leaving My connections also clears the display. Neither cancels an unused code. **Cancel unused code** invalidates the latest outstanding code even after a reload. It leaves registered devices intact. The countdown shows time until expiry and cannot detect redemption or replacement in another session.
+
+The signed-in console rechecks the account before issuing or cancelling a code. It sends `POST /api/alfred/codes` with `{}` to generate or replace a code and `DELETE /api/alfred/codes` to cancel. The code stays in component memory only, outside the query cache, browser storage, URLs and logs.
+
+### Browser pairing
+
+Open **My connections → Alfred devices** to download the client for Windows, macOS or Linux. Start browser pairing in Alfred. Sign in if prompted. Check the proposed device name and your account email, then choose **Register device** only if you initiated the request. The name is supplied by the device. **Cancel** discards the local request. Unconfirmed requests expire after ten minutes. **Revoke access** removes one registration. Alfred learns of revocation on its next request.
 
 The browser captures a single `alfred_state` in tab-scoped session storage, immediately replaces the URL with `/#connections` and restores the pending request after OIDC. The state goes in POST bodies for `/api/alfred/preview` and `/api/alfred/register`. Keep query strings and request bodies out of gateway logs. Preview cannot activate a device. Registration needs explicit confirmation and is never replayed automatically. The desktop credential stays on the device. Review the signed-in owner's registrations with GET `/api/alfred/devices` and revoke with DELETE `/api/alfred/devices/{id}`. Pairing is independent of standalone importer tokens and does not start a transfer.
+
+### Credentials and downloads
+
+Alfred handles code redemption and credential renewal in the desktop client. Device credentials last 90 days and renew automatically after 60 days. Existing credentials remain valid until their first rotation, which is due immediately. Renewal preserves the device ID and grants. Personal upload tokens and route tokens remain separate.
 
 Only Compose mounts the repository-root `dist/` directory read-only at `/app/public/static` in FE. Helm mounts a separate persistent volume read-only at `/srv/jarvis/static`. Both serve downloads under `/static/`. Publish versioned installers in the mount’s `alfred/` directory and preserve the relative symlinks for `Alfred-Setup.exe`, `Alfred.dmg` and `alfred-linux`. Stable and versioned paths download as attachments. Missing files return 404. The FE image contains its compiled web application and excludes the download directory.
 
@@ -200,28 +231,59 @@ Onboarded LDAP users can import Jabber data through Alfred. My connections reads
 
 Overview → Connectors starts with zero configured accounts on a fresh deployment. **Add connector** lists deployed platforms even after setup. Add separate servers or several distinct service accounts on one server. Closing the dialog without saving creates nothing. The counter shows saved accounts. Use the pencil to edit the name and settings together or the trash icon to remove the connector after confirmation. Changes apply only to that row. Use Add connector to keep the existing account when introducing another one.
 
-Connector names are optional during setup and default to the platform name. Rename connectors only in Overview → Connectors. Names can repeat. Jarvis identifies the account by configuration ID. `PATCH /settings/{platform}/{config_id}` sends only `{"name":"..."}` and returns HTTP 204. The name must contain non-whitespace text and can be up to 100 characters. Renaming preserves credentials, routing and invitation history.
+For the five chat platforms, connector names are optional during setup and default to the platform name. Rename connectors only in Overview → Connectors. Names can repeat. Jarvis identifies the account by configuration ID. For chat platforms, `PATCH /settings/{platform}/{config_id}` updates the name and polling or sync intervals without sending credentials and returns HTTP 204. The name must contain non-whitespace text and can be up to 100 characters. Renaming preserves credentials, routing and invitation history.
 
-The administrator catalog comes from GET /settings/connectors (`{"enabled":["mattermost"]}` for a Mattermost-only site). The frontend requests settings only for those IDs. If a request fails, retry it before adding the service. Failed requests never count as empty configurations. Cohorts use the same catalog for new suggestions. Personal connections remain separate.
+The administrator catalog comes from GET /settings/connectors (`{"enabled":["mattermost"]}` for a Mattermost-only site). The frontend requests settings only for those IDs. If a request fails, retry it before adding the service. Failed requests never count as empty configurations. Cohort suggestions exclude Microsoft Graph. Personal connections remain separate.
 
 - Helm uses `slack.enabled`, `jabber.enabled`, `mattermost.enabled`, `teams.enabled` and `telegram.enabled`, all false by default.
 - Local Compose starts the five chat connectors by default. Email is optional. An administrator configures each service in Overview → Connectors. Deployment settings supply internal service credentials.
 - Deployment flags determine which services are available. Removing a deployment flag hides the connector without deleting its saved credentials.
 
-Counters reflect saved configuration and settings availability. They do not measure live connectivity. `GET /settings/{platform}` returns a `configs` array. `POST /settings/{platform}` creates a configuration and returns HTTP 201 with its `config_id`. Updates and removals use `PUT` and `DELETE` on `/settings/{platform}/{config_id}` and return HTTP 204. Cohort suggestions remain platform choices. They do not select a service account.
+Counters reflect saved configuration and settings availability. They do not measure live connectivity. `GET /settings/{platform}` returns a `configs` array. `POST /settings/{platform}` creates a configuration and returns HTTP 201 with its `config_id`. For standard chat connectors, updates and removals use `PUT` and `DELETE` on `/settings/{platform}/{config_id}` and return HTTP 204. Cohort suggestions remain platform choices. They do not select a service account.
 
 | Service | Instance and identity | Credential |
 | --- | --- | --- |
 | Cisco Jabber | XMPP host, bare service JID and optional XEP-0055 directory domain | Service password |
-| Slack | Workspace ID and Jarvis service user ID | Bot User OAuth Token and App-Level Token |
+| Slack | Workspace ID and service account user ID | Bot User OAuth Token and App-Level Token |
 | Mattermost | Admin-entered site URL and verified account username | Dedicated account token |
 | Microsoft Teams | Dedicated work account email | Service password |
 | Telegram | Bot ID derived from the token | Bot token from @BotFather |
-| Email | IMAP and SMTP hosts and ports, service mailbox username | Service mailbox password |
+| Microsoft Graph | Microsoft Entra tenant, client ID and service mailbox | Client secret and Microsoft authorization |
+| Email | IMAP and SMTP hosts and ports, trusted receiving server hostname, service mailbox username | Service mailbox password |
+
+### Polling and sync intervals
+
+In **Overview → Connectors**, add a connector or edit the intended service. Enter whole seconds for every applicable interval. New fields start blank. Editing starts with the stored values. Changing an interval preserves credentials, grants, read positions, conversations and pending deliveries.
+
+| Connector | Service polling (seconds) | Recurring sync (seconds) |
+| --- | --- | --- |
+| Slack | 1–120 | 1–86,400 for personal channels |
+| Mattermost | 1–120 | 1–86,400 for continuous personal sync |
+| Microsoft Teams | 1–120 | — |
+| Cisco Jabber | 1–120 for directory refresh only. XMPP stays live. | — |
+| Telegram | 1–20 maximum wait per long poll. Messages can arrive sooner. | — |
+| Email | 1–120 for the service inbox | 1–86,400 for personal IMAP imports |
+| Microsoft Graph | — | 1–86,400 for service and personal mailboxes |
+
+Create and full update requests require all applicable top-level `poll_interval_seconds` and `sync_interval_seconds` fields. PATCH preserves unchanged valid fields. The console rejects missing, invalid or unsupported intervals in saved configurations and identifies the affected field. Personal connections use their selected service’s schedule. Retry delays, internal job polling, delivery queues and live streams run independently.
+
+### Microsoft Graph mail setup
+
+1. Choose **Overview → Connectors → Add connector → Microsoft Graph**. Register the displayed web redirect URI in the Microsoft Entra app.
+2. Enter the connector name, tenant ID, client ID and client secret value. Choose **Save and authorize service mailbox** and sign in with the dedicated service account. Grant access to read and send mail from the service mailbox.
+3. Check the mailbox and status in Overview. If consent was cancelled, use **Authorize service mailbox** on the saved row. Repeat setup for each additional service. To edit settings, leave the secret blank to retain it and authorize again if needed.
+
+`GET /settings/graph` supplies the redirect URI and saved configurations. POST creates the service and PUT on `/settings/graph/{config_id}` edits it. Both return the configuration ID. DELETE removes that service. `POST /settings/graph/{config_id}/authorize` starts service consent. For both service and personal authorization, the console navigates to the Microsoft sign-in URL returned by Jarvis. The backend handles `/api/v1/graph/callback`. The console returns to Overview or My connections and reads the current status from Jarvis.
 
 ### Email service setup
 
-When Email is enabled, choose **Overview → Connectors → Add connector → Email**. Enter a name, IMAP and SMTP hosts and ports, service mailbox username and password. Check the suggested ports against your provider. Save each service separately. Re-enter the password when changing the SMTP host, port or mailbox address. Changing an IMAP or SMTP endpoint preserves saved personal connections. Users may need to reconnect before syncing or sending. They can still revoke a saved connection. GET /settings/email lists services. POST creates one, PUT /settings/email/{config_id} edits it and DELETE removes it. These changes return 204. Personal mailbox access is configured separately by its owner.
+When Email is enabled, choose **Overview → Connectors → Add connector → Email**. Enter a name, IMAP and SMTP hosts and ports, trusted receiving server hostname, service mailbox username and password. Check the suggested ports against your provider.
+
+Enter the **Trusted receiving server hostname** (`trusted_authserv_id`). Confirm with your mail administrator which server adds the trusted `Authentication-Results` header. Use the identifier before the first semicolon, for example `mx.example.org`. Omit the scheme, port and path. The console trims and lowercases this field.
+
+Set **Service inbox polling interval** (`poll_interval_seconds`) and **Personal IMAP sync interval** (`sync_interval_seconds`) independently. Both are required on create and edit. Verified messages to the service inbox start LibreChat turns. Jarvis replies to the verified sender through the same service in the original thread. Personal imports never trigger replies.
+
+Save each service separately. Re-enter the password when changing the SMTP host, port or mailbox address. Changing an IMAP or SMTP endpoint preserves saved personal connections. Users may need to reconnect before syncing or sending. They can still revoke a saved connection. GET /settings/email lists services. POST creates one, PUT /settings/email/{config_id} edits it and DELETE removes it. These changes return 204. Personal mailbox access is configured separately by its owner.
 
 ### Telegram setup
 
@@ -261,7 +323,7 @@ An administrator connects Mattermost in **Overview → Connectors → Add connec
 1. Optionally name the connector in the Site step. Enter the browser-facing Mattermost URL including any path prefix. Omit team and channel paths. Choose **Continue**.
 2. In the Mattermost UI, create or select a dedicated account, join the target team and create a token under Profile → Security → Personal Access Tokens. Ask a Mattermost administrator to enable token access if necessary.
 3. Paste the token into **Service account token** and select **Verify account**. Check the displayed username. Select **Replace token** if the identity is wrong.
-4. Confirm the verified account and select **Save**. Closing setup before activation saves nothing. The pencil opens Site with the saved name and URL. If only the name changes, choose **Save name** to skip token verification. To edit a site or replace a token, choose **Continue**, enter the token and select **Save**. Use the trash icon to disconnect it. Use Users for Mattermost onboarding. Disconnecting clears the local credential and routing settings. Revoke the original token separately in Mattermost if needed.
+4. Confirm the verified account and select **Save**. Closing setup before activation saves nothing. The pencil opens Site with the saved name, URL and intervals. Choose **Save settings** to change the name or intervals without entering a token. To edit a site or replace a token, use the arrow to continue, enter the token and select **Save**. Use the trash icon to disconnect it. Use Users for Mattermost onboarding. Disconnecting clears the local credential and routing settings. Revoke the original token separately in Mattermost if needed.
 
 GET returns the saved site and username for each configuration. POST /settings/mattermost/verify checks the supplied `base_url` and `token` without saving. The browser keeps the verified token in memory for the review step and clears it when saving or discarding the review. Only initial setup uses account verification. Edits submit the site URL, name and token directly by PUT. Changing the site requires a new token. Personal imports remain under My connections.
 
@@ -275,7 +337,7 @@ Every saved connector account sends and receives. There is no configured-but-dis
 
 GS publishes all available LDAP group names and IDs to MongoDB even before any cohorts exist. It queries members only for configured groups. Directory data is scoped by organization alone. GS requires no OIDC settings or authentication secrets from Jarvis or LibreChat. The backend reads the current catalog from MongoDB for `GET /discovery`. Configure LDAP in Helm values under `gs.ldap`, including `emailAttribute`. Set `gs.directorySecret` to the name of an existing Secret containing `LDAP_BIND_DN` and `LDAP_BIND_PASSWORD`. The browser receives no directory credentials. Each connector verifies incoming senders and group members within its own service instance before forwarding messages. For automatic and repeat onboarding, the connector independently finds the recipient on that instance. Invitations require no previous direct message, active session, personal connection or LibreChat account. Ambiguous or missing matches are skipped. Administrators do not configure per-user mappings.
 
-### Primary Jarvis connection
+### Primary connection
 
 In My connections, choose where to receive private answers to group messages, including your own. The selector lists eligible service configurations across platforms independently of personal imports. GET /api/v1/settings/primary-connection returns the current user’s `primary` configuration ID or null and a `connections` list with `config_id`, `platform` and `name`. Selecting an option immediately sends PUT to the same endpoint with `{config_id}` and displays the returned settings.
 

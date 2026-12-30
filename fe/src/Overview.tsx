@@ -95,7 +95,7 @@ function Users({adminId}: {adminId:string}) {
         try {
           const result = await api<{status:string}>('overview/users/'+encodeURIComponent(user.id),'DELETE',{confirm:user.id},signal,200)
           if (result.status!=='deleted') throw new Error()
-          rows.push(user.name+' — Deleted from Jarvis.')
+          rows.push(user.name+' — Deleted.')
         } catch (err) {
           if (signal.aborted) return
           rows.push(user.name+' — '+(err instanceof RequestError && err.status===409?'Identity conflict. Verify this user.':errorText(err)))
@@ -142,10 +142,10 @@ function Users({adminId}: {adminId:string}) {
         {keys.includes(adminId) && 'Deselect your own account to delete users.'}</Actions>}
       {busy && <Alert message="Submitting requests…"/>}
       {!!outcomes.length && <Card size="small" title="Request results"><div role="status">{outcomes.map((row,i)=><div key={i}>{row}</div>)}</div></Card>}
-      <Modal closeIcon={closeIcon} open={!!targets.length} title="Permanently delete selected users from Jarvis?" {...deletePrompt}
+      <Modal closeIcon={closeIcon} open={!!targets.length} title="Permanently delete selected users?" {...deletePrompt}
         okButtonProps={{...deletePrompt.okButtonProps,disabled:phrase!==expected||busy}} onOk={remove} onCancel={()=>{review([]);type('')}}>
         <div style={{maxHeight:'24vh',overflow:'auto',overflowWrap:'anywhere'}}>{targets.map(u=><p key={u.id}><strong>{u.name}</strong><br/>{u.id}</p>)}</div>
-        <p>This permanently deletes their Jarvis data and revokes sessions. LibreChat and external accounts stay intact.</p>
+        <p>This permanently deletes their data on this site and revokes sessions. LibreChat and external accounts stay intact.</p>
         <label>Type <strong>{expected}</strong> to confirm<Input autoComplete="off" value={phrase} onChange={e=>type(e.target.value)}/></label>
       </Modal>
     </Flex>
@@ -276,7 +276,7 @@ function Cohorts({enabledPlatforms}:{enabledPlatforms:Platform[]}) {
         {cohorts.data && !cohorts.error && !rows.some(row=>row.group_ids.includes(null)) && <WalkInError/>}
         {cohorts.error ? <IconAction label="Retry" icon={<ReloadOutlined/>} onClick={cohorts.reload}/> :
           cohorts.data && rows.length!==1 && <Typography.Text type="secondary">
-            {rows.length?'Jarvis uses the first matching cohort.':'Add Default to welcome walk-ins when they message Jarvis.'}
+            {rows.length?'The first matching cohort applies.':'Add Default to welcome walk-ins when they message the assistant.'}
           </Typography.Text>}
         {rows.map((row,index)=>{
           const label=cohortLabel(row)
@@ -404,13 +404,18 @@ function Ingestion() {
 }
 
 export function Overview({adminId}:{adminId:string}) {
-  const catalog = useData<{enabled: Platform[]}>('settings/connectors')
-  const enabled = [...new Set(catalog.data?.enabled ?? [])].filter(key => Object.hasOwn(platforms, key))
+  const catalog = useData<{enabled: Platform[]}>('settings/connectors',0,data=>{
+    if (!Array.isArray(data?.enabled)) return 'Connector catalog is missing the enabled list.'
+    if (data.enabled.some(key=>typeof key!=='string' || !Object.hasOwn(platforms,key)))
+      return 'Connector catalog lists an unsupported platform.'
+    if (new Set(data.enabled).size!==data.enabled.length) return 'Connector catalog contains a duplicate platform.'
+  })
+  const enabled = catalog.error ? [] : catalog.data?.enabled ?? []
   return <Flex vertical gap={18}>
     <Connectors enabled={enabled} loading={!catalog.data && !catalog.error} error={catalog.error}
       updatedAt={catalog.updatedAt} reload={catalog.reload}/>
     <Skills/>
-    <Cohorts enabledPlatforms={enabled}/>
+    <Cohorts enabledPlatforms={enabled.filter(key=>key!=='graph')}/>
     <Users adminId={adminId}/>
     <Ingestion/>
   </Flex>

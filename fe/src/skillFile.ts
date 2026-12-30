@@ -8,7 +8,7 @@ export const skillModes={
   always:'Auto use',
 }
 export type SkillGroup={group_id:GroupId;mode:keyof typeof skillModes;onboarding_message:string}
-export type SkillDraft={kind:'skill';name:string;description:string;body:string;groups:SkillGroup[]}
+export type SkillDraft={kind:'skill';name:string;native_name?:string;description:string;body:string;groups:SkillGroup[]}
 
 const reservedNames=new Set(['help','clear','compact','model','exit','quit','settings','anthropic','claude'])
 
@@ -18,12 +18,15 @@ export function nativeName(title:string) {
     .replace(/[^\x00-\x7f]/g,'').replace(/[^a-z0-9]+/g,'-').replace(/^-|-$/g,'')
 }
 
-export function validateSkillName(value:string) {
+export function validateSkillName(value:string,explicit?:string) {
   if (!value?.trim()) throw new Error('Enter a skill name.')
   if (value.trim().length>128) throw new Error('Shorten the display name to 128 UTF-16 units or fewer.')
-  const slug=nativeName(value)
+  if (explicit!==undefined && (typeof explicit!=='string' || explicit.length>64 || !/^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(explicit)))
+    throw new Error('Use 1–64 lowercase letters or digits with single hyphens between words for native_name.')
+  const slug=explicit ?? nativeName(value)
+  if (slug.length>64) throw new Error('Shorten the name so the LibreChat name fits within 64 characters.')
   if (reservedNames.has(slug) || /^(claude|anthropic)-/.test(slug))
-    throw new Error('LibreChat reserves “'+slug+'”. Change the name or add a prefix such as “Jarvis ”.')
+    throw new Error('LibreChat reserves “'+slug+'”. Change '+(explicit?'native_name in the skill file.':'the skill name.'))
 }
 
 export function validateSkillDescription(value='') {
@@ -39,9 +42,9 @@ export function skillGroupFields({group_id,mode,onboarding_message}:SkillGroup):
   return {group_id,mode,onboarding_message}
 }
 
-export function exportSkill({name,description,body,groups}:SkillDraft,format:'json'|'jsonl'='json') {
+export function exportSkill({name,native_name,description,body,groups}:SkillDraft,format:'json'|'jsonl'='json') {
   const skill:SkillDraft={
-    kind:'skill',name,description,body,
+    kind:'skill',name,native_name,description,body,
     groups:groups.map(skillGroupFields),
   }
   const url=URL.createObjectURL(new Blob([JSON.stringify(skill,null,format==='json'?2:0)+'\n'],{type:format==='json'?'application/json':'application/x-ndjson'}))
@@ -70,12 +73,15 @@ export function readSkill(text:string):SkillDraft {
   let value:unknown
   try { value=JSON.parse(text) }
   catch { throw new Error('Choose a valid JSON file containing one skill.') }
-  if (!hasFields(value,['kind','name','description','body','groups']) || value.kind!=='skill')
-    throw new Error('Choose one exported skill with kind, name, description, body and groups.')
-  const {name,description,body,groups}=value
+  const keys=['kind','name','description','body','groups']
+  if (value && typeof value==='object' && Object.hasOwn(value,'native_name')) keys.push('native_name')
+  if (!hasFields(value,keys) || value.kind!=='skill')
+    throw new Error('Choose one exported skill with kind, name, description, body and groups. Only native_name is optional.')
+  const {name,native_name,description,body,groups}=value
   if (typeof name!=='string' || typeof description!=='string' || typeof body!=='string')
     throw new Error('Name, description and SKILL.md content must be text.')
-  validateSkillName(name)
+  if (native_name!==undefined && typeof native_name!=='string') throw new Error('native_name must be text.')
+  validateSkillName(name,native_name)
   validateSkillDescription(description)
   validateSkillBody(body)
   if (!Array.isArray(groups) || !groups.every((row:unknown):row is SkillGroup=>
@@ -84,7 +90,7 @@ export function readSkill(text:string):SkillDraft {
     typeof row.mode==='string' && Object.hasOwn(skillModes,row.mode) && typeof row.onboarding_message==='string'))
     throw new Error('Each group needs a group ID, a mode (pull, push, option or always) and an onboarding message field.')
   validateSkillGroups(groups)
-  return {kind:'skill',name:name.trim(),description:description.trim(),body,groups:groups.map(skillGroupFields)}
+  return {kind:'skill',name:name.trim(),native_name,description:description.trim(),body,groups:groups.map(skillGroupFields)}
 }
 
 // Preserve explicit Default settings and every directory rule. Distinct messages matter even when retained for later editing.

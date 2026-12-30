@@ -1,18 +1,21 @@
+import { ConnectorIntervals, settingsChanges, validConfigId, type Intervals } from './ConnectorIntervals'
 import { ArrowRightOutlined, EditOutlined, SafetyCertificateOutlined, SaveOutlined, KeyOutlined } from '@ant-design/icons'
 import { IconAction } from './ui'
 import { useEffect, useRef, useState } from 'react'
 import { Alert, Card, Flex, Form, Input, Steps, Typography } from 'antd'
-import { api, servicePath, type ServiceIdentity, RequestError, required, useAction } from './api'
+import { api, ContractError, servicePath, type ServiceIdentity, RequestError, required, useAction } from './api'
 
 type Identity = { username: string; user_id: string }
 type Configuration = {
   name?: string
   base_url?: string
   username?: string
-} & ServiceIdentity
+} & ServiceIdentity & Partial<Intervals>
+type SiteValues=Intervals & {base_url:string;name:string}
 const endpoint = 'settings/mattermost'
 
 function explain(error: unknown, saving: boolean) {
+  if (error instanceof ContractError) return error.message
   const status = error instanceof RequestError ? error.status : 0
   switch (status) {
     case 403: return 'Administrator access is required. Sign in with an administrator account.'
@@ -43,13 +46,17 @@ export function MattermostSetup({config, reload}: {
   config: Configuration; reload: () => void
 }) {
   const [form] = Form.useForm<{token: string}>()
+  const [siteForm]=Form.useForm<SiteValues>()
+  const [intervals,setIntervals]=useState<Partial<Intervals>>({
+    poll_interval_seconds:config.poll_interval_seconds,
+    sync_interval_seconds:config.sync_interval_seconds,
+  })
   const savedSite = config.configured ? siteAddress(config.base_url ?? '') : ''
   const savedName = config.configured ? config.name || 'Mattermost' : ''
   const [name,setName]=useState(savedName)
   const [site, setSite] = useState(savedSite)
   const [choosingSite, setChoosingSite] = useState(true)
-  const renameOnly = config.configured && !!name.trim() && name.trim() !== savedName &&
-    !!savedSite && siteAddress(site) === savedSite
+  const sameSite=config.configured && !!savedSite && siteAddress(site)===savedSite
   const [identity, setIdentity] = useState<Identity>()
   const [error, setError] = useState('')
   const path = servicePath('mattermost',config)
@@ -66,7 +73,7 @@ export function MattermostSetup({config, reload}: {
 
   function update(values: {token: string}) {
     if (!config.configured || !site || !name.trim() || !values.token.trim()) return
-    const body = {name:name.trim(), base_url:site, token:values.token.trim()}
+    const body = {...intervals,name:name.trim(), base_url:site, token:values.token.trim()}
     form.resetFields()
     run(async signal => {
       await api(path, 'PUT', body, signal, 204)
@@ -98,9 +105,10 @@ export function MattermostSetup({config, reload}: {
     setError('')
     run(async signal => {
       try {
-        const body = {base_url:site, token:token.current,...(name.trim()?{name:name.trim()}:{})}
+        const body = {...intervals,base_url:site, token:token.current,...(name.trim()?{name:name.trim()}:{})}
         token.current = ''
-        await api(path, 'POST', body, signal, 201)
+        const saved=await api<{config_id:string}>(path, 'POST', body, signal, 201)
+        if (!validConfigId(saved?.config_id)) throw new ContractError('Mattermost creation returned an invalid config_id. Refresh before retrying.')
         if (!signal.aborted) reload()
       } catch (err) {
         if (signal.aborted) return
@@ -110,8 +118,10 @@ export function MattermostSetup({config, reload}: {
     })
   }
 
-  function continueToAccount() {
-    setSite(siteAddress(site))
+  function continueToAccount(values:SiteValues) {
+    setIntervals({poll_interval_seconds:values.poll_interval_seconds,sync_interval_seconds:values.sync_interval_seconds})
+    setSite(siteAddress(values.base_url))
+    setName(values.name??'')
     reset(false)
   }
 
@@ -119,14 +129,15 @@ export function MattermostSetup({config, reload}: {
     <Steps size="small" current={choosingSite ? 0 : identity ? 2 : 1}
       items={[{title:'Site'},{title:'Account'},...(config.configured ? [] : [{title:'Review'}])]}/>
     {error && <Alert type="error" role="alert" showIcon message={error}/>}
-    {choosingSite ? <Form<{base_url:string;name:string}> layout="vertical" autoComplete="off" disabled={busy}
-      initialValues={{base_url:site,name}} onValuesChange={(_,values)=>{
+    {choosingSite ? <Form<SiteValues> form={siteForm} layout="vertical" autoComplete="off" disabled={busy}
+      initialValues={{base_url:site,name,...intervals}} onValuesChange={(_,values)=>{
         setSite(values.base_url)
-        setName(values.name)
-      }} onFinish={() => {
-        if (!renameOnly) return continueToAccount()
+      }} onFinish={values => {
+        if (!sameSite) return continueToAccount(values)
+        const patch=settingsChanges(config,{...values,name:values.name.trim()})
+        if (!Object.keys(patch).length) return reload()
         run(async signal=>{
-          await api(path,'PATCH',{name:name.trim()},signal,204)
+          await api(path,'PATCH',patch,signal,204)
           if (!signal.aborted) reload()
         },'Connector saved.')
       }}>
@@ -139,10 +150,12 @@ export function MattermostSetup({config, reload}: {
         }}]}>
         <Input type="url" placeholder="https://chat.example.org" autoComplete="off" spellCheck={false}/>
       </Form.Item>
+      <ConnectorIntervals platform="mattermost"/>
       <Flex wrap gap={8}>
-        <IconAction label={renameOnly?'Save name':'Continue'} icon={renameOnly?<SaveOutlined/>:<ArrowRightOutlined/>}
+        <IconAction label={sameSite?'Save settings':'Continue'} icon={sameSite?<SaveOutlined/>:<ArrowRightOutlined/>}
           type="primary" htmlType="submit" loading={busy}/>
-        {renameOnly && <IconAction label="Continue" icon={<ArrowRightOutlined/>} onClick={continueToAccount}/>}
+        {sameSite && <IconAction label="Continue to replace token" icon={<ArrowRightOutlined/>}
+          onClick={()=>void siteForm.validateFields().then(continueToAccount,()=>{})}/>}
       </Flex>
     </Form> : <>
       {site && <Flex align="center" wrap gap={8}>

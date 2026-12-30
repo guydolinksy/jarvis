@@ -1,7 +1,9 @@
+import { ConnectorIntervals, validAuthservId, type Intervals } from './ConnectorIntervals'
 import { Alert, Button, Card, Flex, Form, Input, InputNumber, Popconfirm, Switch, Typography } from 'antd'
 import { api, required, servicePath, useAction, type ServiceIdentity } from './api'
 
-export type MailSettings={
+export type MailSettings=Intervals & {
+  trusted_authserv_id:string
   name:string; imap_host:string; imap_port:number; smtp_host:string; smtp_port:number; username:string
 }
 
@@ -23,13 +25,16 @@ export function EmailSetup({config,reload}:{config:ServiceIdentity & Partial<Mai
       form.setFieldValue('password','')
       run(async signal=>{
         await api(servicePath('email',config),config.configured?'PUT':'POST',{
+          poll_interval_seconds:values.poll_interval_seconds,
+          sync_interval_seconds:values.sync_interval_seconds,
+          trusted_authserv_id:values.trusted_authserv_id.trim().toLowerCase(),
           name:name.trim(),imap_host:imap_host.trim(),imap_port,smtp_host:smtp_host.trim(),smtp_port,
           username:username.trim(),...(password?{password}:{})
         },signal,204)
         reload()
       },'Email service saved.')
     }}>
-    <p>Configure the service mailbox here. Users connect their own mailboxes in My connections.</p>
+    <p>The connector reads verified messages in the service inbox over IMAP and replies in the same email thread over SMTP. Users connect their own mailboxes in My connections.</p>
     <Form.Item name="name" label="Connector name" rules={required}><Input maxLength={100}/></Form.Item>
     {(['imap','smtp'] as const).map(protocol=><Flex key={protocol} gap={12}>
       <Form.Item name={`${protocol}_host` as const} label={protocol.toUpperCase()+' host'} rules={required} style={{flex:1}}>
@@ -39,11 +44,21 @@ export function EmailSetup({config,reload}:{config:ServiceIdentity & Partial<Mai
         <InputNumber min={1} max={65535} precision={0}/>
       </Form.Item>
     </Flex>)}
+    <Form.Item name="trusted_authserv_id" label="Trusted receiving server hostname"
+      extra="Use the server ID at the start of the Authentication-Results header added by your receiving mail server. Confirm it with your mail administrator."
+      rules={[{required:true,whitespace:true,message:'Enter the trusted receiving server hostname.'},
+        {validator:async (_,value)=>{
+          if (value?.trim() && !validAuthservId(value.trim()))
+            throw new Error('Enter a full DNS hostname such as mx.example.org without a scheme, port or path.')
+        }}]}>
+      <Input spellCheck={false} placeholder="mx.example.org"/>
+    </Form.Item>
     <Form.Item name="username" label="Service mailbox email" rules={required}><Input type="email"/></Form.Item>
     <Form.Item name="password" label="Service mailbox password" rules={config.configured?undefined:required}
       extra={config.configured?'Re-enter the password if you change the SMTP host, port or mailbox address.':undefined}>
       <Input.Password autoComplete="new-password"/>
     </Form.Item>
+    <ConnectorIntervals platform="email"/>
     <Button type="primary" htmlType="submit" loading={busy}>Save</Button>
   </Form>
 }
@@ -89,13 +104,13 @@ export function PersonalEmail({account,email,reload}:{account:EmailAccount;email
         },'Email connection saved.')
       }}>
       {!unavailable && <>
-        <p>Jarvis syncs current and future Inbox messages until you revoke access. Both IMAP and SMTP use {email}. Your administrator sets the servers.</p>
+        <p>The connector imports your Inbox for private search. These imports do not trigger replies. Both IMAP and SMTP use {email}. Your administrator sets the servers.</p>
         <Form.Item name="password" label="IMAP app password" rules={needsPassword?required:undefined}
           extra={needsPassword?'Create an app password in your mail provider’s security settings.':'Leave blank to keep the saved IMAP password.'}>
           <Input.Password autoComplete="new-password"/>
         </Form.Item>
         <Form.Item name="allow_send" label="Allow send" valuePropName="checked"
-          extra="Allow Jarvis to send email from this mailbox. Turning this off keeps Inbox sync active.">
+          extra="Allow the assistant to send email from this mailbox. Turning this off keeps Inbox sync active.">
           <Switch/>
         </Form.Item>
         <Form.Item name="smtp_inherit" label="Use IMAP password for SMTP" valuePropName="checked"

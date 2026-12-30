@@ -1,14 +1,19 @@
-import { useEffect, useRef, useState } from 'react'
+import { Site } from './site'
+import { useContext, useEffect, useRef, useState } from 'react'
 import { Typography, type FormInstance } from 'antd'
 import { api } from './api'
 
-const manifest = `display_information:
-  name: Jarvis
+export function SlackSetup() {
+  const site = useContext(Site)
+  if (!site) return <p role="status">Loading app name…</p>
+  const name = JSON.stringify(site.name)
+  const manifest = `display_information:
+  name: ${name}
   description: Personal AI assistant
   background_color: "#16213E"
 features:
   bot_user:
-    display_name: Jarvis
+    display_name: ${name}
     always_online: true
   app_home:
     home_tab_enabled: false
@@ -35,10 +40,8 @@ settings:
   interactivity:
     is_enabled: true
   token_rotation_enabled: false`
-
-export function SlackSetup() {
   return <ol style={{paddingInlineStart:20}}>
-    <li>Open <a href="https://api.slack.com/apps" target="_blank" rel="noopener noreferrer">Slack apps</a> and choose <strong>Create New App → From a manifest</strong>. Select the workspace where Jarvis will run.</li>
+    <li>Open <a href="https://api.slack.com/apps" target="_blank" rel="noopener noreferrer">Slack apps</a> and choose <strong>Create New App → From a manifest</strong>. Select the workspace where <bdi>{site.name}</bdi> will run.</li>
     <li>Choose YAML, replace the example with this manifest, then select <strong>Next → Create</strong>.
       <Typography.Paragraph copyable={{text:manifest}} style={{marginBlock:8}}>Copy YAML</Typography.Paragraph>
       <pre style={{maxHeight:200,overflow:'auto'}}>{manifest}</pre>

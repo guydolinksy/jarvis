@@ -1,11 +1,11 @@
 import { useRef, useState } from 'react'
-import { Alert, AutoComplete, Button, Card, ConfigProvider, Flex, Input, Select, Table, Typography } from 'antd'
+import { Alert, AutoComplete, Button, Card, Checkbox, ConfigProvider, Flex, Input, Select, Table, Typography } from 'antd'
 import { DeleteOutlined, PlusOutlined } from '@ant-design/icons'
 import { api, errorText, queryClient, useAction, platforms, useData, type Platform } from './api'
 import { DashboardSection, IconAction } from './ui'
 
 const scopes=[
-  {key:'category',title:'Categories',hint:'Give each category a name and describe the outgoing text a future AI classifier should match.'},
+  {key:'category',title:'Categories',hint:'Give each category a name and describe which outgoing messages it covers.'},
   {key:'connection',title:'Connections',hint:'Choose a platform and one connection. Select a suggestion or enter the exact configuration ID.'},
   {key:'channel',title:'Channels',hint:'Choose the connection first. Select a channel on that connection or enter its exact channel ID.'},
 ] as const
@@ -13,20 +13,20 @@ type Scope=typeof scopes[number]['key']
 const decisions=['drop','ask','allow'] as const
 type Decision=typeof decisions[number]
 type Rule={
-  id:number;scope:Scope;me:Decision;assistant:Decision
+  id:number;scope:Scope;me:Decision;assistant:Decision;trusted_private_only:boolean
   name:string;description:string;platform?:Platform;connection:string;channel:string
 }
-type SavedRule=Pick<Rule,'me'|'assistant'> & (
+type SavedRule=Pick<Rule,'me'|'assistant'> & {trusted_private_only?:boolean} & (
   {scope:'category';name:string;description:string} |
   {scope:'connection';platform:Platform;connection:string} |
   {scope:'channel';platform:Platform;connection:string;channel:string}
 )
 type Settings={rules:SavedRule[]}
 const endpoint='settings/restrictions'
-function serialize({scope,me,assistant,name,description,platform,connection,channel}:Rule):SavedRule {
-  if (scope==='category') return {scope,me,assistant,name:name.trim(),description:description.trim()}
+function serialize({scope,me,assistant,trusted_private_only,name,description,platform,connection,channel}:Rule):SavedRule {
+  if (scope==='category') return {scope,me,assistant,trusted_private_only,name:name.trim(),description:description.trim()}
   if (!platform) throw new Error('Missing platform')
-  const target={me,assistant,platform,connection}
+  const target={me,assistant,trusted_private_only,platform,connection}
   return scope==='channel'?{...target,scope,channel}:{...target,scope}
 }
 
@@ -79,7 +79,7 @@ export function Restrictions({active}:{active:boolean}) {
     action={<Button onClick={settings.reload}>Retry</Button>}/>
   if (!draft && !settings.data) return <Card loading/>
   const rules:Rule[]=draft??settings.data!.rules.map((rule,index)=>({
-    id:-index-1,name:'',description:'',connection:'',channel:'',...rule,
+    id:-index-1,name:'',description:'',connection:'',channel:'',...rule,trusted_private_only:rule.trusted_private_only??false,
   }))
   const invalidScopes=new Set(rules.filter(row=>Object.keys(problems(row)).length).map(row=>row.scope))
   const incomplete=invalidScopes.size>0
@@ -102,7 +102,7 @@ export function Restrictions({active}:{active:boolean}) {
   }
   function add(scope:Scope) {
     const id=next.current++
-    setDraft([...rules,{id,scope,me:'ask',assistant:'ask',name:'',description:'',connection:'',channel:''}])
+    setDraft([...rules,{id,scope,trusted_private_only:false,me:'ask',assistant:'ask',name:'',description:'',connection:'',channel:''}])
   }
   function update(id:number,patch:Partial<Rule>) {
     setDraft(rules.map(row=>row.id===id?{...row,...patch}:row))
@@ -145,8 +145,8 @@ export function Restrictions({active}:{active:boolean}) {
       onChange={value=>update(row.id,{[field]:value})}/>}
   }
   return <Flex vertical gap={18}>
-    <Alert showIcon type="info" message="Saved restrictions are not enforced yet"
-      description="You can save rules to your account. Connectors do not check, block or request approval for outgoing messages yet."/>
+    <Alert showIcon type="info" message="Saved rules apply to each send_message request"
+      description="Drop blocks the send. Ask blocks the message and forwards one approval request only to your verified primary DM. No request is forwarded if the request came from that chat or the chat is unavailable. Allow still requires permission and a check for newer messages at the destination."/>
     <Flex gap={10} align="center" wrap>
       <Button type="primary" loading={busy} disabled={!draft || incomplete || !!settings.error} onClick={save}>Save restrictions</Button>
       <Typography.Text role="status">{rules.length} / 200 rules{draft?' · Unsaved changes':''}</Typography.Text>
@@ -156,7 +156,8 @@ export function Restrictions({active}:{active:boolean}) {
     {settings.error && <Alert type="warning" message="Could not refresh restrictions. Your edits are still here."
       action={<Button onClick={settings.reload}>Retry</Button>}/>}
     <div>
-      <Typography.Paragraph>Choose independently for messages sent as you and as 🧞. Drop would block a message, Ask would request approval, and Allow would let it through.</Typography.Paragraph>
+      <Typography.Paragraph>Choose independently for messages sent as you and as 🧞.</Typography.Paragraph>
+      <Typography.Paragraph>Trusted private only limits a rule to requests from a verified, trusted private chat. Message text alone cannot establish trust.</Typography.Paragraph>
       <Typography.Text>Use the most specific match first — <strong>channel → connection → category</strong>. Within that level, the strictest choice wins for that sender — <strong>Drop → Ask → Allow</strong>.</Typography.Text>
     </div>
     {(primary.error || chats.error) && <Alert type="warning" message="Some suggestions are unavailable. You can still enter IDs manually."/>}
@@ -166,9 +167,12 @@ export function Restrictions({active}:{active:boolean}) {
       return <DashboardSection key={key} title={title} configured={rows.length} updatedAt={0}>
         <Flex vertical gap={12}>
           <Typography.Text type="secondary">{hint}</Typography.Text>
-          {!!rows.length && <Table<Rule> size="small" pagination={false} rowKey="id" dataSource={rows} scroll={{x:610}}
+          {!!rows.length && <Table<Rule> size="small" pagination={false} rowKey="id" dataSource={rows} scroll={{x:750}}
             columns={[
               {title:key==='category'?'Name and description':key==='channel'?'Connection and channel':'Platform and connection',render:(_,row)=>target(row)},
+              {title:'Trusted private only',width:136,align:'center',render:(_,row)=>
+                <Checkbox aria-label={'Trusted private only · '+key+' '+row.id} checked={row.trusted_private_only}
+                  onChange={event=>update(row.id,{trusted_private_only:event.target.checked})}/>},
               decision('me','Send as Me'),decision('assistant','Send as 🧞'),
               {title:'',width:48,render:(_,row)=><IconAction danger type="text" icon={<DeleteOutlined/>}
                 label={'Remove '+key} onClick={()=>setDraft(rules.filter(item=>item.id!==row.id))}/>},

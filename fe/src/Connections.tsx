@@ -1,7 +1,10 @@
-import { useEffect, useState } from 'react'
+import { ConnectorIntervals, settingsChanges, settingsProblem, validConfigId, type PollSettings, type SyncSettings } from './ConnectorIntervals'
+import { defaultSite, Site } from './site'
+import { useContext, useEffect, useState } from 'react'
 import { Alert, Button, Card, Checkbox, Modal, Radio, Empty, Flex, Form, Input, Popconfirm, Select, Typography } from 'antd'
-import { api, type Profile, queryClient, servicePath, type ServiceIdentity, isPersonalPlatform, platforms, requested, required, split, useAction, useData, type Platform } from './api'
+import { api, ContractError, type Profile, queryClient, servicePath, type ServiceIdentity, isPersonalPlatform, platforms, requested, required, split, useAction, useData, type Platform } from './api'
 import { ArrowLeftOutlined, ArrowRightOutlined, SaveOutlined, ReloadOutlined, DeleteOutlined, EditOutlined, PlusOutlined } from '@ant-design/icons'
+import { GraphMailbox, GraphSetup, PersonalGraph, type GraphAccount, type GraphCatalog } from './GraphSetup'
 import { EmailSetup, PersonalEmail, type EmailAccount, type MailSettings } from './EmailSetup'
 import { AlfredDevices } from './AlfredDevices'
 import { TelegramLinks } from './TelegramLinks'
@@ -13,11 +16,12 @@ const teamsRegions = ['emea','amer','apac'] as const
 type TeamsRegion = typeof teamsRegions[number]
 type Service = {
   name?:string
+  tenant?:string;client_id?:string;mailbox?:string|null;authorized?:boolean;status?:string
   region?:TeamsRegion
   host?:string; search_jid?:string; jid?:string; team_id?:string; user_id?:string
   base_url?:string; username?:string; bot_id?:string
   muc_domains?:string[]
-} & ServiceIdentity & Partial<MailSettings>
+} & ServiceIdentity & Partial<MailSettings & PollSettings>
 const identities = {
   telegram: {},
   teams: {username:'Dedicated Teams account email'},
@@ -26,22 +30,22 @@ const identities = {
 }
 const setupHelp = {
   telegram: <ol>
-    <li>Open <a href="https://t.me/BotFather" target="_blank" rel="noopener noreferrer">@BotFather</a> in Telegram. Send <code>/newbot</code> and choose a name and username for a dedicated Jarvis bot.</li>
-    <li>Paste the bot token below and save. Jarvis reads private messages by polling. Keep this bot free of webhooks and other polling clients.</li>
+    <li>Open <a href="https://t.me/BotFather" target="_blank" rel="noopener noreferrer">@BotFather</a> in Telegram. Send <code>/newbot</code> and choose a name and username for a dedicated bot.</li>
+    <li>Paste the bot token below and save. The connector polls for private messages. Keep this bot free of webhooks and other polling clients.</li>
     <li>Add Default to a cohort to welcome people who send a private message or /start without signing in. Linking in My connections is optional. Telegram groups are ignored.</li>
   </ol>,
-  jabber: 'Ask your Jabber administrator for the dedicated account, XMPP server and optional XEP-0055 directory domain. Jarvis uses this server for the account’s credentials and the directory for email lookups.',
+  jabber: 'Ask your Jabber administrator for the dedicated account, XMPP server and optional XEP-0055 directory domain. The connector uses this server for the account’s credentials and the directory for email lookups.',
   teams: 'Use a dedicated work account that can sign in without interactive prompts. Choose its Teams Web region.',
   slack: <SlackSetup/>,
 }
 const fieldHelp = {
-  jid:'Enter the bare account address, for example jarvis@example.org. Omit the resource suffix.',
+  jid:'Enter the bare account address, for example assistant@example.org. Omit the resource suffix.',
   host:'Enter the trusted server that will receive the account credentials, for example xmpp.example.org. Omit the scheme and port.',
   team_id:'The ID begins with T, as in app.slack.com/client/T12345678/…',
   user_id:'Copy the bot’s member ID from its Slack profile. The member ID starts with U or W.',
-  username:'Enter the full sign-in address, for example jarvis@example.org.',
+  username:'Enter the full sign-in address, for example assistant@example.org.',
 }
-type Fields = {
+type Fields = PollSettings & Partial<SyncSettings> & {
   name?:string
   region?:TeamsRegion
   app_token?:string
@@ -49,7 +53,7 @@ type Fields = {
   host?:string; search_jid?:string; jid?:string; team_id?:string; user_id?:string
   muc_domains?:string
 }
-function ServiceForm({platform,config,reload}:{platform:Exclude<Platform,'mattermost'|'email'>;config:Service;reload:()=>void}) {
+function ServiceForm({platform,config,reload}:{platform:Exclude<Platform,'mattermost'|'email'|'graph'>;config:Service;reload:()=>void}) {
   const [form]=Form.useForm()
   useEffect(() => {
     if (!form.isFieldsTouched()) form.resetFields()
@@ -71,7 +75,9 @@ function ServiceForm({platform,config,reload}:{platform:Exclude<Platform,'matter
       form.setFields([{name:'secret',errors:['Enter the new service credential.']}]);return
     }
     const appToken=slack ? values.app_token || undefined : undefined
-    const body={...account,
+    const intervals={poll_interval_seconds:values.poll_interval_seconds,
+      ...(slack?{sync_interval_seconds:values.sync_interval_seconds}:{})}
+    const body={...account,...intervals,
       ...(appToken!==undefined?{app_token:appToken}:{}),
       ...(values.name?.trim()?{name:values.name.trim()}:{}),
       ...(teams?{region:values.region}:{}),
@@ -81,18 +87,29 @@ function ServiceForm({platform,config,reload}:{platform:Exclude<Platform,'matter
         (!teams || values.region===(config.region ?? 'emea')) &&
         (!jabber || (body.search_jid===(config.search_jid ?? '') &&
           JSON.stringify(body.muc_domains)===JSON.stringify(config.muc_domains ?? [])))) {
-      run(async signal=>{await api(path,'PATCH',{name:body.name},signal,204);reload()},'Connector saved.')
+      const patch=settingsChanges(config,{name:body.name,...intervals})
+      if (!Object.keys(patch).length) return reload()
+      run(async signal=>{await api(path,'PATCH',patch,signal,204);reload()},'Connector saved.')
       return
     }
     form.setFieldValue('secret','')
     if (slack) form.setFieldValue('app_token','')
-    run(async signal=>{await api(path,config.configured?'PUT':'POST',body,signal,config.configured?204:201);form.resetFields();reload()},'Service settings saved.')
+    run(async signal=>{
+      if (config.configured) await api(path,'PUT',body,signal,204)
+      else {
+        const saved=await api<{config_id:string}>(path,'POST',body,signal,201)
+        if (!validConfigId(saved?.config_id)) throw new ContractError('Connector creation returned an invalid config_id. Refresh before retrying.')
+      }
+      form.resetFields()
+      reload()
+    },'Service settings saved.')
   }
   return <Flex vertical gap={12}>
     <details><summary style={{cursor:'pointer'}}>Setup help</summary>{setupHelp[platform]}</details>
     <Form form={form} layout="vertical" autoComplete="off" disabled={busy} onFinish={save}
       onValuesChange={slack ? lookup.onChange : undefined}
-      initialValues={{...config,name:config.configured ? config.name || platforms[platform] : undefined,...(teams?{region:config.region ?? 'emea'}:{}),muc_domains:config.muc_domains?.join('\n')}}>
+      initialValues={{...config,
+        name:config.configured ? config.name || platforms[platform] : undefined,...(teams?{region:config.region ?? 'emea'}:{}),muc_domains:config.muc_domains?.join('\n')}}>
       <Form.Item name="name" label="Connector name" rules={config.configured?required:undefined}><Input placeholder={platforms[platform]} maxLength={100}/></Form.Item>
       {slack && <>
         <Form.Item name="secret" label="Bot User OAuth Token" required normalize={(value:string)=>value.trim()}
@@ -131,7 +148,7 @@ function ServiceForm({platform,config,reload}:{platform:Exclude<Platform,'matter
       </Form.Item>}
       {telegram && <Form.Item name="secret" label="Bot token" normalize={(value:string)=>value.trim()}
         rules={config.configured?undefined:required}
-        extra={config.configured?'Leave blank to keep the current token.':'Get this token from @BotFather. Jarvis reads the bot ID from the token.'}>
+        extra={config.configured?'Leave blank to keep the current token.':'Get this token from @BotFather. The connector reads the bot ID from the token.'}>
         <Input.Password autoComplete="new-password"/>
       </Form.Item>}
       {(teams || jabber) && <Form.Item name="secret" label="Service password" extra={config.configured?'Leave blank to keep the current credential.':undefined}>
@@ -140,6 +157,7 @@ function ServiceForm({platform,config,reload}:{platform:Exclude<Platform,'matter
       {jabber && <Form.Item name="muc_domains" label="Trusted room service domains" extra="One domain per line. Leave blank to skip room joins.">
         <Input.TextArea rows={3}/>
       </Form.Item>}
+      <ConnectorIntervals platform={platform}/>
       <IconAction label="Save" icon={<SaveOutlined/>} type="primary" htmlType="submit"/>
     </Form>
   </Flex>
@@ -157,7 +175,12 @@ type SavedService = Extract<Service,{configured:true}>
 type ConfigList = {configs:SavedService[]}
 const emptyService:Service = {configured:false}
 
+function useSettings<T extends {configs:unknown[]}=ConfigList>(platform:Platform,enabled:Platform[]) {
+  return useData<T>(enabled.includes(platform)?'settings/'+platform:null,0,data=>settingsProblem(platform,data))
+}
+
 function serviceLabel(platform:Platform,config:Service) {
+  if (platform==='graph') return [platforms.graph,config.mailbox,config.config_id].filter(Boolean).join(' · ')
   const instance = config.imap_host || config.base_url || config.host || config.team_id || config.region?.toUpperCase()
   const account = config.username || config.jid || config.user_id || config.bot_id
   return [platforms[platform],instance,account].filter(Boolean).join(' · ')
@@ -167,14 +190,18 @@ export function Connectors({enabled, loading, error, reload, updatedAt}: Catalog
   const [editing,setEditing]=useState<{platform:Platform;config:SavedService}>()
   const {busy,run}=useAction()
   const [adding, setAdding] = useState<Platform | 'catalog'>()
-  const email=useData<{configs:(MailSettings & {config_id:string})[]}>(enabled.includes('email')?'settings/email':null)
+  const email=useSettings<{configs:(MailSettings & {config_id:string})[]}>('email',enabled)
+  const graph=useSettings<GraphCatalog>('graph',enabled)
   const sources = {
+    graph:{...graph,data:graph.data && {configs:graph.data.configs.map<SavedService>(row=>({
+      ...row,authorized:row.configured,configured:true,
+    }))}},
     email:{...email,data:email.data && {configs:email.data.configs.map<SavedService>(row=>({...row,configured:true}))}},
-    telegram: useData<ConfigList>(enabled.includes('telegram') ? 'settings/telegram' : null),
-    teams: useData<ConfigList>(enabled.includes('teams') ? 'settings/teams' : null),
-    jabber: useData<ConfigList>(enabled.includes('jabber') ? 'settings/jabber' : null),
-    slack: useData<ConfigList>(enabled.includes('slack') ? 'settings/slack' : null),
-    mattermost: useData<ConfigList>(enabled.includes('mattermost') ? 'settings/mattermost' : null),
+    telegram: useSettings('telegram',enabled),
+    teams: useSettings('teams',enabled),
+    jabber: useSettings('jabber',enabled),
+    slack: useSettings('slack',enabled),
+    mattermost: useSettings('mattermost',enabled),
   }
   const available = enabled.filter(key=>sources[key].data && !sources[key].error)
   const failed = enabled.filter(key=>sources[key].error)
@@ -188,11 +215,15 @@ export function Connectors({enabled, loading, error, reload, updatedAt}: Catalog
       String(query.queryKey[1]).startsWith('overview/users?')})
   }
   function controls(platform:Platform,config:Service) {
+    if (!available.includes(platform)) return <Alert type="error" message={sources[platform].error?.message || 'Connector settings unavailable.'}/>
     function refresh() {
       setAdding(undefined)
       setEditing(undefined)
       refreshPlatform(platform)
     }
+    if (config.configured && !sources[platform].data?.configs.some(row=>row.config_id===config.config_id))
+      return <Alert type="error" message="This service is no longer in the connector settings."/>
+    if (platform==='graph') return <GraphSetup config={config} redirectUri={graph.data?.redirect_uri} reload={refresh}/>
     if (platform==='email') return <EmailSetup config={config} reload={refresh}/>
     return platform==='mattermost' ?
       <MattermostSetup config={config} reload={refresh}/> :
@@ -203,14 +234,14 @@ export function Connectors({enabled, loading, error, reload, updatedAt}: Catalog
     <DashboardSection title="Connectors"
       extra={<QuickAction label="Add connector" icon={<PlusOutlined/>} disabled={!!error || !available.length} onClick={()=>setAdding('catalog')}/>}
       updatedAt={Math.min(updatedAt,...enabled.map(key=>sources[key].updatedAt))}
-      error={error ? 'Could not load the connector catalog.' : undefined}
+      error={error instanceof ContractError?error.message:error?'Could not load the connector catalog.':undefined}
       configured={pending || error || failed.length ? null : configured.length}>
       <Flex vertical gap={16}>
         {error && <IconAction label="Retry" icon={<ReloadOutlined/>} onClick={reload}/>}
         {!error && !pending && !configured.length && <Empty image={Empty.PRESENTED_IMAGE_SIMPLE}
           description={available.length ? 'No accounts yet.' :
             failed.length ? 'Could not load connector settings. Retry below.' : 'No connectors are enabled for this deployment.'}/>}
-        {failed.map(key=><Alert key={key} type="warning" message={'Could not load '+platforms[key]+' settings.'}
+        {failed.map(key=><Alert key={key} type="warning" message={'Could not load '+platforms[key]+' settings.'} description={sources[key].error?.message}
           action={<IconAction label="Retry" icon={<ReloadOutlined/>} onClick={sources[key].reload}/>}/>)}
         {configured.map(({platform,config})=>{
           const name=config.name || platforms[platform]
@@ -231,9 +262,14 @@ export function Connectors({enabled, loading, error, reload, updatedAt}: Catalog
               </Popconfirm>
             </Flex>}>
             <Flex vertical gap={4} style={{overflowWrap:'anywhere'}}>
-              {platform==='email' && <div><strong>Email</strong> · IMAP {config.imap_host}:{config.imap_port} · SMTP {config.smtp_host}:{config.smtp_port}</div>}
-              {instance && platform!=='telegram' && platform!=='email' && <div><strong>{platforms[platform]} {({mattermost:'URL',jabber:'host',teams:'region',slack:'workspace'})[platform]}</strong> {instance}</div>}
-              <div><strong>{platform==='telegram'?'Telegram bot ID':'Account'}</strong> {account || 'Unavailable'}</div>
+              {platform==='email' && <>
+                <div><strong>Email</strong> · IMAP {config.imap_host}:{config.imap_port} · SMTP {config.smtp_host}:{config.smtp_port}</div>
+                <div><strong>Trusted receiving server</strong> {config.trusted_authserv_id}</div>
+                <div>Service inbox every {config.poll_interval_seconds} s · Personal sync every {config.sync_interval_seconds} s</div>
+              </>}
+              {instance && platform!=='graph' && platform!=='telegram' && platform!=='email' && <div><strong>{platforms[platform]} {({mattermost:'URL',jabber:'host',teams:'region',slack:'workspace'})[platform]}</strong> {instance}</div>}
+              {platform==='graph'?<GraphMailbox id={config.config_id} mailbox={config.mailbox} authorized={config.authorized} status={config.status}/>:
+                <div><strong>{platform==='telegram'?'Telegram bot ID':'Account'}</strong> {account || 'Unavailable'}</div>}
             </Flex>
           </Card>
         })}
@@ -260,13 +296,14 @@ export function Connectors({enabled, loading, error, reload, updatedAt}: Catalog
   </>
 }
 
-type Site = {config_id:string; base_url:string; account:string}
-type Account = {continuous?:boolean;sites?:Site[];platform:Exclude<Platform,'email'>;status:string;configured:boolean;config?:{config_id?:string;team_id?:string;user_id?:string;channel_ids?:string[]}}
+type Site = {config_id:string; base_url?:string; account:string;team_id?:string;name?:string}
+type Account = {continuous?:boolean;sites?:Site[];platform:Exclude<Platform,'email'|'graph'>;status:string;configured:boolean;config?:{config_id?:string;team_id?:string;user_id?:string;channel_ids?:string[]}}
 function Personal({account,reload}:{account:Account;reload:()=>void}) {
+  const site = useContext(Site) ?? defaultSite
   const {platform,config,configured,status}=account
   const slack=platform==='slack'
   const sites=account.sites ?? []
-  const savedSite=sites.find(site=>site.config_id===config?.config_id)
+  const savedSite=sites.find(site=>site.config_id===config?.config_id && (!slack || site.team_id===config?.team_id))
   const path='platforms/'+platform
   const [form]=Form.useForm()
   const [generate,setGenerate]=useState(platform==='mattermost' && (configured ? !!account.continuous : requested==='mattermost'))
@@ -281,9 +318,14 @@ function Personal({account,reload}:{account:Account;reload:()=>void}) {
   },[form,slack,selectedId,selectedSite?.base_url,selectedSite?.account,generate])
   const {busy,run}=useAction()
   const reconnect=status==='reconnect'
-  return <Card title={platforms[platform]} extra={reconnect?'Reconnect required':configured?(account.continuous?'Continuous sync · ':'Import · ')+status:'Not connected'}>
-    {reconnect && <Alert type="warning" message="Check the Mattermost site and channels before reconnecting. You can still revoke the saved connection."/>}
-    {savedSite && configured && <Typography.Paragraph style={{overflowWrap:'anywhere'}}>
+  const continuous=account.continuous
+  return <Card title={platforms[platform]} extra={reconnect?'Reconnect required':configured?(continuous?'Continuous sync · ':'Import · ')+status:'Not connected'}>
+    {reconnect && <Alert type="warning" message={slack?'Check your Slack workspace, channel IDs and user token before reconnecting.':'Check the Mattermost site and channels before reconnecting. You can still revoke the saved connection.'}/>}
+    {slack && configured && <Typography.Paragraph style={{overflowWrap:'anywhere'}}>
+      Saved workspace · {config?.team_id} · User · {config?.user_id}<br/>
+      Service · {[savedSite?.name,config?.config_id].filter(Boolean).join(' · ')} · Channels · {config?.channel_ids?.join(', ')}
+    </Typography.Paragraph>}
+    {!slack && savedSite && configured && <Typography.Paragraph style={{overflowWrap:'anywhere'}}>
       {reconnect?'Current site':'Connected to'} {savedSite.base_url} · {savedSite.account}<br/>
       {account.continuous?'Generated personal access token':'Manual personal access token'} · Channels {config?.channel_ids?.join(', ')}
     </Typography.Paragraph>}
@@ -292,9 +334,13 @@ function Personal({account,reload}:{account:Account;reload:()=>void}) {
         if (generate && ('channel_ids' in changed || 'login_id' in changed)) form.setFieldValue('consent',false)
       }}
       initialValues={{...config,consent:false,config_id:savedSite?.config_id,channel_ids:config?.channel_ids?.join(', ')}}
-      onFinish={({channel_ids,team_id,user_id,token,config_id,login_id,password,mfa_token,consent})=>{
+      onFinish={({channel_ids,user_id,token,config_id,login_id,password,mfa_token,consent})=>{
+        const team_id=sites.find(site=>site.config_id===config_id)?.team_id
+        if (slack && (!validConfigId(config_id) || !team_id)) {
+          form.setFields([{name:'config_id',errors:['Choose an available Slack service.']}]);return
+        }
         const ids=split(channel_ids)
-        const pattern=slack?/^[A-Z0-9]+$/:/^[a-z0-9]{26}$/
+        const pattern=slack?/^[CDG][A-Z0-9]{1,63}$/:/^[a-z0-9]{26}$/
         if (!ids.length || ids.some(id=>!pattern.test(id))) {
           form.setFields([{name:'channel_ids',errors:['Enter valid channel IDs.']}]);return
         }
@@ -304,10 +350,10 @@ function Personal({account,reload}:{account:Account;reload:()=>void}) {
           if (generate) await api(path+'/token','POST',{
             config_id,channel_ids:ids,login_id:login_id.trim(),password,...(mfa_token?.trim()?{mfa_token:mfa_token.trim()}:{})
           },signal,204)
-          else await api(path,'PUT',{config:{channel_ids:ids,...(slack?{team_id:team_id.trim(),user_id:user_id.trim()}:{config_id})},credentials:{token}},signal)
+          else await api(path,'PUT',{config:{channel_ids:ids,config_id,...(slack?{team_id,user_id:user_id.trim()}:{})},credentials:{token}},signal)
           form.resetFields()
           reload()
-        },generate?'Mattermost sync connected.':'Connected. Start mining here or return to Chat.')
+        },slack?'Slack connected. Channels sync automatically.':generate?'Mattermost sync connected.':'Connected. Start mining here or return to Chat.')
       }}>
       {!slack && <Form.Item label="Mattermost site and service account" name="config_id"
         extra="Choose the site where you have a personal account. Check the address before entering credentials."
@@ -321,8 +367,20 @@ function Personal({account,reload}:{account:Account;reload:()=>void}) {
       {changedSite && savedSite && <Alert type="info" message={'Saving replaces your import from '+savedSite.base_url+' · '+savedSite.account+'.'}/>}
       {!slack && !sites.length && <Alert type="warning" message="No Mattermost accounts are available. Contact your administrator."/>}
       {slack && <>
-        <Form.Item label="Workspace ID" name="team_id" rules={required}><Input/></Form.Item>
-        <Form.Item label="Slack user ID" name="user_id" rules={required}><Input/></Form.Item>
+        <Typography.Paragraph>The listed Slack channels sync automatically until you revoke access.</Typography.Paragraph>
+        {!sites.length && <Alert type="warning" message="No Slack services are available. Contact your administrator to connect a workspace."/>}
+        <Form.Item name="config_id" label="Slack workspace and service account"
+          extra="The selected service determines how often your channels sync."
+          rules={[{required:true,message:'Choose a Slack service.'}]}>
+          <Select showSearch disabled={busy || !sites.length} optionFilterProp="label" placeholder="Choose a workspace and service"
+            options={sites.map(site=>({value:site.config_id,label:[site.name,site.team_id,site.account,site.config_id].join(' · ')}))}
+            onChange={id=>{
+              const team=sites.find(site=>site.config_id===id)?.team_id
+              form.setFieldsValue({token:'',...(team!==selectedSite?.team_id?{user_id:'',channel_ids:''}:{})})
+            }}/>
+        </Form.Item>
+        <Form.Item label="Slack user ID" name="user_id" rules={[...required,
+          {pattern:/^[UW][A-Z0-9]{1,63}$/,message:'Enter a Slack member ID beginning with U or W.'}]}><Input/></Form.Item>
       </>}
       <Form.Item label="Channel IDs, separated by spaces or commas" name="channel_ids" rules={required}><Input/></Form.Item>
       {!slack && <Form.Item label="Authentication">
@@ -332,25 +390,26 @@ function Personal({account,reload}:{account:Account;reload:()=>void}) {
         </Radio.Group>
       </Form.Item>}
       {generate ? <>
-        <p>Use your own Mattermost login for the selected site. The email must match your Jarvis account. Jarvis signs out of the temporary session after requesting the token.</p>
+        <p>Use your own Mattermost login for the selected site. The email must match your account on <bdi>{site.name}</bdi>. The connector signs out of the temporary session after requesting the token.</p>
         <Form.Item name="login_id" label="Mattermost email or username" rules={required}><Input autoComplete="off"/></Form.Item>
         <Form.Item name="password" label="Mattermost password" rules={required}><Input.Password autoComplete="new-password"/></Form.Item>
         <Form.Item name="mfa_token" label="MFA code (if required)"><Input autoComplete="one-time-code"/></Form.Item>
         <Form.Item name="consent" valuePropName="checked" rules={[{validator:async (_,ok)=>{
           if (!ok) throw new Error('Authorize token creation and ongoing sync to continue.')
         }}]}>
-          <Checkbox>I authorize Jarvis to sign in to {selectedSite?.base_url || 'the selected site'}, create and store a personal access token for my account, and continuously sync the listed channels until I revoke access.</Checkbox>
+          <Checkbox>I authorize <bdi>{site.name}</bdi> to sign in to {selectedSite?.base_url || 'the selected site'}, create and store a personal access token for my account, and continuously sync the listed channels until I revoke access.</Checkbox>
         </Form.Item>
-      </> : <Form.Item label={slack?'User OAuth token':'Personal access token'} name="token" rules={required}
-        extra={slack?undefined:'In Mattermost, open Profile → Security → Personal Access Tokens and create a token.'}><Input.Password autoComplete="new-password"/></Form.Item>}
+      </> : <Form.Item label={slack?'User OAuth token':'Personal access token'} name="token"
+        rules={slack?[...required,{pattern:/^xoxp-[!-~]+$/,message:'Enter a Slack user token beginning with xoxp-.'}]:required}
+        extra={slack?'Use a personal Slack token beginning with xoxp-.':'In Mattermost, open Profile → Security → Personal Access Tokens and create a token.'}><Input.Password autoComplete="new-password"/></Form.Item>}
       <Flex wrap gap={10}>
-        <Button htmlType="submit" type="primary" disabled={busy || (!slack && !sites.length)}>{generate?'Generate token and sync':configured?'Replace credentials':'Connect'}</Button>
+        <Button htmlType="submit" type="primary" disabled={busy || !sites.length}>{generate?'Generate token and sync':configured?'Replace credentials':slack?'Connect and sync':'Connect'}</Button>
         {configured && <>
-          {!account.continuous && !reconnect && <Button disabled={busy||changedSite||(!slack&&!savedSite)||['queued','running'].includes(status)} onClick={()=>run(async signal=>{
+          {!slack && !continuous && !reconnect && <Button disabled={busy||changedSite||(!slack&&!savedSite)||['queued','running'].includes(status)} onClick={()=>run(async signal=>{
             await api(path+'/mine','POST',{},signal);reload()
           },'Mining queued.')}>Start mining</Button>}
-          <Popconfirm disabled={busy} title={reconnect?'Revoke your saved Mattermost connection?':savedSite?'Stop syncing and revoke access to '+savedSite.base_url+' · '+savedSite.account+'?':'Remove your saved credentials?'}
-            description={slack?'This removes the saved connection from Jarvis. Revoke the OAuth token separately in Slack.':account.continuous?'Jarvis will also try to revoke the generated token in Mattermost.':'Revoke the manual token in Mattermost as well.'} onConfirm={()=>run(async signal=>{
+          <Popconfirm disabled={busy} title={slack?'Stop syncing Slack and revoke access?':reconnect?'Revoke your saved Mattermost connection?':savedSite?'Stop syncing and revoke access to '+savedSite.base_url+' · '+savedSite.account+'?':'Remove your saved credentials?'}
+            description={slack?'This removes the saved connection. Revoke the OAuth token separately in Slack.':account.continuous?'The connector will also try to revoke the generated token in Mattermost.':'Revoke the manual token in Mattermost as well.'} onConfirm={()=>run(async signal=>{
             await api(path,'DELETE',undefined,signal)
             form.resetFields()
             reload()
@@ -374,8 +433,8 @@ function Alfred({platform,configured:saved,reload}:{platform:'jabber'|'outlook';
   }
   const name=platform==='outlook'?'Outlook':'Jabber'
   return <Card title={name+' via Alfred'} extra={saved?'Upload token active':'No upload token'}>
-    {!saved && <p>Complete Jarvis onboarding before creating a token.</p>}
-    <p>Create an upload token for {name}. Configure your local {name} importer with the Jarvis address <code>{location.origin}</code> and this token. Choose what to upload from your device. Outlook and Jabber use separate tokens.</p>
+    {!saved && <p>Complete onboarding before creating a token.</p>}
+    <p>Create an upload token for {name}. Configure your local {name} importer with the site address <code>{location.origin}</code> and this token. Choose what to upload from your device. Outlook and Jabber use separate tokens.</p>
     <Flex wrap gap={12}>
       <Button disabled={busy} onClick={()=>change(false)}>{saved?'Replace':'Create'} upload token</Button>
       {saved && <Button disabled={busy} danger onClick={()=>change(true)}>Revoke token</Button>}
@@ -410,14 +469,14 @@ function PrimaryConnection() {
       if (!signal.aborted) queryClient.setQueryData(['console',path],result)
     },'Primary connection saved.')
   }
-  return <Card title="Primary Jarvis connection" extra={<LastUpdated at={updatedAt}/>} loading={!data&&!error}>
+  return <Card title="Primary connection" extra={<LastUpdated at={updatedAt}/>} loading={!data&&!error}>
     {error && <Retry reload={reload}/>}
     {data && <Flex vertical gap={12}>
-      <Typography.Text>Jarvis sends you direct messages here with answers to posts in your enabled group chats, including your own posts.</Typography.Text>
-      {options.length ? <Select aria-label="Primary Jarvis connection" placeholder="Choose a connection"
+      <Typography.Text>You receive private answers here to posts in your enabled group chats, including your own posts.</Typography.Text>
+      {options.length ? <Select aria-label="Primary connection" placeholder="Choose a connection"
         value={data.primary} options={options} loading={busy} disabled={busy} onChange={save}/>
-        : <Typography.Text type="secondary">No Jarvis connections are available.</Typography.Text>}
-      {data.primary===null && <Typography.Text type="secondary">Without a primary, Jarvis sends group answers by direct message on all eligible connections. Your next verified direct message to Jarvis sets the primary.</Typography.Text>}
+        : <Typography.Text type="secondary">No connections are available.</Typography.Text>}
+      {data.primary===null && <Typography.Text type="secondary">Without a primary connection, you receive private answers on all eligible connections. Your next verified direct message to the assistant sets the primary connection.</Typography.Text>}
     </Flex>}
   </Card>
 }
@@ -428,12 +487,41 @@ function Outlook() {
   return data ? <Alfred platform="outlook" configured={data.configured} reload={reload}/> : <Card loading/>
 }
 
+type PersonalAccount=Account|EmailAccount|GraphAccount
+type PlatformRows=(PersonalAccount|{platform:'outlook'})[]
+function platformProblem(rows:PlatformRows) {
+  if (!Array.isArray(rows)) return 'Invalid personal connections response. Expected a list.'
+  for (const row of rows) {
+    if (!row || typeof row.platform!=='string') return 'Personal connection is missing its platform.'
+    if (row.platform!=='slack') continue
+    if (typeof row.configured!=='boolean') return 'Slack connection is missing a valid configured flag.'
+    if (row.configured && !validConfigId(row.config?.config_id))
+      return 'Saved Slack grant has a missing or invalid config_id.'
+    if (row.configured && row.continuous!==true) return 'Slack personal sync requires a continuous grant.'
+    if (!Array.isArray(row.sites)) return 'Slack connection is missing its service list.'
+    const ids=new Set<string>()
+    for (const site of row.sites) {
+      if (!validConfigId(site?.config_id)) return 'Slack service has a missing or invalid config_id.'
+      if (ids.has(site.config_id)) return 'Slack service list contains a duplicate config_id.'
+      ids.add(site.config_id)
+      if (typeof site.team_id!=='string' || !/^T[A-Z0-9]+$/.test(site.team_id))
+        return 'Slack service has a missing or invalid team_id.'
+      if (typeof site.account!=='string' || !/^[UW][A-Z0-9]+$/.test(site.account))
+        return 'Slack service has a missing or invalid bot member ID.'
+    }
+    if (row.configured && (row.sites.length || row.status!=='reconnect') &&
+        !row.sites.some(site=>site.config_id===row.config?.config_id && site.team_id===row.config?.team_id))
+      return 'Saved Slack grant does not match the specified service and workspace.'
+  }
+}
 export function Connections({user}:{user:Profile}) {
-  const accounts=useData<(Account|EmailAccount|{platform:'outlook'})[]>('platforms')
+  const accounts=useData<PlatformRows>('platforms',0,platformProblem)
   const onboarding=useData<{status:string;conversation_url?:string}[]>('onboarding')
   function reload(){accounts.reload();onboarding.reload()}
-  const rows=accounts.data?.filter((a):a is Account|EmailAccount=>isPersonalPlatform(a.platform))
-  function renderAccount(a:Account|EmailAccount) {
+  const rows=accounts.data?.filter((a):a is PersonalAccount=>isPersonalPlatform(a.platform))
+  function renderAccount(a:PersonalAccount) {
+    if (a.platform==='graph') return <PersonalGraph account={a} reload={reload}
+      key={JSON.stringify(['graph',user.org_id,user.id,a.config_id,a.configured,a.config.allow_send,a.status==='reconnect'])}/>
     if (a.platform==='email') return <PersonalEmail
       key={JSON.stringify(['email',user.org_id,user.id,a.config.config_id,a.name,a.configured,a.config.allow_send,a.config.smtp_inherit,
         a.status==='reconnect',a.status==='unavailable'])} account={a} email={user.email} reload={reload}/>
@@ -443,6 +531,7 @@ export function Connections({user}:{user:Profile}) {
   return <Flex vertical gap={16}>
     <Alert message="Never paste passwords or tokens into a chat."
       action={<LastUpdated at={Math.min(accounts.updatedAt,onboarding.updatedAt)}/>}/>
+    {accounts.error instanceof ContractError && <Alert type="error" showIcon message={accounts.error.message}/>}
     {(accounts.error||onboarding.error) && <Retry reload={reload}/>}
     {requested==='outlook' ? <Outlook/> : requested && rows && !rows.some(a=>a.platform===requested) &&
       <Alert message={platforms[requested]+' is unavailable for your account.'}/>}

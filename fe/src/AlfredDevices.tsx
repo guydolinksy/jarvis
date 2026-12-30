@@ -85,7 +85,7 @@ function PairDevice({user,reload}:{user:Profile;reload:()=>void}) {
   return <Card title="Pair Alfred">
     <Flex vertical gap={12}>
       {error ? <Alert type="warning" message={error}/> : preview ? <>
-        <Typography.Text>Register <strong><bdi>{preview.name}</bdi></strong> to your Jarvis account <strong>{user.email}</strong>?</Typography.Text>
+        <Typography.Text>Register <strong><bdi>{preview.name}</bdi></strong> to your account <strong>{user.email}</strong>?</Typography.Text>
         <Typography.Text>Confirm only if you started this request on your own device. Pairing expires at {new Date(deadline).toLocaleString()}.</Typography.Text>
       </> : <Typography.Text>Checking the pairing request…</Typography.Text>}
       <Flex gap={8}>
@@ -94,6 +94,96 @@ function PairDevice({user,reload}:{user:Profile;reload:()=>void}) {
       </Flex>
     </Flex>
   </Card>
+}
+
+const codesPath='/api/alfred/codes'
+const codeFormat=/^[A-HJ-NP-Z2-9]{4}(?:-[A-HJ-NP-Z2-9]{4}){4}$/
+
+function ManualPairing({user,reload}:{user:Profile;reload:()=>void}) {
+  const [issued,setIssued]=useState<{code:string;deadline:number}>()
+  const [seconds,setSeconds]=useState(0)
+  const [notice,setNotice]=useState('')
+  const {busy,run}=useAction()
+
+  useEffect(()=>{
+    if (!issued) return
+    const {deadline}=issued
+    function tick() {
+      const left=Math.ceil((deadline-Date.now())/1000)
+      if (left>0) setSeconds(left)
+      else {
+        setIssued(undefined)
+        setNotice('Code expired. Generate a new code if you still need to pair.')
+      }
+    }
+    const timer=window.setInterval(tick,1000)
+    document.addEventListener('visibilitychange',tick)
+    return ()=>{
+      window.clearInterval(timer)
+      document.removeEventListener('visibilitychange',tick)
+    }
+  },[issued])
+
+  useEffect(()=>{
+    const clear=()=>setIssued(undefined)
+    window.addEventListener('pagehide',clear)
+    return ()=>window.removeEventListener('pagehide',clear)
+  },[])
+
+  function changeCode(cancel:boolean) {
+    setIssued(undefined)
+    setNotice('')
+    run(async signal=>{
+      try {
+        const current=await api<Profile>('me','GET',undefined,signal)
+        if (signal.aborted) return
+        if (current.id!==user.id || current.org_id!==user.org_id || current.email!==user.email) {
+          setNotice('Your account changed. Reload this page before managing pairing codes.')
+          return
+        }
+        if (cancel) {
+          await api(codesPath,'DELETE',undefined,signal,204)
+          if (!signal.aborted) setNotice('Any unused pairing code has been cancelled.')
+          return
+        }
+        const result=await api<{code:string;expires_at:string}>(codesPath,'POST',{},signal,200)
+        if (signal.aborted) return
+        const deadline=Math.min(Date.parse(result.expires_at),Date.now()+600_000)
+        const left=Math.ceil((deadline-Date.now())/1000)
+        if (typeof result.code!=='string' || !codeFormat.test(result.code) ||
+            typeof result.expires_at!=='string' || !/(Z|\+00:00)$/.test(result.expires_at) ||
+            !Number.isFinite(left) || left<=0) {
+          setNotice('Invalid pairing code or expiry. Cancel the outstanding code before trying again.')
+          return
+        }
+        setSeconds(left)
+        setIssued({code:result.code,deadline})
+      } catch {
+        if (!signal.aborted) setNotice(cancel?'Cancellation could not be confirmed. Try cancelling again.':
+          'Could not confirm code creation. Cancel any outstanding code or generate a replacement.')
+      }
+    })
+  }
+
+  return <Flex vertical gap={8}>
+    <Typography.Text strong>Pair with a code</Typography.Text>
+    <Typography.Text>Enter the code only in Alfred on your own device to connect it to <bdi>{user.email}</bdi>. Keep it private. Each code works once for 10 minutes and replaces any previous code.</Typography.Text>
+    {issued && <>
+      <strong translate="no" dir="ltr" style={{fontFamily:'monospace',fontSize:18,userSelect:'all'}}>{issued.code}</strong>
+      <span role="timer">Expires in {Math.floor(seconds/60)}:{String(seconds%60).padStart(2,'0')} · Shown only once</span>
+    </>}
+    {notice && <Typography.Text role="status">{notice}</Typography.Text>}
+    <Flex wrap gap={8}>
+      <Button disabled={busy} onClick={()=>changeCode(false)}>{issued?'Replace code':'Generate pairing code'}</Button>
+      {issued && <Button onClick={()=>{
+        setIssued(undefined)
+        setNotice('Code hidden. It stays valid until used, cancelled, replaced or expired.')
+      }}>Hide code</Button>}
+      <Button disabled={busy} onClick={()=>changeCode(true)}>Cancel unused code</Button>
+    </Flex>
+    <Typography.Text type="secondary">After pairing, refresh the list to hide the code and check your device name.</Typography.Text>
+    <Button disabled={busy} style={{alignSelf:'start'}} onClick={()=>{setIssued(undefined);setNotice('');reload()}}>Refresh devices</Button>
+  </Flex>
 }
 
 export function AlfredDevices({user}:{user:Profile}) {
@@ -108,6 +198,7 @@ export function AlfredDevices({user}:{user:Profile}) {
         <Flex wrap gap={8}>
           {installers.map(([label,file])=><Button key={file} href={'/static/alfred/'+file} download={file} icon={<DownloadOutlined/>}>{label}</Button>)}
         </Flex>
+        <ManualPairing key={JSON.stringify([user.org_id,user.id,user.email])} user={user} reload={reload}/>
         {error ? <Retry reload={reload}/> : !data ? 'Loading devices…' :
           !data.length ? <Typography.Text type="secondary">No registered devices.</Typography.Text> :
           data.map(device=><Flex key={device.id} align="center" justify="space-between" gap={12} wrap>

@@ -12,7 +12,7 @@ function failure(error:unknown,fallback:string) {
   return error instanceof RequestError && [400,403,404,409,410,422].includes(error.status) ? unavailable : fallback
 }
 
-export function OnboardingAction({token,email,close}:{token:string;email:string;close:(skill?:string)=>void}) {
+export function OnboardingAction({siteName,token,email,close}:{siteName:string;token:string;email:string;close:(skill?:string)=>void}) {
   const [offer,setOffer]=useState<Offer>()
   const [confirmed,setConfirmed]=useState(false)
   const [error,setError]=useState(token?'':unavailable)
@@ -47,7 +47,8 @@ export function OnboardingAction({token,email,close}:{token:string;email:string;
         // A renewed session can only preview again. Never retry confirmation automatically.
         if (reason instanceof RequestError && reason.status===401) return
         clearOnboardingAction()
-        if (!signal.aborted) setError(failure(reason,'Could not verify the result. Check your private chat or Resources before trying again.'))
+        if (!signal.aborted) setError(failure(reason,offer.platform==='email'?'Could not verify the result. Check your invitation email thread before trying again.':
+          'Could not verify the result. Check your private chat or Resources before trying again.'))
       }
     })
   }
@@ -60,20 +61,20 @@ export function OnboardingAction({token,email,close}:{token:string;email:string;
         {error ? <Alert showIcon type="warning" message={error}/> : !offer ? <Spin/> : <>
           <Typography.Title level={2} style={{margin:0}}><bdi>{offer.name}</bdi></Typography.Title>
           {confirmed ? <>
-            <Alert showIcon type="success" message={isEmail?'Reply submitted to Getting started in LibreChat':'Reply submitted to '+platforms[offer.platform]}/>
+            <Alert showIcon type="success" message={isEmail?'Request submitted to LibreChat. Look for the answer in your invitation email thread.':'Reply submitted to '+platforms[offer.platform]}/>
             {isEmail ? <>
               <div style={{whiteSpace:'pre-wrap'}}><SkillText text={offer.message}/></div>
               <Button type="primary" onClick={()=>close(offer.name)}>Find skill in Resources</Button>
-            </> : <span>Continue in your private chat with Jarvis.</span>}
+            </> : <span>Continue in your private chat with <bdi>{siteName}</bdi>.</span>}
           </> : <>
-            <span>Send <bdi>Onboard skill {offer.name}</bdi> to {isEmail?'your Getting started conversation in LibreChat':
-              'your private Jarvis chat on '+platforms[offer.platform]}?</span>
+            <span>Send <bdi>Onboard skill {offer.name}</bdi> to {isEmail?'LibreChat and receive the answer by email':
+              <>your private chat with <bdi>{siteName}</bdi> on {platforms[offer.platform]}</>}?</span>
             <span>Onboarding installs highlighted skills before the welcome. This reply only starts the setup conversation.</span>
             <Typography.Text type="secondary">You can use this link once within 24 hours of the invitation.</Typography.Text>
             <Button type="primary" loading={busy} onClick={confirm}>Send private reply</Button>
           </>}
         </>}
-        <Button disabled={busy} onClick={()=>close()}>{confirmed || error?'Open Jarvis':'Cancel'}</Button>
+        <Button disabled={busy} onClick={()=>close()}>{confirmed || error?'Open workspace':'Cancel'}</Button>
       </Flex>
     </Card>
   </main>

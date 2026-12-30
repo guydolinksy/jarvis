@@ -33,7 +33,7 @@ function ConfirmLink({id,claim,reload}:{id:string;claim:Claim;reload:()=>void}) 
         value={code} onChange={event=>setCode(event.target.value.trim())}/>
     </label>
     <Checkbox checked={approved} disabled={busy} onChange={event=>setApproved(event.target.checked)}>
-      I own Telegram ID {claim.telegram_id} and want future messages with this bot to use my signed-in Jarvis account.
+      I own Telegram ID {claim.telegram_id} and want future messages with this bot to use the account I’m signed in to here.
     </Checkbox>
     <Button type="primary" style={{alignSelf:'start'}} disabled={!approved || !/^\d{8}$/.test(code)}
       loading={busy} onClick={confirmLink}>Confirm link</Button>
@@ -89,7 +89,7 @@ export function TelegramLinks() {
   return <Card title="Telegram" extra={<IconAction label="Refresh Telegram connections" icon={<ReloadOutlined/>} onClick={reload}/>}>
     <Flex vertical gap={12}>
       {bots.some(bot=>!bot.linked) && <Typography.Text>
-        You can message a bot privately without signing in. To use this Jarvis account for future messages with a bot, choose <strong>Link Accounts</strong>. Keep the one-time link private. Previous chats and credentials stay separate.
+        You can message a bot privately without signing in. To use this account for future messages with a bot, choose <strong>Link Accounts</strong>. Keep the one-time link private. Previous chats and credentials stay separate.
       </Typography.Text>}
       {bots.map(bot=><Flex key={bot.config_id} wrap align="center" justify="space-between" gap={8}>
         <Typography.Text strong style={{overflowWrap:'anywhere'}}>

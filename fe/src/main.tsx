@@ -6,9 +6,10 @@ import { createRoot } from 'react-dom/client'
 import { useEffect, useState } from 'react'
 import { App, Button, ConfigProvider, Flex, Grid, Layout, Menu, Result, Spin, Tooltip } from 'antd'
 import { SafetyOutlined, CalendarOutlined, AppstoreOutlined, BookOutlined, DashboardOutlined, LinkOutlined, LogoutOutlined, SearchOutlined, SettingOutlined } from '@ant-design/icons'
-import { api, queryClient, requested, type Profile } from './api'
+import { api, graphReturn, queryClient, requested, type Profile } from './api'
 import { IconAction } from './ui'
 import { Restrictions } from './Restrictions'
+import { defaultSite, Site } from './site'
 import { CalendarView } from './CalendarView'
 import { Overview } from './Overview'
 import { Catalog, Library } from './Library'
@@ -27,7 +28,7 @@ const pages = [
 ]
 const attempt = 'console.oidc.started'
 function login() {
-  location.replace('/api/v1/auth/login' + (requested && location.hash === '#connections' ? '?platform=' + requested : ''))
+  location.replace('/api/v1/auth/login' + (requested && requested!=='graph' && location.hash === '#connections' ? '?platform=' + requested : ''))
 }
 
 function Console() {
@@ -36,14 +37,19 @@ function Console() {
   const [user, setUser] = useState<Profile>()
   const [state, setState] = useState<'loading'|'signed-out'|'retry'|'failed'>('loading')
   const [hash, setHash] = useState(location.hash)
-  const [site, setSite] = useState({name:'Assistant', title:'Management'})
+  const [branding, setSite] = useState<typeof defaultSite>()
+  const site = branding ?? defaultSite
   const [loggingOut, setLoggingOut] = useState(false)
   const {message} = App.useApp()
+  useEffect(()=>{
+    if (graphReturn==='error') message.error('Microsoft authorization failed. Check the connection and try again.')
+    if (graphReturn==='success') message.info('Returned from Microsoft. Check the mailbox status below.')
+  },[message])
   const wide = Grid.useBreakpoint().md
   const allowed = pages.filter(item => !item.admin || user?.admin === true)
   const current = allowed.find(item => '#' + item.key === hash) ?? allowed[0]
   useEffect(() => {
-    document.title = user ? (action!==undefined?'Skill invitation':current.label) + ' | ' + site.title : site.title
+    document.title = user ? (action!==undefined?'Skill invitation':current.label) + ' | ' + site.name : site.name
   }, [user, current, site, action])
   useEffect(() => {
     const controller = new AbortController()
@@ -77,10 +83,14 @@ function Console() {
     window.addEventListener('pageshow', restore)
     window.addEventListener('session-expired', expire)
     fetch('/branding/site.json', {credentials:'omit', redirect:'error', signal:controller.signal})
-      .then(response => response.json()).then(data => setSite({
-        name: typeof data.name === 'string' && data.name.trim() || 'Assistant',
-        title: typeof data.title === 'string' && data.title.trim() || 'Management',
-      })).catch(() => {})
+      .then(async response => {
+        if (!response.ok) return defaultSite
+        const data = await response.json()
+        const name = typeof data?.name === 'string' && data.name.trim()
+        return name ? {name} : defaultSite
+      }).then(setSite).catch(() => {
+        if (!controller.signal.aborted) setSite(defaultSite)
+      })
     api<Profile>('me','GET',undefined,controller.signal).then(setUser).catch(() => {
       if (!expired && !controller.signal.aborted) setState('failed')
     })
@@ -109,7 +119,7 @@ function Console() {
       subTitle={state === 'signed-out' ? 'Reload to sign in through your configured sign-in provider.' :
         state === 'retry' ? 'Retry takes you to your configured sign-in provider.' : 'Check your connection and browser cookie settings.'}
       extra={state !== 'signed-out' && <Button onClick={state === 'retry' ? login : () => location.reload()}>Retry</Button>}/>
-  if (action!==undefined) return <OnboardingAction token={action} email={user.email} close={name=>{
+  if (action!==undefined) return <OnboardingAction siteName={site.name} token={action} email={user.email} close={name=>{
     clearOnboardingAction()
     if (name) {
       setSkill(name)
@@ -147,7 +157,7 @@ function Console() {
     <Layout.Content style={{minWidth:0,minHeight:0,overflow:'auto',padding:wide?'36px 4vw':16,overflowWrap:'anywhere'}}>
       <div style={{maxWidth:wide?'calc(1320px - 8vw)':undefined}}>
         <Restrictions key={JSON.stringify([user.org_id,user.id])} active={current.key==='restrictions'}/>
-        {screens[current.key]}
+        <Site.Provider value={branding}>{screens[current.key]}</Site.Provider>
       </div>
     </Layout.Content>
   </Layout>

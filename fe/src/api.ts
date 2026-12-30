@@ -15,6 +15,13 @@ export class RequestError extends Error {
   }
 }
 
+export class ContractError extends RequestError {
+  constructor(message:string,status=0) {
+    super(status)
+    this.message=message
+  }
+}
+
 export async function api<T = void>(path: string, method = 'GET', data?: unknown, signal?: AbortSignal, expectedStatus?: number): Promise<T> {
   const url=path.startsWith('/api/alfred/') ? path : '/api/v1/'+path
   const response = await fetch(url, {
@@ -27,6 +34,12 @@ export async function api<T = void>(path: string, method = 'GET', data?: unknown
       // Library grants expire independently of the console session.
       if (/^resources(\/|$)/.test(path)) await api('me', 'GET', undefined, signal)
       else window.dispatchEvent(new Event('session-expired'))
+    }
+    if ([409,422].includes(response.status) && /^(settings|platforms)(\/|$)/.test(path)) {
+      const body=await response.json().catch(()=>null)
+      if (/^settings\/email(\/|$)/.test(path) && typeof body?.detail==='string' && body.detail.includes('trusted_authserv_id'))
+        throw new ContractError('Email requires a valid trusted_authserv_id. Check the trusted receiving server hostname.',response.status)
+      if (connectorErrors.has(body?.detail)) throw new ContractError(body.detail,response.status)
     }
     throw new RequestError(response.status)
   }
@@ -50,7 +63,7 @@ export const queryClient = new QueryClient({
   },
 })
 
-export function useData<T>(path: string | null, delay = 0) {
+export function useData<T>(path: string | null, delay = 0, validate?: (data:T)=>string|undefined) {
   const [ready, setReady] = useState(delay ? null : path)
   useEffect(() => {
     if (!delay) return
@@ -63,15 +76,19 @@ export function useData<T>(path: string | null, delay = 0) {
     enabled,
     queryFn: async ({signal}) => {
       try {
-        return await api<T>(path!, 'GET', undefined, signal)
+        const data=await api<T>(path!, 'GET', undefined, signal)
+        const problem=validate?.(data)
+        if (problem) throw new ContractError(problem)
+        return data
       } catch (error) {
         if (signal.aborted || error instanceof RequestError) throw error
+        if (validate && error instanceof SyntaxError) throw new ContractError('The server returned invalid JSON.')
         throw new RequestError(0)
       }
     },
-    refetchInterval: query => [401, 403].includes(query.state.error?.status ?? 0) ? false : 30_000,
+    refetchInterval: query => query.state.error instanceof ContractError || [401, 403].includes(query.state.error?.status ?? 0) ? false : 30_000,
   })
-  const denied = [401, 403, 404].includes(query.error?.status ?? 0)
+  const denied = query.error instanceof ContractError || [401, 403, 404].includes(query.error?.status ?? 0)
   return {
     data: enabled && !denied ? query.data : undefined,
     error: query.error ?? undefined,
@@ -103,7 +120,24 @@ export function useAction() {
   return { busy, run }
 }
 
-export const platforms = { jabber: 'Cisco Jabber', slack: 'Slack', mattermost: 'Mattermost', teams: 'Microsoft Teams', telegram: 'Telegram', email: 'Email' }
+export const platforms = { jabber: 'Cisco Jabber', slack: 'Slack', mattermost: 'Mattermost', teams: 'Microsoft Teams', telegram: 'Telegram', email: 'Email', graph: 'Microsoft Graph' }
+// Only fixed connector diagnostics may be displayed. Other response bodies stay private.
+const connectorErrors=new Set([
+  'Slack config_id does not match the selected team_id.',
+  'Slack requires both bot and app credentials.',
+  'Slack personal sync requires a continuous grant.',
+  'Slack personal configuration ID does not match the saved grant.',
+])
+for (const platform of Object.keys(platforms)) {
+  connectorErrors.add(platform+' config_id must contain 32 lowercase hexadecimal characters.')
+  connectorErrors.add(platform+' config_id does not identify an available service.')
+  for (const field of ['poll_interval_seconds','sync_interval_seconds']) {
+    connectorErrors.add(platform+' requires '+field+'.')
+    connectorErrors.add(platform+' does not accept '+field+'.')
+    const max=field==='sync_interval_seconds'?86400:platform==='telegram'?20:120
+    connectorErrors.add(platform+' '+field+' must be an integer from 1 to '+max+'.')
+  }
+}
 export type Platform = keyof typeof platforms
 export type ServiceIdentity = {configured:false;config_id?:never} | {configured:true;config_id:string}
 export function servicePath(platform:Platform,config:ServiceIdentity) {
@@ -111,9 +145,14 @@ export function servicePath(platform:Platform,config:ServiceIdentity) {
   return config.configured ? collection+'/'+encodeURIComponent(config.config_id) : collection
 }
 export function isPersonalPlatform(value:string|null): value is Exclude<Platform,'teams'|'telegram'> {
-  return value==='jabber' || value==='slack' || value==='mattermost' || value==='email'
+  return value==='jabber' || value==='slack' || value==='mattermost' || value==='email' || value==='graph'
 }
-const target = new URLSearchParams(location.search).get('platform')
+const params=new URLSearchParams(location.search)
+const graph=params.get('graph')
+const result=params.get('result')
+export const graphReturn=(graph==='service' || graph==='personal') && (result==='success' || result==='error') ? result : undefined
+if (graphReturn) history.replaceState(null,'',graph==='service'?'/#overview':'/#connections')
+const target=graphReturn ? (graph==='personal'?'graph':null) : params.get('platform')
 export const requested = isPersonalPlatform(target) || target==='outlook' ? target : undefined
 if (requested) history.replaceState(null, '', '/#connections')
 export const split = (value = '') => [...new Set(value.split(/[\s,]+/).filter(Boolean))]
