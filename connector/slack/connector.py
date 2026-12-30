@@ -12,15 +12,15 @@ import httpx
 from jarvis_common.personal import start_personal_server
 from jarvis_common.sessions import claim_credentials, service_credential_async
 
-from access import personal_account
+from access import log_contract_error, personal_account
 from adapter.socket_mode import SocketPool
-from adapter.web import InvalidJob, client, digest, personal_client, slack_get
+from adapter.web import InvalidJob, client, digest, slack_get
 from skills.actions.scripts.run import handle_click
 from skills.collection.scripts.run import mine
 from skills.directory.scripts.run import Directory
 from skills.inbound.scripts.run import direct_messages, groups, opt_in_channels
 from skills.onboarding.scripts.run import onboarding
-from skills.personal.scripts.run import send_as_user
+from skills.personal.scripts.run import FORBIDDEN, UNAVAILABLE, UNCERTAIN, send_checked
 from skills.replies.scripts.run import replies
 
 logging.disable(logging.CRITICAL)
@@ -32,7 +32,11 @@ class LostLease(Exception):
 
 async def post(be, path, body):
     response = await be.post(path, json=body)
+    log_contract_error(response)
     if response.status_code == 409:
+        if path == "claim":
+            print("Slack collection claim rejected by backend", flush=True)
+            raise InvalidJob
         raise LostLease
     if response.status_code == 204:
         return None
@@ -52,7 +56,20 @@ def tls_context():
     return context
 
 
+def poll_interval(cfg):
+    if not isinstance(cfg, dict) or "poll_interval_seconds" not in cfg:
+        print("Slack configuration missing poll_interval_seconds", flush=True)
+        raise InvalidJob
+    seconds = cfg["poll_interval_seconds"]
+    if type(seconds) is not int or not 1 <= seconds <= 120:
+        print("Invalid Slack poll_interval_seconds, expected an integer from 1 to 120", flush=True)
+        raise InvalidJob
+    return seconds
+
+
 async def service_tokens(cfg):
+    # Validate both the initial configuration and identity publication response.
+    poll_interval(cfg)
     if "token" in cfg or "app_token" in cfg:
         raise InvalidJob
     bot_id, app_id = cfg["credential_id"], cfg["app_credential_id"]
@@ -76,23 +93,51 @@ def session_check(bot, app):
     return check
 
 
-def personal_send(job):
-    if job.get("allow_send") is not True:
-        return 403, {"error": "forbidden"}
+async def explicit_send(base_url, job, sender):
+    if job["as"] != sender or not re.fullmatch(r"[0-9a-f]{32}", job["config_id"]):
+        return FORBIDDEN
+    outcome = UNAVAILABLE
     try:
-        token = job["credentials"]["token"]
-        account = personal_account(job["config"], token)
+        cfg = None
+        if sender == "me":
+            if (job["allow_send"] is not True
+                    or job["config"]["config_id"] != job["config_id"]):
+                return FORBIDDEN
+            token = job["credentials"]["token"]
+            team, user, channels = personal_account(job["config"], token)
+            if job["channel"] not in channels:
+                return FORBIDDEN
+        else:
+            # Match the service poller's scoped credential/session lifecycle.
+            async with backend_client(base_url, config_id=job["config_id"]) as be:
+                response = await be.get("slack")
+                if response.status_code in (401, 403, 404):
+                    return FORBIDDEN
+                cfg = response.raise_for_status().json()
+            token, _ = await service_tokens(cfg)
+            team, user = cfg["team_id"], cfg["user_id"]
+            if (team != cfg["instance"] or not re.fullmatch(r"T[A-Z0-9]+", team)
+                    or not re.fullmatch(r"[UW][A-Z0-9]+", user)):
+                return FORBIDDEN
+        async with client(token, tls_context()) as slack:
+            outcome = await send_checked(slack, team, user, job, service=cfg)
     except (InvalidJob, KeyError, TypeError):
-        return 403, {"error": "forbidden"}
-    outcome = 503, {"error": "unavailable"}
-    try:
-        with personal_client(token, tls_context()) as slack:
-            outcome = 502, {"error": "uncertain"}
-            outcome = send_as_user(slack, account, job["channel"], job["text"])
+        return FORBIDDEN
     except Exception:
-        # Closing the transport cannot turn an attempted send into a safe retry.
+        # Preserve the result if closing the transport fails after a write.
         return outcome
     return outcome
+
+
+def send_handler(loop, base_url, sender):
+    def handle(job):
+        try:
+            future = asyncio.run_coroutine_threadsafe(explicit_send(base_url, job, sender), loop)
+            return future.result()
+        except Exception:
+            return UNCERTAIN
+
+    return handle
 
 
 async def run_job(be, job):
@@ -107,9 +152,16 @@ async def run_job(be, job):
             await update("heartbeat")
 
     async def process_claim():
+        cfg = job.get("config")
+        if not isinstance(cfg, dict) or "config_id" not in cfg:
+            print("Slack collection claim missing config.config_id", flush=True)
+            raise InvalidJob
+        if not isinstance(cfg["config_id"], str) or not re.fullmatch(r"[0-9a-f]{32}", cfg["config_id"]):
+            print("Invalid Slack collection config.config_id", flush=True)
+            raise InvalidJob
         credentials = await asyncio.to_thread(claim_credentials, "slack", job)
         token = credentials["token"]
-        account = personal_account(job["config"], token)
+        account = personal_account(cfg, token)
         async with client(token, tls_context()) as slack:
             await mine(slack, account, job, update)
 
@@ -174,14 +226,16 @@ async def socket_actions(be, resolver, route, queue):
             print("Slack onboarding action or button update unavailable", flush=True)
 
 
+FIXED_DELAYS = {"replies": 10, "membership": 90, "identities": 60, "outbound": 30}
+
+
 async def service_sync(be, mode, cache, resolver):
     response = await be.get("slack")
-    if response.status_code == 403:
-        return
+    log_contract_error(response)
     response.raise_for_status()
     cfg = response.json()
-    team, service = cfg["team_id"], cfg["user_id"]
     token, app_token = await service_tokens(cfg)
+    team, service = cfg["team_id"], cfg["user_id"]
     if not (team == cfg["instance"] and re.fullmatch(r"T[A-Z0-9]+", team)
             and re.fullmatch(r"[UW][A-Z0-9]+", service)):
         raise InvalidJob
@@ -193,7 +247,7 @@ async def service_sync(be, mode, cache, resolver):
         cfg["_eligible"] = eligible
         cfg["_matched"] = matched
         if mode == "identities":
-            return
+            return FIXED_DELAYS[mode]
         if mode == "replies":
             await replies(be, slack, cfg)
         elif mode == "outbound":
@@ -205,16 +259,23 @@ async def service_sync(be, mode, cache, resolver):
             known = cache.setdefault((team, service), set())
             known.update(cfg["group_channels"])
             await groups(be, slack, cfg, known, mode == "history")
+        if mode in FIXED_DELAYS:
+            return FIXED_DELAYS[mode]
+        # Identity publication can return a newer setting than the initial read.
+        return cfg["poll_interval_seconds"]
 
 
 async def service_loop(be, mode, resolver):
     cache = {}
+    retry_delay = 30 if mode in ("direct", "history") else FIXED_DELAYS[mode]
     while True:
         try:
-            await service_sync(be, mode, cache, resolver)
+            interval = await service_sync(be, mode, cache, resolver)
         except Exception:
             print(f"Slack {mode} synchronization deferred", flush=True)
-        await asyncio.sleep({"replies": 10, "membership": 90, "identities": 60}.get(mode, 30))
+            await asyncio.sleep(retry_delay)
+            continue
+        await asyncio.sleep(interval)
 
 
 def backend_origin():
@@ -258,6 +319,7 @@ async def run_account(base_url, config_id, pool):
 
 async def list_configs(index):
     response = await index.get("slack/configs")
+    log_contract_error(response)
     response.raise_for_status()
     rows = response.json()["configs"]
     if not isinstance(rows, list):
@@ -267,10 +329,12 @@ async def list_configs(index):
         if not isinstance(row, dict):
             raise InvalidJob
         key, revision = row.get("config_id"), row.get("revision")
-        if not isinstance(key, str) or not re.fullmatch(r"[!-~]+", key) or "," in key:
+        if not isinstance(key, str) or not re.fullmatch(r"[0-9a-f]{32}", key):
+            print("Slack configuration rejected, missing or invalid config_id", flush=True)
             continue
         # A repeated ID cannot safely select a single account.
         if key in configs or not isinstance(revision, str) or not revision.strip():
+            print("Slack configuration rejected, duplicate config_id or invalid revision", flush=True)
             configs[key] = None
         else:
             configs[key] = revision
@@ -315,9 +379,12 @@ async def main():
     opt_in_channels()
     origin = backend_origin()
     tls_context()
-    start_personal_server("slack", personal_send)
+    loop = asyncio.get_running_loop()
+    internal = origin + "/api/v1/internal/"
+    start_personal_server("slack", send_handler(loop, internal, "me"),
+                          service_handler=send_handler(loop, internal, "assistant"))
     async with backend_client(origin + "/api/v1/workers/slack/") as be:
-        await asyncio.gather(mining_loop(be), supervise_accounts(origin + "/api/v1/internal/"))
+        await asyncio.gather(mining_loop(be), supervise_accounts(internal))
 
 
 async def mining_loop(be):

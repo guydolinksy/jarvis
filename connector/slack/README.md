@@ -87,6 +87,7 @@ Personal mining claims carry a credential reference alongside the job ID, owner,
 
 | Field | Meaning |
 | --- | --- |
+| config.config_id | Required ID of the selected Slack service configuration |
 | config.team_id | Slack workspace ID beginning with T |
 | config.user_id | Slack member ID beginning with U or W |
 | config.channel_ids | Nonempty array of unique authorized conversation IDs beginning with C, G or D |
@@ -98,23 +99,22 @@ Use a private HTTP origin in `JARVIS_URL` for the shared personal credential res
 
 In Kubernetes, the default is private HTTP over Service DNS with public HTTPS terminated at ingress. Compose supplies the private backend origin. The Slack Web API endpoint is fixed at `https://slack.com/api/` and always uses verified TLS.
 
-## Personal sending
+## Explicit Slack sends
 
-Keep `POST /send` on private TCP port 8091 off ingress and limit network access to the trusted backend. The endpoint has no caller authentication. Keep request bodies and credentials out of logs.
+Keep `POST /send` on private TCP port 8091 off ingress and restrict access to the trusted backend. The endpoint has no service authentication. Keep bodies and credentials out of logs.
 
-The JSON body accepts exactly four nonblank strings, `user_id` (Jarvis owner), `config_id` (service configuration), `channel` (exact Slack conversation ID) and `text` (up to 4,000 characters). The caller cannot supply credentials, configuration or permission flags.
+Supply exactly six strings, `user_id` (Jarvis owner), `config_id` (exact Slack service configuration), `channel` (native conversation ID), `text` (up to 4,000 characters), `at` (ISO 8601 with UTC offset, up to microseconds) and `as` (`me` or `assistant`). BE checks the owner, destination and Restrictions before dispatch. The caller cannot provide credentials.
 
-The shared listener sends only the three identifiers to `POST /api/v1/workers/slack/personal`. The backend checks the current owner, configuration, binding and send permission and returns only a unique `credential_id`. The shared session resolver reads the corresponding encrypted record from `jarvis.connector_credentials` using `MONGO_URL` and decrypts it with `CREDENTIAL_KEY`. Each record expires after 60 seconds. The listener checks expiry, all three identifiers and an explicit `allow_send` of true before passing the personal configuration and token to the Slack handler.
+- For `me`, the shared listener submits the identifiers, sender choice and cutoff to `POST /api/v1/workers/slack/personal`. The resolver uses the returned credential reference to load the encrypted grant from MongoDB. It checks expiry, binding and send permission. The worker requires the selected configuration, personal workspace, member and granted channel.
+- For `assistant`, the worker reads the current service configuration through the scoped internal Slack client and resolves its credentials locally. Require an allowed DM peer or known group after BE authorization. No sender fallback is available.
 
-The connector uses only the verified personal user token. Grant it `chat:write` and the applicable conversation metadata scopes (`channels:read`, `groups:read`, `im:read`, `mpim:read`). History access alone does not authorize posting.
+Both identities need `chat:write` and the applicable metadata and history scopes for channels, groups, IMs and MPIMs. The worker checks `auth.test`, the exact active conversation and membership. It rejects external and organization-wide shares. Before posting escaped plain text once, it scans retained history and threaded replies from all authors, including the sender, then checks the channel head again. Slack reads and writes are separate operations. A concurrent message can arrive after a read.
 
-The worker checks the pinned workspace and member with `auth.test`, requires the destination in `channel_ids`, and verifies the active conversation and membership with `conversations.info` and, when needed for DMs, `conversations.members`. It rejects shared external and organization-wide conversations. It submits plain text once with `chat.postMessage`, without redirects, retries or service-account fallback.
-
-HTTP 200 returns `message_id` as `channel:ts` after Slack confirms the sender, destination and timestamp. Errors use the `error` field with 403 `forbidden`, 422 `invalid`, 503 `unavailable` or 502 `uncertain`. A lost response or uncertain receipt may indicate an accepted post. Do not resend automatically.
+HTTP 200 returns `message_id` as `channel:ts`. Any newer message blocks delivery with 409 `stale`. Incomplete pagination, denied thread access, limited history, insufficient precision, overlapping explicit sends or a history scan exceeding 20 seconds block delivery with 424 `freshness_unavailable`. Large conversations and bot restrictions on thread reads can therefore prevent sending. Other errors include 403 `forbidden`, 422 `invalid`, 503 `unavailable` and 502 `uncertain`. Do not retry an uncertain write.
 
 ## Multiple service accounts
 
-One deployment polls `GET /api/v1/internal/slack/configs` every 10 seconds for all saved accounts. Saving an account activates both sending and receiving. The worker picks up changes on its next poll. Add a separate configuration for each workspace and service account, including accounts that share a workspace. The opaque `config_id` selects the configuration. The native `instance` remains the Slack team ID. Duplicate configuration IDs are skipped. Removing an account stops its polling tasks and closes its sessions. Editing an account leaves its worker running. Scheduled polling reads current settings without an extra provider check or test message on save. Deployment controls, authorization and individual chat preferences still apply.
+One deployment polls `GET /api/v1/internal/slack/configs` every 10 seconds for all saved accounts. Saving an account activates both sending and receiving. The worker picks up changes on its next poll. Add a separate configuration for each workspace and service account, including accounts that share a workspace. The opaque `config_id` selects the configuration. The native `instance` remains the Slack team ID. A workspace ID alone cannot select an account, even in a workspace with one configured service. Duplicate configuration IDs are skipped. Removing an account stops its polling tasks and closes its sessions. Editing an account leaves its worker running. Scheduled polling reads current settings without an extra provider check or test message on save. Deployment controls, authorization and individual chat preferences still apply.
 
 Each configuration has its own backend client, directory snapshot, membership tracking and Slack sessions. Every account-specific internal request carries `X-Jarvis-Config-Id`, including configuration reads, identity publication, discovery, inbound delivery, cursor updates, outbound claims, channel confirmation and result reporting. The backend scopes credentials, authorization, mappings and cursors to that ID. The connector verifies the team and account with Slack and rejects ambiguous recipients. Service-account sends use polling only. Personal mining uses a separate lease client without a service configuration header.
 
@@ -194,12 +194,18 @@ Each pass reads `/api/v1/internal/slack`, lists direct conversations, and looks 
 
 Grant `chat:write` to send the configured error when no onboarding cohort matches. If the first accepted direct `/inbound` response contains a nonblank `walk_in_error` of up to 4,000 characters, the receiving account posts that text unchanged to the same verified DM before advancing the cursor. Group and duplicate responses cannot trigger a reply. An unconfirmed send is logged without message content and is never retried.
 
-The worker waits 30 seconds between passes. It scans retained DM history to find fresh replies to older roots, which can be slow under Slack rate limits. It excludes pre-eligibility text from delivery. The routing poller does not download files or forward edit and deletion events.
+Creating or replacing a Slack configuration requires both `poll_interval_seconds` (integer from 1 to 120) and `sync_interval_seconds` (integer from 1 to 86400). A partial update can retain valid stored intervals. Neither interval has a fallback. The DM and group history loops each wait `poll_interval_seconds` after a successful pass. Each pass reads the top-level value from the current configuration, including any updated configuration returned by identity publication. A missing or invalid polling interval stops the pass and logs the field name. The worker retries configuration reads independently. Changing the interval leaves cursors, grants, account bindings and pending deliveries intact. Directory refresh, membership checks, Socket Mode, outbound delivery, retries and personal job claims keep independent timing.
 
-## Mining behavior
+The worker scans retained DM history to find fresh replies to older roots, which can be slow under Slack rate limits. It excludes pre-eligibility text from delivery. The routing poller does not download files or forward edit and deletion events.
+
+## Recurring personal collection
+
+Personal collection requires an explicit `config_id` matching the selected Slack workspace. The backend schedules the next job `sync_interval_seconds` after success using that configuration. A grant without a configuration ID cannot run. Rate limits, scan duration and queued work can stretch the interval between updates. The separate service-account poller keeps its own timing and read positions.
 
 The worker posts to `/api/v1/workers/slack/claim` and uses the returned job ID and lease for heartbeat, page and finish operations. Heartbeats run every 60 seconds during reads and rate-limit waits. HTTP 409 stops processing. A lost renewal leaves recovery to lease expiry.
 
-Each new job scans the selected histories and threaded replies, including older threads with new replies. Pages carry stable workspace/channel/timestamp record IDs and Slack provenance. The backend assigns private access and versions. Checkpoints advance only after page acknowledgment. An expired Slack cursor replays the affected history or thread. A page may carry only a checkpoint when there is no text. Full scans can be slow on rate-limited workspaces.
+The first pass reads retained history through a fixed cutoff. Later passes send messages created or edited after the last completed cutoff through the new cutoff. The worker still reads older roots and replies to detect edits and fresh replies on old threads. Slack reads can therefore be expensive even when no text changed. Explicit tombstones are forwarded even when Slack supplies only the original timestamp.
+
+The checkpoint belongs to one owner, configuration, workspace, Slack member and ordered channel list. A retry of the same job resumes the acknowledged page and cutoff. A new job starts at the first channel and reuses only the last completed cutoff. A changed scope or missing cutoff starts a full import. Each page carries stable workspace/channel/timestamp record IDs and Slack provenance. The backend assigns private access and versions. Checkpoints advance only after page acknowledgment, including pages with no records. An expired Slack cursor replays the affected history or thread.
 
 Only message text is ingested. File bodies and reactions are excluded. Explicit tombstones generate deletes. Missing history alone cannot distinguish a deletion from retention or lost access, so removals and permission revocation require backend reconciliation. Revoke the retired Slack app credentials if the former bot was installed.

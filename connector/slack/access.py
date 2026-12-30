@@ -7,6 +7,16 @@ from jarvis_common.codec import normalize_email
 from adapter.web import ChatNotFound, InvalidJob, Unreachable, info, pages
 
 
+def log_contract_error(response):
+    if response.status_code not in (409, 422):
+        return
+    # Only name known fields. Backend error bodies may contain private data.
+    for field in ("poll_interval_seconds", "sync_interval_seconds", "config_id"):
+        if field in response.text:
+            print(f"Slack backend rejected configuration field {field}", flush=True)
+            break
+
+
 def personal_account(cfg, token):
     team, user, channels = cfg["team_id"], cfg["user_id"], cfg["channel_ids"]
     if not (re.fullmatch(r"T[A-Z0-9]{1,63}", team) and re.fullmatch(r"[UW][A-Z0-9]{1,63}", user)

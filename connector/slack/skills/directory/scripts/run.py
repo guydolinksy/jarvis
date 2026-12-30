@@ -3,7 +3,7 @@ import re
 import time
 from collections import Counter
 
-from access import mailbox
+from access import log_contract_error, mailbox
 from adapter.web import InvalidJob, digest, pages
 
 
@@ -57,6 +57,7 @@ class Directory:
             response = await be.post("slack/identities", json=dict(
                 revision=cfg["revision"], instance=cfg["instance"], account=cfg["user_id"],
                 identities=identities))
+            log_contract_error(response)
             response.raise_for_status()
             updated = response.json()
             await check_session(updated)

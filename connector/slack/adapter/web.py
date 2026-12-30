@@ -30,15 +30,9 @@ def client(token, tls):
                              verify=tls, trust_env=False)
 
 
-def personal_client(token, tls):
-    return httpx.Client(base_url="https://slack.com/api/", timeout=10, verify=tls,
-                        headers={"Authorization": "Bearer " + token},
-                        trust_env=False, follow_redirects=False)
-
-
-def post_personal(slack, channel, text):
+async def post_plain(slack, channel, text):
     text = text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
-    return slack.post("chat.postMessage", json=dict(
+    return await slack.post("chat.postMessage", json=dict(
         channel=channel, text=text, mrkdwn=False, parse="none", link_names=False,
         unfurl_links=False, unfurl_media=False))
 
@@ -83,8 +77,8 @@ async def slack_get(client, method, *, replay=True, **params):
         raise InvalidJob
 
 
-def personal_lookup(slack, method, **params):
-    response = slack.get(method, params=params)
+async def send_lookup(slack, method, **params):
+    response = await slack.get(method, params=params)
     if response.status_code in (401, 403):
         raise InvalidJob
     response.raise_for_status()
