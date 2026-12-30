@@ -1,4 +1,5 @@
 """Stateless MCP transport for Jarvis personal credentials."""
+from functools import partial
 import hashlib
 import json
 import os
@@ -9,11 +10,14 @@ from fastapi import Depends, FastAPI, HTTPException, Request, Response
 from pymongo import MongoClient
 from pymongo.errors import PyMongoError
 
+from tools import catalog, dispatch
+from turns import resolve_turn
+
 VERSIONS = ('2025-11-25', '2025-06-18', '2025-03-26')
 ORG = os.getenv('ORG_ID', 'default')
 ORIGIN = os.getenv('LIBRECHAT_URL', '').rstrip('/')
 TOOLS_URL = os.environ['JARVIS_URL'].rstrip('/') + '/internal/tools'
-mongo = MongoClient(os.environ['MONGO_URL'], connect=False, retryReads=False,
+mongo = MongoClient(os.environ['MONGO_URL'], connect=False, tz_aware=True, retryReads=False,
                     retryWrites=False, timeoutMS=5000)
 app = FastAPI(openapi_url=None, redirect_slashes=False)
 
@@ -68,7 +72,7 @@ def tools(identity, operation, **params):
 
 
 @app.post('/api/mcp')
-def rpc(message: dict, identity=Depends(principal)):
+def rpc(request: Request, message: dict, identity=Depends(principal)):
     envelope = {'jsonrpc': '2.0', 'id': message.get('id')}
 
     def error(code, reason):
@@ -84,12 +88,12 @@ def rpc(message: dict, identity=Depends(principal)):
         version = params.get('protocolVersion')
         result = dict(protocolVersion=version if version in VERSIONS else VERSIONS[0],
                       capabilities={'tools': {'listChanged': False}},
-                      serverInfo={'name': 'jarvis', 'version': '1.0.0', 'title': 'Jarvis tools'},
-                      instructions='See the installed Jarvis skills for guidance on using these tools.')
+                      serverInfo={'name': 'jarvis', 'version': '1.0.0', 'title': 'Assistant tools'},
+                      instructions='See the installed skills for guidance on using these tools.')
     elif method == 'ping':
         result = {}
     elif method == 'tools/list':
-        result = {'tools': tools(identity, 'list')}
+        result = {'tools': catalog(tools(identity, 'list'))}
     elif method == 'tools/call':
         name = params.get('name')
         arguments = params.get('arguments', {})
@@ -98,7 +102,8 @@ def rpc(message: dict, identity=Depends(principal)):
         if not isinstance(arguments, dict):
             return error(-32602, 'Invalid arguments')
         try:
-            output = tools(identity, 'call', name=name, arguments=arguments)
+            output = dispatch(name, arguments, partial(tools, identity, 'call'),
+                              partial(resolve_turn, mongo.jarvis, identity[1], request.headers))
             result = {'content': [{'type': 'text', 'text': json.dumps(output, ensure_ascii=False)}]}
         except HTTPException as exc:
             if exc.detail == 'Unknown tool':

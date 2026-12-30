@@ -6,7 +6,10 @@ Keep port 8000 private. `GET /health` reports process liveness.
 
 | Environment | Value |
 | --- | --- |
-| MONGO_URL | MongoDB URI with read access only to `jarvis.mcp_credentials` |
+| MONGO_URL | MongoDB URI with read access to Jarvis `mcp_credentials`, `users`, `channel_inbox`, `dm_channels`, `channel_routes` and `private_schedules` |
+| LIBRECHAT_MONGO_URL | MongoDB URI including the native database name, with read access to `users`, `schedules` and `scheduleruns` |
+| LIBRECHAT_REDIS_URL | Authenticated LibreChat Redis URL. Grant only `HMGET` on `::stream:{*}:job` for the default prefix. |
+| LIBRECHAT_REDIS_PREFIX | Raw LibreChat Redis key prefix, empty by default. For prefix `site`, permit `site::stream:{*}:job`. |
 | ORG_ID | Same organization as BE, defaults to `default` |
 | JARVIS_URL | Private BE tools origin, e.g. `http://be:8002`. Use the release-specific Service in Helm. |
 | LIBRECHAT_URL | Same URL as BE. Requests with an Origin header require a single matching value. |
@@ -22,10 +25,14 @@ mcpServers:
     serverInstructions: true
     headers:
       Authorization: "Bearer {{JARVIS_USER_KEY}}"
+    requestHeaders:
+      X-Jarvis-Conversation-Id: "{{LIBRECHAT_BODY_CONVERSATIONID}}"
+      X-Jarvis-Message-Id: "{{LIBRECHAT_BODY_MESSAGEID}}"
+      X-Jarvis-Parent-Message-Id: "{{LIBRECHAT_BODY_PARENTMESSAGEID}}"
     customUserVars:
       JARVIS_USER_KEY:
-        title: Jarvis personal credential
-        description: Managed by Jarvis during onboarding.
+        title: Personal credential
+        description: Managed during onboarding.
 ```
 
 BE manages credentials and unique indexes on (org, digest) and (org, owner).
@@ -39,6 +46,76 @@ The gateway passes through the authorized catalog and arguments, including
 `alfred_routes` and `alfred_call`. The HTTP read timeout is 120 seconds.
 A missing answer leaves the outcome uncertain. The gateway does not retry
 requests or follow redirects.
+
+## Tool access
+
+Signed-in owners can discover tools before starting a turn. The catalog includes
+private tools. Each direct and programmatic call passes through the same
+registered handler before forwarding. A missing or unexpected catalog entry
+is a contract error, except for sender tools that BE hides by permission.
+
+- PUBLIC allows owner-scoped search, artifact retrieval, calendar and storage
+  reads, private contact with the owner, restricted `send_message` requests,
+  and writes to the exact path
+  `morning-brief/state.json`.
+- PRIVATE also allows other writes and deletion, calendar edits, platform-specific sender tools,
+  connections, Alfred proxy access, restrictions, agent and schedule management.
+  Add each new handler in `tools/` with an explicit `@register(scope=...)`.
+
+Keep LibreChat Redis Streams enabled. The three headers correlate the conversation,
+assistant response and user message with one running v0.8.9 chat job. MCP checks
+the job's owner, tenant, runtime request and user message on each private call.
+It rejects missing, conflicting or unavailable evidence. Never log the job data.
+
+- Any authenticated owner's client using the stock interactive chat endpoint
+  qualifies with a matching live job. The client may omit `clientRequestId`.
+  Connector and trigger markers still prevent interactive access when a receipt
+  is missing. Remote Agents API requests, event deliveries, regenerations and
+  compactions do not qualify.
+- Connector turns require the exact pending verified self DM and a current
+  match on the primary version, configuration, route activation and peer.
+- Scheduled runs require the native owner and conversation mapping, delivery key,
+  occurrence, project, agent, revision and matching Jarvis approval predating
+  the run. Use `schedule_upsert` with `private: true` to approve a revision.
+  Edits invalidate approval. Leave native optional MCP consent disabled.
+
+## Send a message
+
+Any authenticated owner can request `send_message`. Supply the exact configuration
+ID as `connector`, the destination `channel`, message `text`, sender `as` (`me` or
+`assistant`) and `at` as an ISO 8601 timestamp with a UTC offset. Optional string
+`context` can describe the request. BE validates the arguments, rechecks the
+owner and applies Restrictions and destination freshness checks. Read `status`,
+`description` and the matching `rule` (or null) in the result.
+
+Ask leaves the proposed message unsent. Outside the verified primary DM,
+BE forwards one private approval request to that DM with the original proposal
+and verified origin. It uses no alternate route. In the primary DM, Ask stays
+there without forwarding again. Queue acceptance does not confirm delivery.
+
+The LibreChat skill for approval replies interprets the owner's
+reply in the verified primary DM. If the owner clearly approves one identifiable
+proposal, the skill calls `send_message` once more with the same sender,
+configuration, destination, text and original `at`. BE rechecks current
+authorization, Restrictions and destination freshness. Another Ask stops the
+flow. Refusal, ambiguity, edits or an unverified reply do not authorize a send.
+
+Only for this tool, MCP adds five fields alongside `arguments` on the private
+request to BE. Caller headers and model arguments cannot set these fields.
+
+- `private_turn` is a boolean from the same live checks used for PRIVATE tools.
+  Missing or conflicting evidence yields false.
+- `primary_turn` is true only for a verified current primary DM. Interactive
+  LibreChat turns and approved private schedules leave it false.
+- `origin_conversation` and `origin_message` identify the native conversation
+  and current user message. A matching active connector receipt or schedule
+  run retains these IDs even for PUBLIC calls. The IDs grant no privileges.
+  Unknown origins yield two nulls and both trust flags are false.
+- `owner_text` is the current user message from the verified interactive job
+  or primary DM, for intent checking only. Scheduled runs, other sources and
+  messages without an explicit user-authored marker supply null. The gateway
+  withholds the whole text on recognized quotation or forwarding markers.
+  Plain text without attribution cannot establish who originally wrote it.
 
 ## Search conversations and review recent imports
 
