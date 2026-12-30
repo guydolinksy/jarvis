@@ -23,17 +23,24 @@ mcpServers:
     serverInstructions: true
     headers:
       Authorization: 'Bearer {{JARVIS_USER_KEY}}'
+    requestHeaders:
+      X-Jarvis-Conversation-Id: '{{LIBRECHAT_BODY_CONVERSATIONID}}'
+      X-Jarvis-Message-Id: '{{LIBRECHAT_BODY_MESSAGEID}}'
+      X-Jarvis-Parent-Message-Id: '{{LIBRECHAT_BODY_PARENTMESSAGEID}}'
     customUserVars:
       JARVIS_USER_KEY:
-        title: Jarvis personal credential
-        description: Managed by Jarvis during onboarding.
+        title: Personal credential
+        description: Managed during onboarding.
 ```
 
 Build `jarvis-mcp` from `./mcp/Dockerfile` with context `./mcp`. The private `mcp` service exposes `POST /api/mcp` and `GET /health` on port 8000. Only this service handles MCP initialization, ping, notifications, tool listing and tool calls. Keep both the MCP endpoint and the backend’s tool listener off public ingress.
 
 | MCP setting | Value |
 |---|---|
-| `MONGO_URL` | MongoDB URI with read-only access to `jarvis.mcp_credentials` |
+| `MONGO_URL` | Read-only Jarvis identity, routing and schedule evidence. See [MCP permissions](../mcp/README.md). |
+| `LIBRECHAT_MONGO_URL` | Read-only native MongoDB URI including the LibreChat database name |
+| `LIBRECHAT_REDIS_URL` | Restrict Redis to HMGET on LibreChat generation job keys |
+| `LIBRECHAT_REDIS_PREFIX` | Supply the effective raw LibreChat Redis prefix without the [separator](https://github.com/danny-avila/LibreChat/blob/v0.8.9/packages/api/src/cache/redisClients.ts#L45). With no prefix allow `~::stream:{*}:job`. With prefix `chat` allow `~chat::stream:{*}:job`. |
 | `ORG_ID` | Same organization as the backend, defaulting to `default` |
 | `JARVIS_URL` | `http://be:8002` in Compose or the release-specific backend Service on port 8002 in Helm |
 | `LIBRECHAT_URL` | Same value as the backend uses to validate an optional `Origin` header |
@@ -43,6 +50,16 @@ Generate each personal credential with `secrets.token_urlsafe(32)` (43 ASCII cha
 For every MCP request, the service requires exactly one bearer and resolves the active credential by organization and digest. It discards caller-supplied identity headers. For tool operations it forwards the same personal bearer to `POST /internal/tools` on the backend’s private port 8002. The JSON body contains the verified `uid`, `owner`, `org` and `operation` (`list` or `call`). Calls also carry the tool `name` and `arguments`.
 
 The backend independently hashes the bearer and checks the active credential, organization, exact owner binding, enrollment and permission flags on every operation. Identity fields alone cannot authorize a request. Successful lists return `{"tools":[...]}` and calls return the tool result under `output`, both with HTTP 200. Failures return safe HTTP errors. The MCP service translates these results into MCP responses.
+
+### Tool invocation scope
+
+Treat an interactive session as the authenticated native chat controller path. MCP matches the active Redis job, its owner, conversation, assistant response and user message. The web interface and other authenticated clients using the same interactive endpoint qualify equally for PRIVATE. Connector and schedule turns retain their own scope checks. Keep the MCP endpoint private and the bearer confidential. A client holding both the bearer and the active IDs could reproduce the headers if it could reach MCP.
+
+Use read-only MongoDB roles in Helm. Local Compose shares development MongoDB connections and relies on MCP issuing only reads for these lookups.
+
+LibreChat supplies correlation headers at invocation time. The [v0.8.9 controller](https://github.com/danny-avila/LibreChat/blob/v0.8.9/api/server/controllers/agents/request.js#L1600-L1611) uses the preallocated assistant response ID as the message ID. For an ordinary turn the parent is the user message. Editing and regeneration may differ. Keep the personal credential in the static headers section. Do not forward these values from model arguments.
+
+Catalog discovery is authenticated without turn context. Before each invocation the gateway checks the tool's registered scope. Authenticated PUBLIC calls retain owner and resource limits. PRIVATE additionally requires verified live turn evidence. A connector's reply destination does not determine the trigger's scope. For schedules check the owner, active run, native conversation and approved definition. Resolve direct and programmatic calls the same way. If the evidence cannot be verified, do not perform a private operation.
 
 ## Private Jibre token service
 

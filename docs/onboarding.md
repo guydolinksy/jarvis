@@ -1,5 +1,9 @@
 # Cohorts and personal mining
 
+## Initialize personal restrictions
+
+[Onboarding](../skills/jarvis-onboarding.json) supplies the ordered rules to the generic `restrictions_initialize` tool on the owner's first verified private onboarding reply or selection. The initial **clear intent** category applies only to trusted private chats. The owner can edit or remove it. A saved list, including an empty one, prevents reinitialization. Opening Restrictions or receiving a welcome alone creates nothing. The tool saves settings only. Jarvis checks the current rules at send_message time.
+
 ## Offer a personal connection
 
 Import a file from [skills](../skills/) in **Overview → Skills**. Choose the audience and **Highlight in onboarding**. Configure a cohort for each group that should receive the message. Use the Jarvis public address that recipients can reach from their devices. A localhost address works only on the host running Jarvis.
@@ -8,10 +12,18 @@ Import a file from [skills](../skills/) in **Overview → Skills**. Choose the a
 | --- | --- |
 | [Mattermost](../skills/mattermost.json) | Choose a site and channel IDs, then authorize token creation and recurring sync. [Mattermost permissions](https://docs.mattermost.com/developers/integrate/reference/personal-access-token) apply. |
 | [Outlook](../skills/outlook.json) | Generate a dedicated upload token and start the [local collector](../alfred/README.md#outlook-inbox) with classic Outlook open. |
-| [Email](../skills/email.json) | Connect each administrator-defined service independently with an IMAP app password. Allow send is off by default. Enable it to use the same password for SMTP or enter an SMTP override. |
+| [Email](../skills/email.json) | Choose Microsoft Graph sign-in or an IMAP app password for each mailbox. Allow send is off by default. IMAP connections can reuse the password for SMTP or use a separate one. |
 | [Alfred](../skills/alfred.json) | Choose a Windows, macOS or Linux installer. Register the computer in My Connections after checking the account and device name. |
 
 The signed-in owner can revoke a personal connection in **My Connections**. Revocation blocks reads through that connection immediately. Jarvis reconciles the associated search entries and private originals against remaining grants. Shared content stays available to other authorized owners. Keep credentials out of skill JSON and messages.
+
+## Pair Alfred
+
+Start in Alfred with your site address and device name. Confirm the device in a signed-in browser, or generate a manual pairing code in **My Connections → Alfred devices** and enter it in Alfred. Use only a site address you trust. Anyone who redeems a code can pair a device with your account. Keep it out of chat and support tickets.
+
+Each code is valid for ten minutes and one use. Generate a replacement to invalidate the previous code, or cancel the pending code. To disconnect an already paired device, revoke it separately. If pairing was interrupted, check the device list and Alfred’s status before trying again.
+
+Keep Alfred running periodically with its OS vault unlocked. Alfred rotates the device credential after 60 days. If the computer stays offline beyond the 90-day credential lifetime, pair again. Renewal preserves the device ID and existing tool routes. Collector upload tokens and local MCP bearer tokens have their own lifecycle.
 
 ## Publish Alfred installers
 
@@ -87,7 +99,7 @@ Jarvis installs skills marked **Highlight in onboarding** before sending the wel
 | Teams, Jabber and HTML email | Open the linked skill name, sign in to Jarvis if prompted and confirm the selection. Opening or previewing the link alone does nothing. |
 | Plain-text clients | Read the skill name and description. No generated action URL appears. |
 
-For example, choosing **Email** submits `Onboard skill Email` as your visible user message. Confirming a link from an email invitation starts the turn in your private **Getting started** conversation in LibreChat. Jarvis preserves manually typed replies exactly. None of these actions installs a skill.
+For example, choosing **Email** submits `Onboard skill Email` as your visible user message. Confirming a link from an email invitation starts the turn in your private **Getting started** conversation in LibreChat. The answer returns to the invitation email thread. Verified direct mail to the service mailbox also starts a turn. Jarvis preserves the user’s typed request and replies privately on that email thread. None of these actions installs a skill.
 
 For Slack, follow the [app setup guide](../connector/slack/README.md) to enable interactivity and Socket Mode. Every Slack configuration requires a bot token (`xoxb-`) and an app-level token (`xapp-`) with `connections:write` from the same app. Leave a saved token blank when editing to keep it.
 

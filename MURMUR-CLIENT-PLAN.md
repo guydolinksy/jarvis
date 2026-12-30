@@ -16,19 +16,23 @@ Adding a path starts local monitoring. Snapshots stay in memory and include only
 
 The desktop initiates reverse MCP. On the server, authenticate the device and bind the owner before dispatching an upload or accepting a relay. Only a completed transcript takes the private inbound path. The installed LibreChat skill decides how to review it.
 
+When staging a completed transcript, save its [transcript ID](JARVIS-SERVER-PLAN.md#alfred-uploads) in the queued metadata together with the data and collector checkpoint. Keep that ID across restarts and retries. Confirm the returned ID matches before marking the item uploaded. A retry after a lost response uses the original item and pairing. For ordinary files, queue the original absolute path and revision with the data. The owner can retry an unconfirmed file with its unchanged path, revision and payload. Newer updates replace the same artifact. Keep the metadata-only watcher separate.
+
 ## Jarvis changes required
 
 ### 1. Review new records and update tasks before delivery
 
-Use Jarvis MCP `search_conversations` without a keyword to page through Elasticsearch by storage time. The private RustFS originals and their search documents share one expiry instant. Access to both depends on current grants. Use [Jarvis - Storage](skills/jarvis-storage.json) for `morning-brief/state.json`. Load the existing task list and review everything stored for the owner since the last successful checkpoint. Reconcile changes, save the revised list and checkpoint together, then send the complete current open list, including unchanged tasks. Follow the [Morning Brief review and delivery rules](JARVIS-SERVER-PLAN.md#morning-brief). This runs in Jarvis without an Alfred desktop process.
+Use Jarvis MCP `search_conversations` without a keyword to page through Elasticsearch by storage time. The private RustFS originals and their search documents share one expiry instant. Access to both depends on current grants. Use [Storage](skills/jarvis-storage.json) for `morning-brief/state.json`. Load the existing task list and review everything stored for the owner since the last successful checkpoint. Reconcile changes, save the revised list and checkpoint together, then send the complete current open list, including unchanged tasks. Follow the [Morning Brief review and delivery rules](JARVIS-SERVER-PLAN.md#morning-brief). This runs in Jarvis without an Alfred desktop process.
 
 ### 2. Synchronize local MCP configuration
+
+In Alfred Settings, optionally set, replace or remove a bearer token for each local MCP route. Display only whether a credential is configured. Store the secret in the native OS vault. Resolve it for the selected route at invocation time and use it only on that local MCP session. If a configured credential is unavailable, stop the call. A new destination cannot inherit a token from the old one.
 
 On save, advertise the new prefixes over the paired WebSocket. LibreChat discovers them through `alfred_routes` and uses `alfred_call` for the selected device and prefix. Keep local destinations and secrets on the device. Use the single Jarvis MCP server for discovery and invocation.
 
 ### 3. Finish pairing and calendar support
 
-Issue private, short-lived single-use manual codes with expiry and instructions. Keep live secrets out of reusable skills, history, logs, analytics and model context. Add device credential renewal. Accept separately authorized Outlook calendar occurrences and return authorized single-occurrence changes with provider revision and confirmation state. See [calendar requirements](JARVIS-SERVER-PLAN.md#calendar).
+Support [browser confirmation, manual pairing and automatic renewal](docs/onboarding.md#pair-alfred). Keep live secrets out of reusable skills, history, logs, analytics and model context. Accept separately authorized Outlook calendar occurrences and route approved single-occurrence edits through the Alfred Outlook Calendar MCP with the current provider revision. See [calendar requirements](JARVIS-SERVER-PLAN.md#calendar).
 
 ## Alfred implementation order
 
@@ -53,9 +57,9 @@ With no registered integrations, provide access to Alfred and its settings witho
 
 5. **alfred-jabber.** Integrate Murmur’s local call detection, recording and transcription from the sibling checkout’s `apps/murmur-windows/src/meetings/{detect,record,transcript}.rs` and local ASR crates. Produce timestamped transcripts. Keep raw audio local by default. Persist checkpoints and pending work, and recover interrupted processing. Exclude Jabber export files and personal server sessions.
 6. **alfred-outlook mail.** Adapt the [local Inbox collector](alfred/README.md#outlook-inbox) to the pull interface with its own durable checkpoints, pending items and recovery. Keep it independent of server IMAP.
-7. **Calendar.** Refresh separately authorized calendars from one year back through one year ahead. Expand recurrences locally. Preserve individual occurrence and calendar IDs, recurrence flags, original timezone, revisions, ongoing meetings, moved exceptions, cancellations, private items and all Outlook properties. Include importance, sensitivity, organizer, attendee roles and responses, availability, categories, reminders, online meeting details and false or zero values. Apply authorized changes only to the selected occurrence. Reconcile conflicts and distinguish pending changes from provider confirmation. Keep mail and calendar sync independent.
+7. **Calendar.** Refresh separately authorized calendars from one year back through one year ahead. Expand recurrences locally. Preserve individual occurrence and calendar IDs, recurrence flags, original timezone, revisions, ongoing meetings, moved exceptions, cancellations, private items and all Outlook properties. Include importance, sensitivity, organizer, attendee roles and responses, availability, categories, reminders, online meeting details and false or zero values. Apply authorized changes only to the selected occurrence. Return the Outlook result directly through alfred-outlook_calendar MCP. Report conflicts or an unknown outcome explicitly. Do not queue changes. Keep mail and calendar sync independent.
 
 ### Later
 
-8. **Credentials.** Add manual code entry and renewal through the OS vault. Decide whether to include manual instructions in the skill and support replacement codes or interrupted pairing recovery.
+8. **Credentials.** Keep manual pairing instructions in the Alfred skill. Allow replacement and cancellation of unused codes in My Connections. Recover interrupted credential changes through the OS vault and device status.
 9. **Future work.** Voice and command mode.

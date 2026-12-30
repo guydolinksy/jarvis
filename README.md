@@ -14,7 +14,7 @@ Ask Jarvis about a topic or review what arrived since a specific time. The [Conv
 
 ## Calendar
 
-Open **Calendar** to browse your private schedule. Select an event to see its organizer, invitees and their responses, importance, privacy, recurrence and other event details. The tab is read-only. Each occurrence is a separate stored event. Changes affect only the selected item. Manage events through Jarvis MCP using the [Jarvis - Calendar skill](skills/jarvis-calendar.json). Calendar data stays in Jarvis MongoDB, outside general search.
+Open **Calendar** to browse your private schedule. Select an event to see its organizer, invitees and their responses, importance, privacy, recurrence and other event details. The tab is read-only. Each occurrence is a separate stored event. Changes affect only the selected item. Manage events through Jarvis MCP using the [Calendar skill](skills/jarvis-calendar.json). Calendar data stays in Jarvis MongoDB, outside general search.
 
 ## Resource library
 
@@ -24,15 +24,36 @@ Open **Resources** to compare [available skills](docs/resource-library.md) with 
 
 ## Restrictions
 
-Save category, connection and channel rules independently for **Send as Me** and **Send as 🧞**. Jarvis stores these settings for your account. Connectors do not enforce them yet.
+Save category, connection and channel rules independently for **Send as Me** and **Send as 🧞**. Select trusted private chats only for rules that should apply exclusively there. On the first verified private onboarding reply, [Onboarding](skills/jarvis-onboarding.json) calls `restrictions_initialize` to create an editable **clear intent** category only if the owner has no saved settings. Jarvis checks these rules for each `send_message` call. Only Allow proceeds to a destination history check. Ask sends the proposal privately to your verified primary chat for approval. The proposed message stays unsent. If you are already in that chat, Jarvis returns the decision there. Without a reachable primary, the request is dropped. An unmatched request is blocked. See [Intent Classification](skills/jarvis-intent-classification.json) and [Sending Messages](skills/jarvis-sending-messages.json).
+
+## Connector polling
+
+In **Overview → Connectors**, enter the required intervals in whole seconds for each account. Jarvis rejects missing or invalid timing settings.
+
+| Connector | Service polling (seconds) | Inbox or personal sync (seconds) |
+| --- | --- | --- |
+| Slack and Mattermost | 1–120 | 1–86,400 |
+| Teams | 1–120 | — |
+| Telegram | 1–20 long poll timeout | — |
+| Cisco Jabber | 1–120 directory refresh | — |
+| Email | 1–120 | 1–86,400 for IMAP |
+| Microsoft Graph | — | 1–86,400 for service and personal Inboxes |
+
+Telegram returns updates as they arrive and Jabber receives XMPP messages continuously. A sync interval is the delay after a successful pass. Worker availability and provider rate limits can extend the delay. Delivery queues, retries and connection heartbeats run independently.
+
+### Mail and Slack connections
+
+In **Connectors → Add connector → Microsoft Graph**, configure the Microsoft application and authorize the Jarvis service mailbox. Each user can then select the organization in **My Connections** and authorize their own Inbox separately. Personal sending requires **Allow send**. See [Microsoft Graph setup](docs/helm-deployment.md#microsoft-graph-mail). Choose one import path per mailbox across Graph, IMAP and Alfred Outlook.
+
+In **My Connections → Slack**, choose a configured service for the workspace and supply your Slack user ID, channels and personal OAuth token. Your service selection determines the sync interval. The selected service configuration ID is required even when only one service exists in the workspace. Disconnect to stop polling.
 
 ### Onboarding skills
 
-In **Overview → Skills**, import [Jarvis](skills/jarvis.json) with **Auto use** and [Jarvis - Conversations](skills/jarvis-conversations.json) with **Auto install**. The overview directs LibreChat to the conversation skill on each turn. MCP initialization only points to installed skills.
+In **Overview → Skills**, import [Assistant overview](skills/jarvis.json) with **Auto use** and [Conversations](skills/jarvis-conversations.json) with **Auto install**. The overview directs LibreChat to the conversation skill on each turn. MCP initialization only points to installed skills.
 
 Import [Alfred](skills/alfred.json), [Mattermost](skills/mattermost.json), [Outlook](skills/outlook.json) or [Email](skills/email.json) in **Overview → Skills**. Each file defaults to **Highlight in onboarding**. Jarvis installs each selected skill before sending the welcome. Choosing a highlight starts a private LibreChat turn. Review the Default audience and group overrides before saving. The links use your public Jarvis address. A skill opens setup and grants no mailbox or channel access by itself.
 
-The [Alfred skill](skills/alfred.json) links to Windows, macOS and Linux downloads served by FE under `/static/alfred/`. See [publishing the installers](docs/onboarding.md#publish-alfred-installers). Outlook uses the local collector. In **My Connections**, configure each [email connector](connector/email/) separately. **Allow send** starts off. Enable it to send from your own mailbox with the IMAP password or a separate SMTP password. Only administrators select servers and ports. Choose a single import path for each mailbox.
+The [Alfred skill](skills/alfred.json) links to Windows, macOS and Linux downloads served by FE under `/static/alfred/`. Pair through browser confirmation or a [single-use manual code](docs/onboarding.md#pair-alfred). Alfred renews device credentials automatically. See [publishing the installers](docs/onboarding.md#publish-alfred-installers). Outlook uses the local collector. In **My Connections**, configure each [email connector](connector/email/) separately. **Allow send** starts off. Enable it to send from your own mailbox with the IMAP password or a separate SMTP password. Only administrators select servers and ports. Choose a single import path for each mailbox.
 
 ## Messaging
 

@@ -1,13 +1,13 @@
 {
   "kind": "skill",
   "name": "Email",
-  "description": "[Connect email](/?platform=email) to sync your inbox and choose whether Jarvis can send from each connected mailbox.",
-  "body": "# Connect email\n\n1. Open [My Connections](/?platform=email) and find the email connector your administrator set up. Check the connector name and your signed-in email address. Ask your administrator if a service is missing.\n2. Enter your IMAP app password in the secure form. Jarvis syncs existing and new Inbox messages without marking them as read.\n3. Leave Allow send off for inbox access only. To send as yourself, turn it on. SMTP uses your IMAP password by default. If your provider requires a different SMTP password, turn off inheritance and enter it in the form.\n4. Save this connection. Repeat for each service you use. Turning off Allow send keeps inbox sync active. Revoking one connection leaves the others unchanged.\n\nKeep passwords out of chat. Jarvis notifications use a separate service mailbox.",
+  "description": "[Connect email](/?platform=email) to sync your inbox and choose whether the assistant can send from each connected mailbox.",
+  "body": "# Connect email\n\nChoose one import method per mailbox. For Microsoft Graph, open [My Connections](/#connections), choose the Microsoft Graph service your administrator configured and select Connect with Microsoft. Sign in to your own account to authorize ongoing Inbox sync. Leave Allow send from my mailbox off unless you want personal sending. To stop, disconnect that specific account. Never ask for a Microsoft password, authorization code or token in chat. Graph mail grants no calendar access.\n\n## IMAP and SMTP\n\n1. Open [My Connections](/?platform=email) and find the email connector your administrator set up. Check the connector name and your signed-in email address. Ask your administrator if a service is missing.\n2. Enter your IMAP app password in the secure form. The service syncs existing and new Inbox messages without marking them as read.\n3. Leave Allow send off for inbox access only. To send as yourself, turn it on. SMTP uses your IMAP password by default. If your provider requires a different SMTP password, turn off inheritance and enter it in the form.\n4. Save this connection. Repeat for each service you use. Turning off Allow send keeps inbox sync active. Revoking one connection leaves the others unchanged.\n\nKeep passwords out of chat. Assistant notifications use a separate service mailbox.",
   "groups": [
     {
       "group_id": null,
       "mode": "option",
-      "onboarding_message": "[Connect email](/?platform=email) to keep your inbox up to date in Jarvis without installing Alfred."
+      "onboarding_message": "[Connect email](/?platform=email) to keep your inbox up to date without installing Alfred."
     }
   ]
 }

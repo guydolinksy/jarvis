@@ -9,8 +9,8 @@
 | Default Secret | Required contents |
 | --- | --- |
 | jarvis-api, jarvis-indexer, jarvis-scraper, jarvis-onboarding | Each needs MONGO_URL and ENCRYPTION_KEY (same stable Fernet key). Use separate database grants. Match ORG_ID across workloads. Supply a distinct scoped ELASTIC_API_KEY to each of the API, indexer and scraper. Keep search and S3 credentials out of onboarding. |
-| jarvis-api | Add PRODUCERS as JSON grants for authenticated external producers, optional SKILL_CLIENTS for the separate machine-authenticated management API, HTTP or HTTPS LITELLM_URL for key provisioning and optional LITELLM_MASTER_KEY for provisioning. Supply `CONNECTOR_CREDENTIAL_KEYS` as a JSON object mapping each enabled platform, including email, to a distinct random key of at least 32 ASCII characters. Administrators configure Jabber servers in Overview → Connectors, where destination safety checks apply. Enter the public Mattermost URL and dedicated token there as well. Ensure both API and connector can reach the Mattermost URL. Register the management callback at /api/v1/auth/callback. |
-| jarvis-scraper | Add GRAPH_SOURCES as described in the backend configuration. The bundled Graph scraper ingests in-process. Retain Graph credentials and MongoDB access. |
+| jarvis-api | Add PRODUCERS as JSON grants for authenticated external producers, optional SKILL_CLIENTS for the separate machine-authenticated management API, HTTP or HTTPS LITELLM_URL for key provisioning and outbound category classification and optional LITELLM_MASTER_KEY for provisioning. Supply `CONNECTOR_CREDENTIAL_KEYS` as a JSON object mapping each enabled platform, including email, to a distinct random key of at least 32 ASCII characters. Administrators configure Jabber servers in Overview → Connectors, where destination safety checks apply. Enter the public Mattermost URL and dedicated token there as well. Ensure both API and connector can reach the Mattermost URL. Register the management callback at /api/v1/auth/callback. |
+| jarvis-scraper | Run the scraper for [Microsoft Graph mail](#microsoft-graph-mail). Jarvis loads encrypted mailbox grants from MongoDB. Do not put mailbox settings or tokens into deployment variables. |
 | jarvis-onboarding | LIBRECHAT_MONGO_URL (including database). Grant read access to encrypted user_prompts and channel routes and read/write access to the Jarvis inbound queue. Allow LibreChat replica set transactions with read access to users and LiteLLM key expiry metadata and read/write access to conversations and messages. |
 | jarvis-telegram-mcp, jarvis-teams-mcp, jarvis-jabber-mcp, jarvis-email-worker, jarvis-slack-worker, jarvis-mattermost-worker | For each enabled connector, provide its own `CREDENTIAL_KEY` matching the platform entry in the API Secret and a dedicated `MONGO_URL` with only `find` on `jarvis.connector_credentials`. Mattermost also needs the action database grant below. |
 | jarvis-mcp | Supply read-only `MONGO_URL`, `LIBRECHAT_MONGO_URL` and `LIBRECHAT_REDIS_URL` in the MCP Secret. Limit access to [the gateway’s required records](../mcp/README.md). Match the database names and Redis prefix used by LibreChat. See [scope checks](owner-inference.md#tool-invocation-scope). |
@@ -117,7 +117,7 @@ Users download the installer for their operating system from the frontend. To su
 
 Set `workloads.fe.staticExistingClaim` to the claim name. FE mounts it read-only at `/srv/jarvis/static`. Leave the value empty to use files already in the FE image. The mount covers the entire static directory. Helm packages no release files. Missing files return HTTP 404.
 
-The management Ingress routes `/static/` to FE and `/api/alfred/` to BE, including pairing, registration, devices, status, preview and ingestion. Apply the same prefix routes at a site gateway. Preserve paths, methods, authorization headers and request bodies. No separate Alfred server container is required.
+The management Ingress routes `/static/` to FE and `/api/alfred/` to BE, including browser pairing, manual code issuance and cancellation, redemption, credential renewal, registration, devices, status, preview and ingestion. Apply the same prefix routes at a site gateway. Preserve paths, methods, authorization headers and request bodies. No separate Alfred server container is required.
 
 ### Alfred WebSocket
 
@@ -168,6 +168,8 @@ Users retain access to skills highlighted for them. A Default **Available in UI*
 
 ## Scheduled Chats
 
+For category-based sending, allow BE to reach the LiteLLM chat completions endpoint. The classifier uses the owner’s personal key and requires JSON output. An unavailable classifier blocks a category-based send. Channel and connection rules take precedence.
+
 Put the preferred LiteLLM model alias first in `ownerLLM.models`. Helm sets `LIBRECHAT_ENDPOINT=LiteLLM` and `LIBRECHAT_MODEL` to that first alias on both the BE API and onboarding worker. The Jarvis MCP tool `agent_create` uses the same defaults as onboarding and new channels.
 
 Users can create recurring prompts for saved agents in LibreChat. Each run starts a fresh conversation. Helm enables this experimental feature and lets users create schedules through `chatConfig.interface.schedules.use` and `create`, both supported by the [v0.8.9 schema](https://github.com/LibreChat-AI/LibreChat/blob/v0.8.9/packages/data-provider/src/config.ts#L3460-L3465). To disable scheduling site-wide, set `chatConfig.interface.schedules: false`.
@@ -180,7 +182,7 @@ Scheduled runs use the owner's model access. Tools requiring interactive login c
 
 ## Private personal sending
 
-Helm sets `PERSONAL_SEND_URLS` on BE to a JSON object mapping each enabled platform to `http://<release>-<platform>:8091`. With no connectors enabled the map is empty. BE calls `POST /send` with only `user_id`, `config_id`, `channel` and `text`. Internal calls carry no service bearer. For supported sends the connector posts the first three fields to `/api/v1/workers/{platform}/personal`. BE checks the current owner, account binding, configuration and permission and returns only a credential ID. The connector reads the encrypted MongoDB record, checks its 60-second expiry, decrypts it with its platform key and verifies the same IDs, channel and explicit send permission. Unsupported personal sending returns HTTP 501. Never substitute a service account or retry an uncertain send.
+Helm sets `PERSONAL_SEND_URLS` on BE to a JSON object mapping each enabled platform to `http://<release>-<platform>:8091`. With no connectors enabled the map is empty. BE calls `POST /send` with only `user_id`, `config_id`, `channel`, `text`, `as` and `at`. Internal calls carry no service bearer. Service chats use the bound service session. For credential-backed sends the connector posts all fields except text to `/api/v1/workers/{platform}/personal`. BE checks the current owner, account binding, configuration and permission and returns only a credential ID. The connector reads the encrypted MongoDB record, checks its 60-second expiry, decrypts it with its platform key and verifies the same IDs, channel and explicit send permission. Unsupported personal sending returns HTTP 501. Never substitute a service account or retry an uncertain send.
 
 Keep TCP 8091 on ClusterIP only and off public gateways. The connector ingress rules admit only same-release BE pods in the release namespace on that port. Use a network plugin that enforces NetworkPolicy and avoid overlapping policies that grant broader ingress. If replacing BE egress rules, allow DNS and TCP 8091 to enabled connector pods. Protect internal HTTP traffic and exclude authorization headers and request bodies from logs.
 
@@ -215,10 +217,17 @@ For configurable destinations, set the transport directly in the URL. LibreChat�
 
 Use workloads.NAME.env only for nonsecret strings such as OTEL_EXPORTER_OTLP_ENDPOINT. The chart supplies PUBLIC_URL and the relevant LIBRECHAT_URL. Only the API, indexer and scraper receive ELASTIC_URL. Allow DNS and both external storage origins for those three clients when using external storage. Set workloads.NAME.additionalEgress to Kubernetes egress rules for site-specific ports, including OTLP or custom MCP ports. Standard egress rules allow DNS and additional destinations by workload role. Apply a site egress gateway or destination policies for domain-level restrictions. Protect external databases and ECK with site firewall or operator policies. Jarvis service accounts have no API role or mounted token.
 
-After authorization install the transferred archive with `helm upgrade --install "$RELEASE" "$ARCHIVE" --namespace "$SITE_NAMESPACE" -f site.yaml`. Precreate Secrets, claims and any existing service accounts in that same namespace. Per-workload options include serviceAccountName, serviceType, servicePort, serviceAnnotations and ingressFrom. A disconnected site must provide reachable internal equivalents for any selected external integration. Leave unreachable connectors and Graph sources disabled.
+After authorization install the transferred archive with `helm upgrade --install "$RELEASE" "$ARCHIVE" --namespace "$SITE_NAMESPACE" -f site.yaml`. Precreate Secrets, claims and any existing service accounts in that same namespace. Per-workload options include serviceAccountName, serviceType, servicePort, serviceAnnotations and ingressFrom. A disconnected site must provide reachable internal equivalents for any selected external integration. Leave unreachable connectors unconfigured.
 
 [Back to the deployment overview](../README.md#deployment)
 
 ## Upgrading an existing installation
 
 For an existing installation, drain outstanding delivery work and reconcile unique data before removing superseded connector Secrets and retained volumes. Replace the previous patched LibreChat image with the approved standard image after cutover. This chart does not delete existing external resources or user history.
+
+## Microsoft Graph mail
+
+1. Register the Jarvis public origin followed by `/api/v1/graph/callback` as a web redirect URI in the Microsoft Entra application. Use the [authorization code flow](https://learn.microsoft.com/en-us/entra/identity-platform/v2-oauth2-auth-code-flow).
+2. Allow the API and scraper to reach `login.microsoftonline.com` and `graph.microsoft.com` over HTTPS. Set the sync interval on each Graph connector in Jarvis. Keep the scraper running for recurring [Inbox synchronization](https://learn.microsoft.com/en-us/graph/api/message-delta?view=graph-rest-1.0).
+3. In **Connectors → Add connector → Microsoft Graph**, enter the application details and authorize the dedicated Jarvis account. Grant delegated `User.Read`, `Mail.Read`, `offline_access` and `Mail.Send` for the service account. Keep application credentials in Jarvis. Exclude OAuth callback query strings from access logs. Repeat for each service configuration.
+4. In **My Connections**, users choose the configured organization and authorize their own Microsoft account. Inbox access and [sending mail](https://learn.microsoft.com/en-us/graph/api/user-sendmail?view=graph-rest-1.0) are separate permissions. Personal sending is off by default.

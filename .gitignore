@@ -11,3 +11,6 @@ __pycache__/
 /dist/alfred/Alfred-Setup*.exe
 /dist/alfred/Alfred*.dmg
 /dist/alfred/alfred-linux*
+
+# Locally packaged Helm releases
+/dist/jarvis-*.tgz

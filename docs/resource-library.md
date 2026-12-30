@@ -1,6 +1,6 @@
 # Resource library
 
-Open **Resources** to compare the skills available to you with those in your LibreChat account. Jarvis checks the native skill name and compares content checksums. For example, **Jarvis - Calendar** matches `jarvis-calendar`.
+Open **Resources** to compare the skills available to you with those in your LibreChat account. Jarvis checks the native skill name and compares content checksums. For example, **Calendar** declares `native_name: "jarvis-calendar"` in its JSON file. The display title can change independently of that identifier. A skill without an explicit identifier derives its native name from its title.
 
 - **Missing** — Add the skill to LibreChat.
 - **Current** — The contents match. No pull is needed.
@@ -11,7 +11,7 @@ Jarvis installs missing personal copies during onboarding for all modes except *
 
 ## When a skill runs
 
-Import [Jarvis](../skills/jarvis.json) and [Jarvis - Conversations](../skills/jarvis-conversations.json) together. The first supplies a one-paragraph overview on every eligible turn and directs the model to the second for conversation search. Edit the published instructions in **Overview → Skills**. Existing personal copies receive content changes when their owners pull updates in **Resources**.
+Import [Assistant overview](../skills/jarvis.json) and [Conversations](../skills/jarvis-conversations.json) together. The first supplies a one-paragraph overview on every eligible turn and directs the model to the second for conversation search. Edit the published instructions in **Overview → Skills**. Existing personal copies receive content changes when their owners pull updates in **Resources**.
 
 In LibreChat, check **Available to agent** and the agent’s Skills settings. The model can choose from the eligible names and descriptions, or you can select a skill with `$`. An eligible skill with `always-apply: true` in its native `SKILL.md` loads its instructions on every turn within LibreChat’s limits. **Auto install** controls installation only. **Auto use** also sets the native flag. Loading instructions leaves tool selection to the model. Code execution requires separate runtime support. See [LibreChat Skills](https://www.librechat.ai/docs/features/skills).
 
@@ -21,13 +21,15 @@ In **Overview → Skills**, select one or more JSON files in the import picker. 
 
 Import keeps an explicit **Default** row. If a file has no Default row and includes **Auto install**, **Highlight in onboarding** or **Auto use**, review the new Default row before saving. It extends that action to everyone at onboarding. When settings differ, choose the intended Default action. Pull-only files retain their original audience.
 
-Import [Jarvis - Agents](../skills/jarvis-agents.json), [Jarvis - Scheduled Tasks](../skills/jarvis-scheduled-tasks.json), [Jarvis - Localize](../skills/jarvis-localize.json), [Jarvis - Storage](../skills/jarvis-storage.json) and [Task Management](../skills/task-management.json) together. All five install for Default. The welcome highlights Task Management so the owner can start Morning Brief setup. Assign the same audience to all five when adding groups. Import alone creates no schedules. A native scheduled chat needs a saved agent, a timezone and a prompt. During setup, reuse an appropriate saved agent or create one through Jarvis MCP. For Morning Brief, identify the owner’s workdays and holiday rules. A scheduled conversation can run even while Alfred is offline. The scheduled prompt calls [contact_user](channel-routing.md#private-contact-from-jarvis-mcp) once per message. Leave routing blank to use the current primary. A saved prompt is a copy. Updating an existing skill alone does not change an existing schedule. Repeat setup with the same schedule name to update its prompt.
+Import [Intent Classification](../skills/jarvis-intent-classification.json), [Sending Messages](../skills/jarvis-sending-messages.json) and [Approval Replies](../skills/jarvis-approval-replies.json) together. All three use Auto install. Owners can pull updated skills from Resources. Keep personal edits until the owner explicitly replaces them.
 
-For example, select [Jarvis - Calendar](../skills/jarvis-calendar.json) and [Meeting Coordination](../skills/meeting-coordination.json) together. The first file sets **Auto install** for Default and the second sets **Highlight in onboarding**. Each file supplies its own mode. The name prefix has no effect on access or onboarding.
+Import [Agents](../skills/jarvis-agents.json), [Scheduled Tasks](../skills/jarvis-scheduled-tasks.json), [Localize](../skills/jarvis-localize.json), [Storage](../skills/jarvis-storage.json) and [Task Management](../skills/task-management.json) together. All five install for Default. The welcome highlights Task Management so the owner can start Morning Brief setup. Assign the same audience to all five when adding groups. Import alone creates no schedules. A native scheduled chat needs a saved agent, a timezone and a prompt. During setup, reuse an appropriate saved agent or create one through Jarvis MCP. For Morning Brief, identify the owner’s workdays and holiday rules. A scheduled conversation can run even while Alfred is offline. The scheduled prompt calls [contact_user](channel-routing.md#private-contact-from-jarvis-mcp) once per message. Leave routing blank to use the current primary. A saved prompt is a copy. Updating an existing skill alone does not change an existing schedule. Repeat setup with the same schedule name to update its prompt.
+
+For example, select [Calendar](../skills/jarvis-calendar.json) and [Meeting Coordination](../skills/meeting-coordination.json) together. The first file sets **Auto install** for Default and the second sets **Highlight in onboarding**. Each file supplies its own mode. The name prefix has no effect on access or onboarding.
 
 ### Updating an existing Morning Brief
 
-Review and update [Jarvis - Conversations](../skills/jarvis-conversations.json), [Jarvis - Storage](../skills/jarvis-storage.json) and [Task Management](../skills/task-management.json) together. Refresh the saved prompt by repeating setup for the existing Morning Brief. The scheduled chat uses `search_conversations` without a keyword and pages through the retained interval. Personal task state stays at `morning-brief/state.json`. Keep the last successful checkpoint if a page or original is unavailable. The deployment does not import legacy records into the new index.
+Review and update [Conversations](../skills/jarvis-conversations.json), [Storage](../skills/jarvis-storage.json) and [Task Management](../skills/task-management.json) together. Refresh the saved prompt by repeating setup for the existing Morning Brief. The scheduled chat uses `search_conversations` without a keyword and pages through the retained interval. Personal task state stays at `morning-brief/state.json`. Keep the last successful checkpoint if a page or original is unavailable. The deployment does not import legacy records into the new index.
 
 ## Configure a skill
 

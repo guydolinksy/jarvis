@@ -6,11 +6,13 @@ Connecting a mailbox starts an authorized sync. A reply goes back through the ve
 
 | User action | Trusted workflow | Responsibility |
 | --- | --- | --- |
+| Send a message | [Intent Classification](../skills/jarvis-intent-classification.json), [Sending Messages](../skills/jarvis-sending-messages.json) and [BE](../be/jarvis/skills/send_message/SKILL.md) | Evaluate the owner’s current rules, dispatch one authorized request and check recent history on the sending connection. |
+| Reply to direct service mail | [Service inbox](../connector/email/skills/service_inbox/SKILL.md), [email delivery](../be/jarvis/skills/email_delivery/SKILL.md) and [Graph](../be/jarvis/skills/graph_inbox/SKILL.md) | Verify the sender, queue a private LibreChat turn once and reply in its original thread. |
 | Sync an inbox | [Email](../connector/email/skills/inbox_sync/SKILL.md) and [BE](../be/jarvis/skills/) | Claim work, read bounded UID ranges, persist accepted pages and resume from the acknowledged checkpoint. |
 | Receive a chat or choose a welcome button | [Slack](../connector/slack/skills/), [Mattermost](../connector/mattermost/skills/), [Telegram](../connector/telegram/skills/), [Teams](../connector/teams/skills/) and [Jabber](../connector/jabber/skills/) | Verify the account and chat, handle platform events, preserve cursor order and route through BE. |
 | Watch a folder | [Monitor](../alfred/src/alfred/skills/monitor/SKILL.md) | Compare local metadata snapshots. Drop removed watches and retain the last successful baseline across read errors. |
-| Deliver a collector batch | [Desktop upload](../alfred/src/alfred/skills/upload/SKILL.md) and [server artifacts](../connector/alfred/skills/artifacts/SKILL.md) | Match results to input positions and keep recovery state with the collector. |
-| Review a completed call | [Transcript submission](../connector/alfred/skills/transcript/SKILL.md) and [Transcript Review](../skills/transcript-review.json) | Commit one private inbound request for the uploaded transcript. The owner’s installed skill interprets the evidence. |
+| Deliver a collector batch | [Desktop upload](../alfred/src/alfred/skills/upload/SKILL.md) and [server artifacts](../connector/alfred/skills/artifacts/SKILL.md) | Match results by input position. A file path identifies one artifact per owner and device. Retry the original revision unchanged and replace its contents only with a newer revision. |
+| Review a completed call | [Transcript submission](../connector/alfred/skills/transcript/SKILL.md) and [Transcript Review](../skills/transcript-review.json) | Reuse Alfred’s queued transcript ID for storage and one private inbound request. An identical retry can finish an interrupted submission without starting a second review. |
 
 The application imports a fixed Python entry point under each workflow’s `scripts/` directory. Its adjacent `SKILL.md` explains the policy, state and failure handling. Changes to executable behavior require changing the Python implementation. A user-supplied skill, chat message or file cannot register a Python module.
 
@@ -22,7 +24,7 @@ BE owns authorization and the encrypted account settings. Its [service grant iss
 
 For collection, the broker checks the claimed job. For personal sends, it verifies the current owner, configuration, destination and send permission before dispatch. The private request carries no password. Protocol code receives a scoped credential or initialized client. Keep database access and deployment keys in the trusted host. Host and adapter share a process, so this separation alone provides no sandbox against untrusted Python.
 
-Alfred uses the signed-in user’s native credential store. The [desktop host](../alfred/src/alfred/core.py) supplies the paired session for upload and reverse MCP. Collector queues and checkpoints stay on the device. Neither an unavailable vault nor an uncertain send justifies changing identity or repeating a write.
+Alfred uses the signed-in user’s native credential store. The [desktop host](../alfred/src/alfred/core.py) supplies the paired session for upload and reverse MCP. For local MCP calls, the desktop resolves any route-specific bearer token from the OS vault and supplies it to the local server. Jarvis receives only advertised prefixes and tool responses. Collector queues and checkpoints stay on the device. Neither an unavailable vault nor an uncertain send justifies changing identity or repeating a write.
 
 ## Release and recovery
 

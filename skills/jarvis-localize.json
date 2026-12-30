@@ -1,6 +1,7 @@
 {
   "kind": "skill",
-  "name": "Jarvis - Localize",
+  "native_name": "jarvis-localize",
+  "name": "Localize",
   "description": "Resolve local time, workdays and holiday exceptions for reminders, schedules and meetings.",
   "body": "# Local time and working dates\n\nUse the owner’s chosen IANA timezone, such as Asia/Jerusalem. Ask for the location or timezone if unknown. Do not infer it from the server, language or other participants. State the local date, time and timezone when confirming a schedule. Keep recurring times in that timezone across daylight saving changes. Clarify ambiguous or nonexistent local times.\n\nUse the owner’s actual workweek and holiday calendar. Ask which region and organizational exceptions apply when unknown. A daily request includes weekends. A workday request follows the chosen working days and excludes holidays and days off. Do not assume Monday through Friday. Check the local date against the authorized calendar on each workday run, including all-day events and exceptional working dates. If coverage is missing, explain the uncertainty instead of inventing a holiday or asserting the day is clear. Keep calendar details private.",
   "groups": [
