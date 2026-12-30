@@ -5,7 +5,7 @@ oauth2:
   skipApprovalScreen: true
 staticClients:
   - id: jarvis-local
-    name: Jarvis
+    name: Workspace
     secretEnv: DEX_CLIENT_SECRET
     redirectURIs:
       - http://localhost:8080/api/v1/auth/callback
@@ -19,7 +19,7 @@ staticClients:
 connectors:
   - type: ldap
     id: ldap
-    name: Jarvis LDAP
+    name: Local LDAP
     config:
       host: mock-ldap:636
       rootCA: /trust/ldap.pem

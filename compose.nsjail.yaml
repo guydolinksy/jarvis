@@ -1,0 +1,22 @@
+services:
+  code-runner:
+    image: ${CODE_NSJAIL_IMAGE:-ghcr.io/librechat-ai/code-interpreter-sandbox-runner-direct:sha-32d24b9eb23ce9ed8d172c801709b42295d10cf8}
+    environment:
+      KVM_ENABLED: "false"
+      SANDBOX_USE_CGROUPV2: "false"
+      SANDBOX_REMOVE_UMOUNT_AFTER_STARTUP: "false"
+    cgroup: private
+    security_opt:
+      - seccomp=${CODE_NSJAIL_SECCOMP:?Supply the upstream NsJail seccomp profile}
+    cap_add: [SYS_ADMIN, SYS_CHROOT, SYS_PTRACE, SETUID, SETGID, NET_ADMIN, DAC_OVERRIDE, DAC_READ_SEARCH, CHOWN, FOWNER, FSETID, KILL, SETFCAP, MKNOD]
+    volumes:
+      - type: volume
+        source: code_packages
+        # The published runner binds /host-packages over its guest /pkgs.
+        target: ${CODE_PACKAGES_TARGET:-/host-packages}
+        read_only: true
+        volume: {nocopy: true}
+volumes:
+  code_packages:
+    external: true
+    name: ${CODE_PACKAGES_VOLUME:-jarvis-code-packages}

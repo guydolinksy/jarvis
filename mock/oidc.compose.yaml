@@ -76,7 +76,7 @@ services:
     depends_on:
       mm-profile: {condition: service_started}
     environment:
-      MM_TEAMSETTINGS_SITENAME: Jarvis
+      MM_TEAMSETTINGS_SITENAME: Local Mattermost
       MM_GITLABSETTINGS_ENABLE: "true"
       MM_GITLABSETTINGS_ID: mattermost-local
       MM_GITLABSETTINGS_SECRET: ${MM_DEX_SECRET:?Run local/start.sh}

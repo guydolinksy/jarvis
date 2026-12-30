@@ -1,0 +1,176 @@
+# Private Code Interpreter v1.29.6. Add exactly one runner overlay.
+x-service: &service
+  platform: linux/amd64
+  restart: on-failure:5
+  labels: {jarvis.local.interpreter: "true"}
+  networks: [code_backend]
+x-backend: &backend
+  LOCAL_MODE: "false"
+  REDIS_HOST: code-redis
+  REDIS_PORT: "6379"
+  REDIS_PASSWORD: ${LOCAL_CODE_REDIS:?Run local/start.sh}
+  CODEAPI_INTERNAL_SERVICE_TOKEN: ${LOCAL_CODE_TOKEN:?Run local/start.sh}
+x-auth: &auth
+  CODEAPI_AUTH_PROVIDER: librechat-jwt
+  CODEAPI_JWT_KID: jarvis-code
+  CODEAPI_JWT_ISSUER: librechat
+  CODEAPI_JWT_AUDIENCE: codeapi
+  CODEAPI_JWT_SINGLE_TENANT_ID: legacy
+  CODEAPI_TENANT_ISOLATION_STRICT: "true"
+x-execution: &execution
+  <<: [*backend, *auth]
+  CODEAPI_HARDENED_SANDBOX_MODE: "true"
+  SANDBOX_ENDPOINT: http://code-runner:2000/api/v2
+  EGRESS_GATEWAY_URL: http://code-egress:3190
+  FILE_SERVER_URL: http://code-files:3000
+  TOOL_CALL_SERVER_URL: http://code-tools:3033
+
+services:
+  be:
+    labels:
+      jarvis.local.code-mode: ${JARVIS_CODE_EXECUTION_MODE:?Run local/start.sh}
+    environment:
+      JARVIS_CODE_EXECUTION_MODE: ${JARVIS_CODE_EXECUTION_MODE:?Run local/start.sh}
+  librechat:
+    networks: [code_client]
+    depends_on:
+      code-api: {condition: service_healthy}
+    environment:
+      <<: *auth
+      LIBRECHAT_CODE_BASEURL: http://code-api:3112/v1
+      CODEAPI_JWT_ENABLED: "true"
+      CODEAPI_JWT_ALGORITHM: EdDSA
+      CODEAPI_JWT_PRIVATE_KEY_BASE64: ${LOCAL_CODE_JWT_PRIVATE:?Run local/start.sh}
+    volumes:
+      - ./local/.state/librechat-code.yaml:/app/librechat.yaml:ro
+
+  code-api:
+    <<: *service
+    image: ${CODE_API_IMAGE:-ghcr.io/librechat-ai/code-interpreter-api:sha-32d24b9eb23ce9ed8d172c801709b42295d10cf8}
+    networks: [code_client, code_backend, code_dispatch]
+    environment:
+      <<: *execution
+      SERVICE_PORT: "3112"
+      CODEAPI_JWT_ALLOWED_ALGS: EdDSA
+      CODEAPI_JWT_PUBLIC_KEY: ${LOCAL_CODE_JWT_PUBLIC:?Run local/start.sh}
+    depends_on: [code-worker, code-tools, code-files]
+    healthcheck:
+      test: ["CMD", "bun", "-e", "fetch('http://127.0.0.1:3112/v1/health').then(r=>process.exit(r.ok?0:1))"]
+      interval: 5s
+      timeout: 3s
+      retries: 30
+
+  code-worker:
+    <<: *service
+    image: ${CODE_WORKER_IMAGE:-ghcr.io/librechat-ai/code-interpreter-worker:sha-32d24b9eb23ce9ed8d172c801709b42295d10cf8}
+    networks: [code_backend, code_dispatch]
+    environment:
+      <<: *execution
+      CODEAPI_EXECUTION_MANIFEST_PRIVATE_KEY: ${LOCAL_CODE_MANIFEST_PRIVATE:?Run local/start.sh}
+      WORKER_HEALTH_PORT: "3113"
+    depends_on:
+      code-runner: {condition: service_healthy}
+
+  code-runner:
+    <<: *service
+    networks: [code_dispatch]
+    environment:
+      CODEAPI_HARDENED_SANDBOX_MODE: "true"
+      SANDBOX_PACKAGES_DIRECTORY: /pkgs
+      SANDBOX_PER_JOB_UIDS: "true"
+      SANDBOX_REQUIRE_EGRESS_MANIFEST: "true"
+      SANDBOX_EXECUTION_MANIFEST_PUBLIC_KEY: ${LOCAL_CODE_MANIFEST_PUBLIC:?Run local/start.sh}
+      SANDBOX_ALLOWED_LOCAL_NETWORK_PORT: "3190"
+      SANDBOX_FORWARD_TARGET: code-egress:3190
+      EGRESS_GATEWAY_URL: http://code-egress:3190
+    depends_on:
+      code-egress: {condition: service_healthy}
+    healthcheck:
+      test: ["CMD", "/usr/local/bin/sandbox-runner-healthcheck.sh", "--ready"]
+      interval: 5s
+      timeout: 6s
+      retries: 60
+
+  code-egress:
+    <<: *service
+    image: ${CODE_EGRESS_IMAGE:-ghcr.io/librechat-ai/code-interpreter-egress-gateway:sha-32d24b9eb23ce9ed8d172c801709b42295d10cf8}
+    networks: [code_dispatch, code_backend]
+    environment:
+      <<: *backend
+      SERVICE_NAME: egress-gateway
+      CODEAPI_HARDENED_SANDBOX_MODE: "true"
+      CODEAPI_EGRESS_LEDGER_REQUIRED: "true"
+      CODEAPI_EGRESS_GRANT_SECRET: ${LOCAL_CODE_GRANT:?Run local/start.sh}
+      EGRESS_GATEWAY_PORT: "3190"
+      EGRESS_GATEWAY_FILE_SERVER_URL: http://code-files:3000
+      EGRESS_GATEWAY_TOOL_CALL_SERVER_URL: http://code-tools:3033
+    depends_on: [code-files, code-tools]
+
+  code-files:
+    <<: *service
+    image: ${CODE_FILES_IMAGE:-ghcr.io/librechat-ai/code-interpreter-file-server:sha-32d24b9eb23ce9ed8d172c801709b42295d10cf8}
+    networks: [code_backend, private_storage]
+    environment:
+      <<: *backend
+      FILE_SERVER_PORT: "3000"
+      MINIO_BUCKET: code-files
+      MINIO_ENDPOINT: rustfs
+      MINIO_PORT: "9000"
+      MINIO_USE_SSL: "false"
+      MINIO_ACCESS_KEY: code-files
+      MINIO_SECRET_KEY: ${LOCAL_CODE_STORAGE:?Run local/start.sh}
+    depends_on:
+      code-storage-init: {condition: service_completed_successfully}
+      code-redis: {condition: service_started}
+
+  code-tools:
+    <<: *service
+    image: ${CODE_TOOLS_IMAGE:-ghcr.io/librechat-ai/code-interpreter-tool-call-server:sha-32d24b9eb23ce9ed8d172c801709b42295d10cf8}
+    environment:
+      <<: *backend
+      TOOL_CALL_SERVER_PORT: "3033"
+      TOOL_CALL_REQUEST_TIMEOUT: "300000"
+      TOOL_CALL_SESSION_EXPIRY: "600"
+    depends_on: [code-redis]
+
+  code-redis:
+    <<: *service
+    platform: ${CODE_REDIS_PLATFORM:-linux/amd64}
+    image: ${CODE_REDIS_IMAGE:-redis:7-alpine}
+    command: [redis-server, --requirepass, "${LOCAL_CODE_REDIS:?Run local/start.sh}", --appendonly, "yes"]
+    volumes: [code_queue:/data]
+
+  code-storage-init:
+    image: rustfs/rc:v0.1.40
+    labels: {jarvis.local.interpreter: "true"}
+    networks: [private_storage]
+    depends_on:
+      rustfs-init: {condition: service_completed_successfully}
+    environment:
+      ROOT_SECRET: ${LOCAL_RUSTFS_ROOT_SECRET:?Run local/start.sh}
+      FILE_SECRET: ${LOCAL_CODE_STORAGE:?Run local/start.sh}
+    entrypoint: [sh, -ec]
+    command:
+      - |
+        export RC_HOST_store="http://jarvis-root:$$ROOT_SECRET@rustfs:9000"
+        rc mb --ignore-existing store/code-files
+        rc anonymous set private store/code-files
+        cat >/tmp/policy.json <<'POLICY'
+        {"Version":"2012-10-17","Statement":[
+          {"Effect":"Allow","Action":["s3:ListBucket","s3:GetBucketLocation","s3:ListBucketMultipartUploads"],"Resource":["arn:aws:s3:::code-files"]},
+          {"Effect":"Allow","Action":["s3:GetObject","s3:PutObject","s3:DeleteObject","s3:AbortMultipartUpload","s3:ListMultipartUploadParts"],"Resource":["arn:aws:s3:::code-files/*"]}
+        ]}
+        POLICY
+        rc admin policy create store/ code-files /tmp/policy.json
+        rc admin user add store/ code-files "$$FILE_SECRET" >/dev/null
+        rc admin policy attach store/ code-files --user code-files
+
+
+networks:
+  code_client: &private
+    internal: true
+    labels: {jarvis.local.interpreter: "true"}
+  code_backend: *private
+  code_dispatch: *private
+volumes:
+  code_queue:

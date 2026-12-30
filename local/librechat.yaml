@@ -5,6 +5,8 @@ interface:
     use: true
     create: true
 endpoints:
+  agents:
+    capabilities: [deferred_tools, file_search, web_search, artifacts, subagents, actions, context, skills, memory, ask_user_question, tools, ocr]
   custom:
     - name: LiteLLM
       apiKey: user_provided
@@ -24,8 +26,12 @@ mcpServers:
     startup: false
     headers:
       Authorization: 'Bearer {{JARVIS_USER_KEY}}'
+    requestHeaders:
+      X-Jarvis-Conversation-Id: '{{LIBRECHAT_BODY_CONVERSATIONID}}'
+      X-Jarvis-Message-Id: '{{LIBRECHAT_BODY_MESSAGEID}}'
+      X-Jarvis-Parent-Message-Id: '{{LIBRECHAT_BODY_PARENTMESSAGEID}}'
     customUserVars:
       JARVIS_USER_KEY:
-        title: Jarvis personal credential
-        description: Managed by Jarvis during onboarding.
+        title: Personal credential
+        description: Managed during onboarding.
     serverInstructions: true

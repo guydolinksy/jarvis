@@ -1,0 +1,74 @@
+# Native builds on Docker Desktop. Reused by local/start.sh and for package preparation.
+name: jarvis
+x-native: &native
+  platform: ${CODE_MAC_PLATFORM:-linux/arm64}
+  pull_policy: never
+x-source: &source
+  context: ./local/.state/code-v1.29.6
+services:
+  code-prepare:
+    <<: *native
+    profiles: [code-prepare]
+    image: jarvis-code-prepare:1.29.6
+    build:
+      <<: *source
+      dockerfile: docker/Dockerfile.package-init
+    volumes: [code_packages:/pkgs]
+  code-runner:
+    <<: *native
+    image: jarvis-code-runner:1.29.6
+    build:
+      <<: *source
+      dockerfile: api/Dockerfile
+      target: sandbox-build
+    entrypoint: [/bin/sh, -ec]
+    command:
+      - |
+        for language in python node bun bash; do
+          if ! ls "/pkgs/$$language"/*/.package-installed >/dev/null 2>&1; then
+            echo "Missing $$language runtime. Complete local/start.sh --prepare-code first." >&2
+            exit 1
+          fi
+        done
+        exec /sandbox_api/entrypoint.sh
+    healthcheck:
+      test: ["CMD", "bun", "-e", "fetch('http://127.0.0.1:2000/api/v2/runtimes').then(r=>process.exit(r.ok?0:1))"]
+  code-api:
+    <<: *native
+    image: jarvis-code-api:1.29.6
+    build:
+      <<: *source
+      dockerfile: service/Dockerfile
+      target: api
+  code-worker:
+    <<: *native
+    image: jarvis-code-worker:1.29.6
+    build:
+      <<: *source
+      dockerfile: service/Dockerfile
+      target: worker
+  code-files:
+    <<: *native
+    image: jarvis-code-files:1.29.6
+    build:
+      <<: *source
+      dockerfile: service/Dockerfile
+      target: production
+  code-tools:
+    <<: *native
+    image: jarvis-code-tools:1.29.6
+    build:
+      <<: *source
+      dockerfile: service/Dockerfile.tool-call-server
+      target: production
+  code-egress:
+    <<: *native
+    image: jarvis-code-egress:1.29.6
+    build:
+      <<: *source
+      dockerfile: service/Dockerfile.egress-gateway
+      target: production
+volumes:
+  code_packages:
+    name: ${CODE_PACKAGES_VOLUME:-jarvis-code-packages}
+    external: true

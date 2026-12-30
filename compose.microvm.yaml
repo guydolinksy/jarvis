@@ -1,0 +1,9 @@
+services:
+  code-runner:
+    image: ${CODE_MICROVM_IMAGE:-ghcr.io/librechat-ai/code-interpreter-sandbox-runner:sha-32d24b9eb23ce9ed8d172c801709b42295d10cf8}
+    devices: [/dev/kvm:/dev/kvm]
+    environment:
+      KVM_ENABLED: "true"
+      LAUNCHER_PACKAGES_HOST: /disabled-host-packages
+      LAUNCHER_VCPUS: "2"
+      LAUNCHER_RAM_MIB: "2048"

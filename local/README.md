@@ -4,6 +4,66 @@ Run `./local/start.sh` from the project root on macOS with Docker Desktop runnin
 The script uses Bash, Python 3 and OpenSSL. Select **Jarvis Docker** in PyCharm
 for the same launch. The release script publishes artifacts and is unrelated.
 
+## Local code execution
+
+On Mac, LibreChat offers Run Code and programmatic MCP tools by default.
+Use Docker Desktop with Linux containers. Install Node.js 18 or newer on
+the host for first-launch Ed25519 key generation. From the project root,
+prepare the packages on a connected Mac, then launch normally.
+
+```sh
+./local/start.sh --prepare-code
+./local/start.sh
+```
+
+Preparation fetches [Code Interpreter v1.29.6](https://github.com/LibreChat-AI/code-interpreter/tree/v1.29.6)
+into ignored `local/.state/code-v1.29.6`. Docker Compose builds the package
+installer and runs it separately to populate the external volume
+`jarvis-code-packages` (override with `CODE_PACKAGES_VOLUME`). Allow time
+for Python compilation and downloads. Wait for successful completion before
+starting. Use a separate volume when preparing replacements for a running
+installation. Keep the directory with the upstream source and seccomp profile.
+
+Every normal Mac launch uses `compose.code-mac.yaml` to build the six
+native interpreter services through Docker Compose with layer caching.
+The [Mac runner](https://github.com/LibreChat-AI/code-interpreter/blob/v1.29.6/docker-compose.mac.yml)
+uses the upstream `sandbox-build` stage with NsJail, a dedicated seccomp
+profile and a read-only `/pkgs` mount. It shares Docker Desktop’s Linux
+kernel and requires additional Linux capabilities. Ordinary launches do
+not run the package installer. The runner has no published port.
+
+Use a full launch without service names to change `JARVIS_CODE_EXECUTION_MODE`.
+
+- `disabled` omits the interpreter and both capabilities. It removes old
+  interpreter containers and networks while retaining data, volumes and
+  keys. Ordinary Jarvis MCP calls remain available. This is the default
+  outside macOS.
+- `nsjail` is the Mac default. For the published AMD64 direct runner, set
+  `CODE_NSJAIL_SECCOMP` to the absolute path of upstream
+  `seccomp/nsjail.json`. Supply the prepared volume with Python, Node,
+  Bun and Bash at its root. The published launcher maps the read-only
+  `/host-packages` mount to `/pkgs` inside its sandbox.
+- `microvm` needs Linux AMD64 with accessible `/dev/kvm` and uses the
+  baked runner. Docker Desktop on this Apple Silicon Mac uses NsJail.
+
+For offline use, supply matching images and the prepared NsJail volume
+before launch. Override full image references with `CODE_API_IMAGE`,
+`CODE_WORKER_IMAGE`, `CODE_FILES_IMAGE`, `CODE_TOOLS_IMAGE`,
+`CODE_EGRESS_IMAGE`, `CODE_REDIS_IMAGE`, and `CODE_NSJAIL_IMAGE` or
+`CODE_MICROVM_IMAGE`. Setting `CODE_NSJAIL_IMAGE` bypasses the native Mac
+build overlay. The published image defaults target AMD64 and pin the
+[last image build before v1.29.6](https://github.com/LibreChat-AI/code-interpreter/compare/32d24b9eb23ce9ed8d172c801709b42295d10cf8...v1.29.6).
+The release changed deployment files only. Use matching architecture,
+packages, permissions and symlinks. No Jarvis runtime archive is needed.
+
+Protect `local/.state/code.keys` like the existing local key file. Enabled
+launches generate it once with owner-only permissions. LibreChat signs
+per-user JWTs for the private API. The worker signs execution manifests
+with a different key. The file server uses a dedicated RustFS account
+restricted to the private `code-files` bucket. Separate random credentials
+protect Redis, internal service calls and egress grants. Preserve this file
+across restarts and keep rendered Compose configuration private.
+
 ## Source record retention
 
 Newly stored source records expire after 90 days by default. To change the
@@ -379,6 +439,16 @@ The FE has no published host port. Site branding overrides mount under
 `/app/public/branding`. Rebuild the FE image after dependency changes.
 The production image continues to serve the built assets with nginx.
 
+Set `SITE_BRANDING_DIR` to an absolute directory containing `site.json`,
+`logo.svg` and `favicon.svg` to override the bundled files. The default
+is `{"name":"Assistant"}`. The launcher accepts only `name`, a nonblank,
+printable single-line string. Remove the obsolete `title` field.
+The trimmed name supplies the backend and workers’ `SITE_NAME`, the Chat
+manifest and the browser title suffix. Pages use `<page> | <name>` and
+LibreChat receives `Chat | <name>` as `APP_TITLE`.
+The gateway serves the manifest and icons without rewriting Chat HTML.
+Rerun the launcher after changing the files to refresh all services.
+
 ## Connector, Jibre, MCP and customization reload
 
 Compose mounts each enabled messaging connector’s `connector/<platform>/` directory
@@ -446,13 +516,34 @@ Onboarding supplies each user’s `JARVIS_USER_KEY` through LibreChat’s
 native plugin settings. LibreChat sends it as a bearer on each request.
 Leave the placeholder in the template. No personal key belongs in Compose.
 
-MCP looks up the active credential digest in `jarvis.mcp_credentials` over
-`mcp_db`. For a deployment with database authentication, grant MCP only
-`find` on that collection. The local replica set has no database access
-controls. MCP forwards the verified identity and personal bearer over
+Authenticated users can discover tools before starting a turn. For tool
+calls, LibreChat supplies the conversation, assistant response and parent
+message IDs through `requestHeaders`. These IDs let MCP locate the turn.
+They grant no permissions. Direct and programmatic calls require the same
+owner checks. PRIVATE tools require database evidence of the owner's
+current primary DM, interactive LibreChat UI turn or approved private
+schedule revision. Missing evidence leaves the call PUBLIC. Leave optional
+schedule `mcpConsent` disabled.
+
+MCP uses `MONGO_URL` for Jarvis credentials and authorization records and
+`LIBRECHAT_MONGO_URL` for native turn and schedule evidence. The latter
+uses LibreChat's issuer-specific database name. Both use the existing
+`mcp_db` network. The local replica set has no database access controls.
+For authenticated deployments, restrict MCP to read access on the
+collections listed in the [MCP configuration](../mcp/README.md).
+MCP forwards the verified identity and personal bearer over
 `mcp_tools` to `http://be:8002/internal/tools` for an independent owner and
 permission check. Both services use the same organization and Chat URL.
-All three MCP networks are internal. Neither the MCP endpoint nor its
+For an active generation, MCP reads the native LibreChat job through
+`LIBRECHAT_REDIS_URL` over `mcp_redis`. Only MCP and LibreChat's Redis
+join this internal network. The launcher generates separate passwords
+in `local/.state/keys`. Redis limits the `mcp` account to `HMGET` on
+`::stream:{*}:job`. LibreChat adds the `::` separator even when
+`REDIS_KEY_PREFIX` is empty. Leave `LIBRECHAT_REDIS_PREFIX` unset locally.
+For a custom prefix, supply the same raw value to both services and match
+`<prefix>::stream:{*}:job` in the ACL. The interpreter uses separate Redis.
+
+All four MCP networks are internal. Neither the MCP endpoint nor its
 `GET /health` route is published through nginx or a host port.
 
 Set the scheme directly in each endpoint URL. HTTP needs no separate

@@ -3,6 +3,63 @@ set -eu
 cd "$(dirname "$0")/.."
 export PATH="$PATH:/usr/local/bin:/opt/homebrew/bin"
 umask 077
+# Explicit connected-Mac preparation only. Ordinary launches never run the installer.
+if [[ "${1:-}" == --prepare-code ]]; then
+  set -o pipefail
+  if [[ -n "$(docker ps -q --filter volume="${CODE_PACKAGES_VOLUME:-jarvis-code-packages}")" ]]; then
+    echo "The package volume is in use. Stop the runner or choose another CODE_PACKAGES_VOLUME." >&2
+    exit 1
+  fi
+  src=local/.state/code-v1.29.6
+  if [[ ! -d "$src" ]]; then
+    mkdir -p local/.state
+    tmp=$(mktemp -d local/.state/code-source.XXXXXXXX)
+    curl -fsSL https://codeload.github.com/LibreChat-AI/code-interpreter/tar.gz/fba4ec6e1ab646456deb5921bb11befb9ceddd16 |
+      tar xzf - -C "$tmp" --strip-components 1
+    mv "$tmp" "$src"
+  fi
+  if [[ "$(uname -m)" == x86_64 ]]; then export CODE_MAC_PLATFORM=linux/amd64; fi
+  docker volume create "${CODE_PACKAGES_VOLUME:-jarvis-code-packages}" >/dev/null
+  docker compose -p jarvis-code-preparation -f compose.code-mac.yaml run --rm --build --no-deps code-prepare
+  exit 0
+fi
+default_mode=disabled
+if [[ "$(uname -s)" == Darwin ]]; then default_mode=nsjail; fi
+export JARVIS_CODE_EXECUTION_MODE="${JARVIS_CODE_EXECUTION_MODE-$default_mode}"
+native_code=false
+case "$JARVIS_CODE_EXECUTION_MODE" in
+  disabled|microvm) ;;
+  nsjail)
+    if [[ "$(uname -s)" == Darwin && -z "${CODE_NSJAIL_IMAGE:-}" ]]; then
+      native_code=true
+      export CODE_MAC_PLATFORM=linux/amd64
+      if [[ "$(uname -m)" == arm64 ]]; then export CODE_MAC_PLATFORM=linux/arm64; fi
+      export CODE_REDIS_PLATFORM="$CODE_MAC_PLATFORM"
+      export CODE_PACKAGES_TARGET=/pkgs
+      export CODE_NSJAIL_SECCOMP="${CODE_NSJAIL_SECCOMP:-$PWD/local/.state/code-v1.29.6/seccomp/nsjail.json}"
+    fi
+    if [[ "${CODE_NSJAIL_SECCOMP:-}" != /* || ! -s "$CODE_NSJAIL_SECCOMP" ]]; then
+      echo "Run local/start.sh --prepare-code on Mac or set CODE_NSJAIL_SECCOMP to the upstream profile path" >&2
+      exit 1
+    fi
+    docker volume inspect "${CODE_PACKAGES_VOLUME:-jarvis-code-packages}" >/dev/null || {
+      echo "Prepare the external NsJail package volume first. See local/README.md" >&2
+      exit 1
+    }
+    ;;
+  *) echo "JARVIS_CODE_EXECUTION_MODE accepts disabled, nsjail or microvm" >&2; exit 1 ;;
+esac
+# A targeted up cannot switch both clients and the entire interpreter together.
+if [[ "$#" -gt 0 ]]; then
+  current=$(docker ps -aq --filter label=com.docker.compose.project=jarvis --filter label=com.docker.compose.service=be)
+  if [[ -n "$current" ]]; then
+    previous=$(docker inspect --format '{{index .Config.Labels "jarvis.local.code-mode"}}' "$current")
+    if [[ "${previous:-disabled}" != "$JARVIS_CODE_EXECUTION_MODE" ]]; then
+      echo "Run local/start.sh without service arguments to switch execution modes" >&2
+      exit 1
+    fi
+  fi
+fi
 if ! [[ "${JARVIS_RECORD_RETENTION_DAYS:-90}" =~ ^0*[1-9][0-9]*$ ]]; then
   echo "Set JARVIS_RECORD_RETENTION_DAYS to a positive integer" >&2
   exit 1
@@ -46,24 +103,26 @@ if [[ ${#JARVIS_BROWSER_HOST} -gt 253 ]] || ! [[ "$JARVIS_BROWSER_HOST" =~ ^$lab
   exit 1
 fi
 printf 'JARVIS_BROWSER_HOST=%s\n' "$JARVIS_BROWSER_HOST" > local/.state/browser.env
-# Recreate nginx when its startup template changes.
-CHAT_SITE_TITLE=$(python3 - "${SITE_BRANDING_DIR:-fe/public/branding}" <<'PYTHON'
+SITE_NAME=$(python3 - "${SITE_BRANDING_DIR:-fe/public/branding}" <<'PYTHON'
 import json, sys
 from pathlib import Path
 site = json.loads((Path(sys.argv[1]) / 'site.json').read_text())
-for key in ('name', 'title'):
-    value = site.get(key)
-    if not isinstance(value, str) or not value.strip() or not value.isprintable():
-        raise SystemExit(f'Expected a nonblank single-line branding {key}')
-manifest = dict(name=site['name'], short_name=site['name'], start_url='/chat/',
+if not isinstance(site, dict) or set(site) != {'name'}:
+    raise SystemExit('site.json must contain only "name". Remove "title" and any other fields.')
+name = site['name']
+if not isinstance(name, str) or not name.strip() or not name.isprintable():
+    raise SystemExit('Expected a nonblank single-line branding name')
+name = name.strip()
+manifest = dict(name=name, short_name=name, start_url='/chat/',
                 scope='/chat/', display='standalone',
                 icons=[dict(src='/branding/favicon.svg', sizes='any', type='image/svg+xml')])
 Path('local/.state/chat.webmanifest').write_text(json.dumps(manifest))
-print('Chat | ' + site['title'].strip())
+print(name)
 PYTHON
 )
-export CHAT_SITE_TITLE
+export SITE_NAME
 chmod 644 local/.state/chat.webmanifest
+# Recreate nginx when its startup template changes.
 export JARVIS_GATEWAY_REVISION="$(shasum -a 256 local/default.conf | cut -d ' ' -f 1)"
 if [ ! -f local/.state/keys ]; then
   {
@@ -74,7 +133,7 @@ if [ ! -f local/.state/keys ]; then
     echo "CREDS_IV=$(openssl rand -hex 16)"
   } > local/.state/keys
 fi
-for k in LOCAL_RUSTFS_ROOT_SECRET LOCAL_RUSTFS_BE_SECRET MM_DEX_SECRET LOCAL_OIDC_SECRET CHAT_DEX_SECRET MOCK_READER_PASSWORD MOCK_USER_PASSWORD MOCK_DB_PASSWORD MOCK_LDAP_PASSWORD; do
+for k in LOCAL_CHAT_REDIS_SECRET LOCAL_MCP_REDIS_SECRET LOCAL_RUSTFS_ROOT_SECRET LOCAL_RUSTFS_BE_SECRET MM_DEX_SECRET LOCAL_OIDC_SECRET CHAT_DEX_SECRET MOCK_READER_PASSWORD MOCK_USER_PASSWORD MOCK_DB_PASSWORD MOCK_LDAP_PASSWORD; do
   if ! grep -q "^$k=" local/.state/keys; then
     echo "$k=$(openssl rand -hex 32)" >> local/.state/keys
   fi
@@ -106,7 +165,35 @@ fi
 sed -e "s|__JARVIS_MODEL__|$LIBRECHAT_MODEL|g" -e "s|__JARVIS_LITELLM_BASE__|$LITELLM_BASE_URL|g" local/librechat.yaml > local/.state/librechat.yaml
 chmod 644 local/.state/librechat.yaml
 files=(-f compose.yaml)
+if [[ "$JARVIS_CODE_EXECUTION_MODE" != disabled ]]; then
+  if [[ ! -f local/.state/code.keys ]]; then
+    node <<'NODE'
+const { generateKeyPairSync, randomBytes } = require('node:crypto');
+const fs = require('node:fs');
+const jwt = generateKeyPairSync('ed25519');
+const manifest = generateKeyPairSync('ed25519');
+const keys = {
+  JWT_PRIVATE: Buffer.from(jwt.privateKey.export({type:'pkcs8', format:'pem'})).toString('base64'),
+  JWT_PUBLIC: jwt.publicKey.export({type:'spki', format:'pem'}).replace(/\n/g, '\\n'),
+  MANIFEST_PRIVATE: manifest.privateKey.export({type:'pkcs8', format:'der'}).toString('base64'),
+  MANIFEST_PUBLIC: manifest.publicKey.export({type:'spki', format:'der'}).toString('base64'),
+};
+for (const field of ['REDIS', 'TOKEN', 'GRANT', 'STORAGE']) {
+  keys[field] = randomBytes(32).toString('hex');
+}
+const lines = Object.entries(keys).map(([name, value]) => `LOCAL_CODE_${name}=${value}\n`);
+fs.writeFileSync('local/.state/code.keys', lines.join(''), {mode:0o600, flag:'wx'});
+NODE
+  fi
+  sed '/^    capabilities:/s/]/, execute_code, programmatic_tools]/' local/.state/librechat.yaml > local/.state/librechat-code.yaml
+  chmod 644 local/.state/librechat-code.yaml
+  files+=(--env-file local/.state/code.keys -f compose.interpreter.yaml -f "compose.$JARVIS_CODE_EXECUTION_MODE.yaml")
+fi
 builds=(be fe jibre mcp)
+if [[ "$native_code" == true ]]; then
+  files+=(-f compose.code-mac.yaml)
+  builds+=(code-runner code-api code-worker code-files code-tools code-egress)
+fi
 # One selection drives both Compose profiles and the API catalog.
 if [[ -z "${CONNECTORS_ENABLED:-}" ]]; then
   CONNECTORS_ENABLED='["slack","jabber","mattermost","teams","telegram"]'
@@ -208,7 +295,21 @@ compose_local run --rm --no-deps -T mongo-init
 if [[ "$#" == 0 && "${#disabled[@]}" -gt 0 ]]; then
   compose_local --profile '*' stop "${disabled[@]}"
 fi
+# Compose leaves omitted overlay services running. Retire only this project's
+# interpreter containers and networks, preserving named volumes and key material.
+code_filters=(--filter label=com.docker.compose.project=jarvis --filter label=jarvis.local.interpreter=true)
+if [[ "$#" == 0 && "$JARVIS_CODE_EXECUTION_MODE" == disabled ]]; then
+  for id in $(docker ps -aq "${code_filters[@]}"); do
+    docker stop "$id"
+    docker rm "$id"
+  done
+fi
 compose_local up -d "$@"
+if [[ "$#" == 0 && "$JARVIS_CODE_EXECUTION_MODE" == disabled ]]; then
+  for id in $(docker network ls -q "${code_filters[@]}"); do
+    docker network rm "$id"
+  done
+fi
 if [[ "${MOCK_LDAP:-false}" == true && "$#" == 0 ]]; then
   if [[ "$bundled_oidc" == true ]]; then
     compose_local exec -T mock-ldap sh -eu < mock/ensure-service-user.sh

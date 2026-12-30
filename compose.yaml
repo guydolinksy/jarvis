@@ -15,6 +15,7 @@ x-backend: &backend
     - ./common/src:/app/common-src:ro
   restart: on-failure:5
   environment: &settings
+    SITE_NAME: "${SITE_NAME:?Run local/start.sh}"
     CONNECTORS_ENABLED: '${CONNECTORS_ENABLED:-[]}'
     JARVIS_RECORD_RETENTION_DAYS: "${JARVIS_RECORD_RETENTION_DAYS:-90}"
     MONGO_URL: mongodb://mongo:27017/jarvis?replicaSet=rs0
@@ -116,9 +117,24 @@ services:
       ES_JAVA_OPTS: -Xms512m -Xmx512m
     volumes: [elastic:/usr/share/elasticsearch/data]
   redis:
-    networks: [librechat_data]
+    networks: [librechat_data, mcp_redis]
     image: redis:7-alpine
     volumes: [redis:/data]
+    environment:
+      CHAT_PASSWORD: ${LOCAL_CHAT_REDIS_SECRET:?Run local/start.sh}
+      MCP_PASSWORD: ${LOCAL_MCP_REDIS_SECRET:?Run local/start.sh}
+    command:
+      - sh
+      - -ec
+      - |
+        umask 077
+        chat_hash=$$(printf '%s' "$$CHAT_PASSWORD" | sha256sum | cut -d' ' -f1)
+        mcp_hash=$$(printf '%s' "$$MCP_PASSWORD" | sha256sum | cut -d' ' -f1)
+        unset CHAT_PASSWORD MCP_PASSWORD
+        printf 'user default reset on #%s ~* &* +@all\n' "$$chat_hash" > /tmp/users.acl
+        printf 'user mcp reset on #%s ~::stream:{*}:job +hmget\n' "$$mcp_hash" >> /tmp/users.acl
+        chown redis:redis /tmp/users.acl
+        exec docker-entrypoint.sh redis-server --aclfile /tmp/users.acl
   jibre:
     build:
       context: ./jibre
@@ -175,12 +191,15 @@ services:
       - ./local/reload.py:/reload.py:ro
       - ./mcp:/source:ro
     restart: on-failure:5
-    networks: [mcp_chat, mcp_tools, mcp_db]
+    networks: [mcp_chat, mcp_tools, mcp_db, mcp_redis]
     depends_on:
+      redis: {condition: service_started}
       mongo-init: {condition: service_completed_successfully}
       be: {condition: service_started}
     environment:
       MONGO_URL: *jarvis_mongo
+      LIBRECHAT_MONGO_URL: *libre_mongo
+      LIBRECHAT_REDIS_URL: redis://mcp:${LOCAL_MCP_REDIS_SECRET:?Run local/start.sh}@redis:6379
       ORG_ID: *jarvis_org
       JARVIS_URL: http://be:8002
       LIBRECHAT_URL: *chat_url
@@ -230,10 +249,10 @@ services:
       mcp: {condition: service_started}
     environment:
       HOST: 0.0.0.0
-      APP_TITLE: "${CHAT_SITE_TITLE:-Chat | Management}"
+      APP_TITLE: "Chat | ${SITE_NAME:?Run local/start.sh}"
       CUSTOM_FOOTER: "Chat"
       MONGO_URI: *libre_mongo
-      REDIS_URI: redis://redis:6379
+      REDIS_URI: redis://:${LOCAL_CHAT_REDIS_SECRET:?Run local/start.sh}@redis:6379
       USE_REDIS: "true"
       USE_REDIS_STREAMS: "true"
       DOMAIN_CLIENT: http://${JARVIS_BROWSER_HOST:?Run local/start.sh}:8080/chat
@@ -410,6 +429,7 @@ networks:
   mcp_chat: {internal: true}
   mcp_tools: {internal: true}
   mcp_db: {internal: true}
+  mcp_redis: {internal: true}
   librechat_native: {internal: true}
   librechat_data: {internal: true}
   librechat_web: {}
