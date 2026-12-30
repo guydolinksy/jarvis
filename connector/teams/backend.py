@@ -73,7 +73,16 @@ def backend(config_id=None):
 def scoped(api, config):
     if config.get("config_id", api.headers[CONFIG_HEADER]) != api.headers[CONFIG_HEADER]:
         raise ValueError
-    return config
+    if "poll_interval_seconds" not in config:
+        error = "Teams configuration rejected: missing poll_interval_seconds."
+    elif (type(config["poll_interval_seconds"]) is not int
+          or not 1 <= config["poll_interval_seconds"] <= 120):
+        error = "Teams configuration rejected: poll_interval_seconds must be an integer from 1 to 120."
+    else:
+        return config
+    # Callers suppress provider exceptions, so report only this safe contract error here.
+    print(error, flush=True)
+    raise ValueError(error)
 
 
 async def settings(api):

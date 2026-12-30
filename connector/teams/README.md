@@ -19,10 +19,10 @@ No request or message selects executable code.
 | Workflow | Execution |
 | --- | --- |
 | [Directory](skills/directory/SKILL.md) | Verify account and roster evidence and publish bindings |
-| [Replies](skills/replies/SKILL.md) | Claim and report up to eight private jobs before inbound polling |
+| [Replies](skills/replies/SKILL.md) | Claim and report up to eight private jobs per reply batch |
 | [Continuity](skills/continuity/SKILL.md) | Check an existing DM without sending or advancing chat progress |
 | [Inbound](skills/inbound/SKILL.md) | Discover chats, forward verified events and checkpoint acknowledgments |
-| [Service](skills/service/SKILL.md) | Validate and submit direct service messages |
+| [Service](skills/service/SKILL.md) | Validate direct service messages and explicit assistant sends |
 | [Onboarding](skills/onboarding/SKILL.md) | Render ordered welcomes and return action binding IDs |
 
 The local protocol modules handle OAuth and token refresh (`auth.py`),
@@ -70,13 +70,34 @@ Removing the account stops both. Authorization and individual chat preferences s
 Some tenants use a distinct chat routing region or a sovereign cloud. Those
 deployments are outside the current routing model.
 
-## Personal sending
+Set the inbound chat polling interval separately for each account in Jarvis
+administration. Creating or replacing an account requires an explicit
+`poll_interval_seconds` integer from 1 to 120. Both the scoped settings and
+identity publication responses must include this field at the top level.
+If it is missing or invalid, the worker logs the configuration error and
+retries configuration retrieval without using a fallback polling interval.
+The worker measures the interval from the end of the
+previous scan and applies edits on configuration refresh without resetting
+the session or chat cursors. Private reply and verification jobs keep their
+own 15-second schedule. When both are due, replies run first.
 
-Only the backend should call `POST http://teams:8091/send`.
-The shared server accepts only `user_id`, `config_id`, `channel` and `text`
-in the JSON body. Valid requests return HTTP 501 with
-`{"error":"unsupported"}` because Teams has no verified personal session.
-The endpoint never signs in or sends through a configured service account.
+## Explicit MCP sends
+
+Only BE calls private `POST http://teams:8091/send`. The JSON body contains
+exactly `user_id`, `config_id`, `channel`, `text`, `at` and `as`. Use the
+verified Jarvis owner ID, exact configuration ID, existing native Teams chat
+ID and an ISO 8601 timestamp with UTC offset. Personal sending (`me`) returns
+501 `unsupported`.
+
+For `assistant`, BE authorizes the owner's DM or group. The worker rechecks
+the account, owner and live chat roster and reads that chat's history
+immediately before posting. A newer message from anyone, including Jarvis,
+returns 409 `stale`. Missing or incomplete evidence returns 424
+`freshness_unavailable`. This includes unsupported nested threads, timestamps
+without millisecond precision and history beyond the 50-page limit.
+A confirmed send returns 200 with `message_id`. A lost or invalid receipt
+returns 502 `uncertain`. Do not retry an uncertain write. The live read and
+post are separate Teams operations, so another message can arrive between them.
 
 ## Sign-in and failure handling
 
@@ -114,8 +135,9 @@ interactive sign-in does not stop the others.
 Workers use the routing revision from the scoped settings or identity response
 for operations. All other backend calls carry `X-Jarvis-Config-Id`, including chat discovery,
 inbound delivery and cursor updates. The native instance remains `teams`.
-The backend supplies the same header on every service-account send, including
-invitations. Missing, duplicate and unknown selections are rejected even when
+The backend supplies the same header on port 8000 for `/message` and
+`/onboarding`. Port 8091 uses the body field `config_id` instead.
+Missing, duplicate and unknown selections are rejected even when
 only one account is configured. The header is separate from the JSON body.
 
 ## Messaging

@@ -70,24 +70,29 @@ class Teams(Session):
             raise ValueError
         return message_id
 
-    async def history(self, channel, floor):
+    async def history_pages(self, channel, floor):
         initial = self.messages(channel)
         url = initial
         seen = set()
-        rows = {}
         while url:
             if url in seen or len(seen) >= 50 or url.partition("?")[0] != initial:
                 raise ValueError
             seen.add(url)
             opts = dict(params=dict(view="msnp24Equivalent|supportsMessageProperties",
                                     pageSize=200, startTime=floor)) if url == initial else {}
-            body = (await self.request(CHATS, url, **opts)).json()
+            response = await self.request(CHATS, url, **opts)
+            body = response.json()
+            yield response.status_code, body
+            url = body.get("_metadata", {}).get("backwardLink")
+
+    async def history(self, channel, floor):
+        rows = {}
+        async for _, body in self.history_pages(channel, floor):
             for item in body["messages"]:
                 key = str(item["id"])
                 if not MESSAGE.fullmatch(key) or item.get("conversationid", channel) != channel:
                     raise ValueError
                 rows.setdefault(int(key), item)
-            url = body.get("_metadata", {}).get("backwardLink")
             if not body["messages"] or min(rows) <= floor:
                 break
         return [rows[k] for k in sorted(rows)]

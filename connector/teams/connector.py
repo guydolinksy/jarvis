@@ -20,11 +20,13 @@ from skills.directory.scripts.directory import identity, publish
 from skills.inbound.scripts.inbound import receive, reply_walk_in
 from skills.onboarding.scripts.onboarding import invite
 from skills.replies.scripts.replies import drain_replies
+from skills.service.scripts.assistant import send_assistant
 from skills.service.scripts.service import Unconfirmed, message
 from web import CHAT, Teams
 
 logging.disable(logging.CRITICAL)
 workers = {}
+REPLY_INTERVAL_SECONDS = 15
 
 
 def opt_in_channels():
@@ -97,6 +99,9 @@ async def supervise():
 
 
 async def poll(worker, api, web, account):
+    clock = asyncio.get_running_loop().time
+    last_receive = None
+    next_replies = 0
     while True:
         try:
             config = await settings(api)
@@ -105,15 +110,23 @@ async def poll(worker, api, web, account):
             async with worker.send_lock:
                 config, verified = await publish(api, web, config)
                 worker.active = (api, web, account)
-            await drain_replies(worker, worker.active, config, verified)
-            reply = partial(reply_walk_in, worker, worker.active)
-            await receive(api, web, config, verified, reply, OPT_IN_CHANNELS)
+            if clock() >= next_replies:
+                await drain_replies(worker, worker.active, config, verified)
+                next_replies = clock() + REPLY_INTERVAL_SECONDS
+            # Recompute from the last completed scan so edits apply on refresh.
+            interval = config["poll_interval_seconds"]
+            if last_receive is None or clock() >= last_receive + interval:
+                reply = partial(reply_walk_in, worker, worker.active)
+                await receive(api, web, config, verified, reply, OPT_IN_CHANNELS)
+                last_receive = clock()
+            wake = min(next_replies, last_receive + interval)
+            await asyncio.sleep(max(0, wake - clock()))
         except InteractionRequired:
             raise
         except Exception:
             worker.active = None
             print("Teams polling paused. Refreshing configuration.", flush=True)
-        await asyncio.sleep(15)
+            await asyncio.sleep(15)
 
 
 async def session_loop(worker, api, account):
@@ -180,12 +193,28 @@ async def service_send(request: Request):
     return JSONResponse({"status": "success"})
 
 
+async def dispatch(payload):
+    worker = workers.get(payload["config_id"])
+    if worker is None or worker.active is None:
+        return 424, {"error": "freshness_unavailable"}
+    return await send_assistant(worker, worker.active, payload)
+
+
+def service_handler(loop, payload):
+    # Only the listener thread waits. All session access stays on the host loop.
+    return asyncio.run_coroutine_threadsafe(dispatch(payload), loop).result()
+
+
 @asynccontextmanager
 async def lifespan(app):
+    listener = start_personal_server(
+        "teams", service_handler=partial(service_handler, asyncio.get_running_loop()))
     supervisor = asyncio.create_task(supervise())
     try:
         yield
     finally:
+        await asyncio.to_thread(listener.shutdown)
+        listener.server_close()
         supervisor.cancel()
         await asyncio.gather(supervisor, return_exceptions=True)
 
@@ -197,10 +226,4 @@ app = Router(routes=[
 
 
 if __name__ == "__main__":
-    # Teams sessions belong to service accounts, so leave personal sends unsupported.
-    personal = start_personal_server("teams")
-    try:
-        uvicorn.run(app, host="0.0.0.0", port=8000, access_log=False, ws="none")
-    finally:
-        personal.shutdown()
-        personal.server_close()
+    uvicorn.run(app, host="0.0.0.0", port=8000, access_log=False, ws="none")
