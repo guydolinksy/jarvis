@@ -14,7 +14,9 @@ from .identity import directory_email
 
 def can_send(uid, platform):
     if platform not in cfg.connectors_enabled or not sender_ready(platform):
-        return False
+        from .graph_accounts import sending_sites
+        if platform != 'email' or not next(sending_sites(), None):
+            return False
     sso = issuer_settings()
     if not db.users.find_one({'_id': uid, 'org_id': cfg.org_id}, {'_id': 1}):
         return False
@@ -36,8 +38,6 @@ def send(uid, platform, args):
 
 
 def submit(platform, args, config_id):
-    if platform not in cfg.connectors_enabled or not sender_ready(platform):
-        raise HTTPException(503, 'Connector sender unavailable')
     if (not isinstance(args, dict) or set(args) not in ({'recipient', 'text'}, {'recipient', 'text', 'thread'})
             or (platform != 'jabber' and 'thread' in args)
             or not isinstance(args.get('thread', ''), str)
@@ -49,6 +49,15 @@ def submit(platform, args, config_id):
     if platform == 'jabber' and (len(recipient) > 512 or not re.fullmatch(PATTERNS['jabber'], recipient)
                                  or not jabber_domain(recipient.split('@')[1])):
         raise HTTPException(422, 'Expected a bare Jabber JID')
+    if platform == 'email':
+        from .graph_accounts import admin_message, sending_sites, site
+        if config_id and site(config_id):
+            return admin_message(config_id, recipient, args['text'])
+        if config_id is None:
+            if next(sending_sites(), None):
+                raise HTTPException(409, 'Specify config_id when a Microsoft Graph sender is available.')
+    if platform not in cfg.connectors_enabled or not sender_ready(platform):
+        raise HTTPException(503, 'Connector sender unavailable')
     matches = list(senders(platform, config_id))
     if not matches:
         raise HTTPException(403, 'Configuration unavailable')

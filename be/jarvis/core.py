@@ -22,16 +22,6 @@ class Producer(BaseModel):
     sources: list[str]
 
 
-class Graph(BaseModel):
-    source_id: str
-    tenant: str = Field(pattern=r'^[a-zA-Z0-9.-]+$')
-    client_id: str
-    client_secret: SecretStr
-    refresh_token: SecretStr
-    user_id: str
-    interval_seconds: int = Field(default=300, ge=30)
-
-
 class Machine(BaseModel):
     client_id: str
     client_secret: SecretStr
@@ -81,6 +71,7 @@ class Settings(BaseSettings):
     elastic_username: str | None = None
     elastic_password: SecretStr | None = None
     elastic_api_key: SecretStr | None = None
+    site_name: str = 'Assistant'
     public_url: str
     oidc_issuer: str | None = None
     oidc_ca_file: str | None = None
@@ -90,7 +81,6 @@ class Settings(BaseSettings):
     org_id: str = 'default'
     jarvis_record_retention_days: int = Field(default=90, gt=0)
     producers: list[Producer] = []
-    graph_sources: list[Graph] = []
     librechat_url: str | None = None
     connectors_enabled: list[Literal['slack', 'jabber', 'mattermost', 'teams', 'telegram', 'email']] = Field(default_factory=list)
     connector_credential_keys: dict[str, SecretStr] = {}
@@ -107,11 +97,20 @@ class Settings(BaseSettings):
     librechat_mongo_url: SecretStr | None = None
     librechat_endpoint: str | None = None
     librechat_model: str | None = None
+    jarvis_code_execution_mode: Literal['disabled', 'nsjail', 'microvm'] = 'disabled'
     skill_clients: dict[str, Machine] = {}
     litellm_url: str | None = None
     litellm_master_key: SecretStr | None = None
     missing_key_message: str = 'Add your personal LiteLLM key in Settings, then retry.'
     otel_exporter_otlp_endpoint: str | None = None
+
+    @field_validator('site_name')
+    @classmethod
+    def validate_site_name(cls, value):
+        name = value.strip()
+        if not name or not value.isprintable() or len('Re: Welcome to ' + name) > 998:
+            raise ValueError('Expected a printable site name suitable for email subjects')
+        return name
 
     @field_validator('personal_send_urls')
     @classmethod

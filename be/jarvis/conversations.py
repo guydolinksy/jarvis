@@ -4,7 +4,7 @@ import re
 
 from . import mattermost
 from .core import cfg, db, decrypt, digest
-from .mining import grants, identity
+from .mining import grants, identity, slack_binding
 
 PLATFORMS = {'slack', 'mattermost', 'jabber'}
 MAX_QUERY = 256
@@ -25,10 +25,12 @@ def sources(uid):
         result[f'mining:jabber:{uid}'] = ('jabber', {})
     for platform in allowed - {'jabber'}:
         binding = db.mining.find_one({'_id': identity(uid, platform), 'org': cfg.org_id, 'uid': uid,
-                                      'platform': platform}, {'config': 1, 'config_id': 1})
+                                      'platform': platform}, {'config': 1, 'config_id': 1, 'continuous': 1})
         if not binding:
             continue
         config = decrypt(binding['config'])
+        if platform == 'slack':
+            slack_binding(binding, config)
         if platform == 'mattermost' and (binding.get('config_id') != config.get('config_id')
                                          or not mattermost.current_site(config)):
             continue

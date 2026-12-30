@@ -1,17 +1,33 @@
 ---
 name: graph-inbox
-description: Synchronize one authorized delegated Outlook Inbox delta page.
+description: Synchronize a delegated Microsoft Graph Inbox and submit authorized mail.
 ---
 
-The scraper calls scripts/sync.py once per configured source per pass. Acquire
-a three-minute lease only for a due source matching tenant, client and user.
-Require the organization owner profile. Pass only OAuth inputs to the exchange
-and the resulting bearer to Graph. Persist rotated refresh tokens immediately
-under the lease. Keep continuation links encrypted between passes.
+Run scripts/sync.py under one mailbox lease. Read the encrypted app and grant
+for this organization and configuration. Recheck the Microsoft account and
+mailbox after every refresh. Persist rotated refresh tokens immediately.
+Check the current personal owner before import. Keep service originals in
+their isolated service scope with the same storage expiry as personal imports.
 
-Use immutable item IDs and source order. Translate removed items to deletes
-and scope new content to the bound user. Extend the lease before publication.
-Block permanent validation or authorization failures. Defer transient errors
-without advancing the checkpoint. Save the continuation only after all records
-are accepted or duplicates. Continue immediately for another page or wait the
-configured interval after the terminal delta.
+Read Inbox deltas with immutable IDs. Include the subject and available body
+and flag preview fallback and truncation. Apply removals. Commit the encrypted
+provider continuation only after every record is accepted or duplicated.
+Require sync_interval_seconds on the selected service. Wait that interval after the terminal delta. On a lost delta token, retire the
+old generation and rebuild from Inbox. Block permanent permission errors.
+
+Use scripts/delivery.py for one delegated send. Service contacts require a
+current verified destination. Personal sends require the exact owner's
+separate Allow send permission. Recheck the lease, account and permission
+before submission. Do not repeat an uncertain send.
+
+Use scripts/service.py only for service Inbox turns and explicit freshness
+checks. Persist the first observation time before the initial service delta.
+Require Exchange Online receiving evidence, composite authentication and
+exact-domain DMARC pass, one verified sender and one direct service recipient.
+Use the shared private email receipt path. Recheck the immutable source,
+mailbox and recipient before replying through Graph. Skip unsupported or
+ambiguous mail. Personal deltas never initiate turns.
+
+For send_message recheck both Inbox and Sent Items across all peer threads
+and pages before submission. Refuse incomplete or unstable reads, timestamps
+with ambiguous ordering and any newer message. No sender fallback.

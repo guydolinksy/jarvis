@@ -12,6 +12,12 @@ IDs private.
 
 Require the active lease, unexpired deadline and current binding for every
 heartbeat, finish and page. Renew for five minutes. On continuous success,
-schedule a new job in five minutes. Requeue retryable failures with bounded
+schedule a new job after the selected site’s sync interval. Requeue retryable failures with bounded
 backoff for fewer than ten attempts. Other failures stop the job. Never apply
 this recovery policy to outgoing messages.
+
+Personal Slack grants start immediately. Require the same explicit
+configuration ID on the grant and in its encrypted settings. Verify the
+workspace against that exact service and return the ID in config.config_id.
+Reject missing or incompatible bindings before releasing credentials.
+Every recurring grant uses its service's required sync_interval_seconds.

@@ -21,11 +21,12 @@ from jarvis_common.mongo import ChannelInbox, ChannelRoute, ChannelService, DMCh
 
 from .core import HOST_LABEL, cfg, db, decrypt, digest, encrypt, events, mongo, now
 from .skills.mattermost_access.scripts import accounts as mattermost_accounts
+from .skills.email_delivery.scripts import inbox as service_mail
 from .skills.service_grants.scripts import service as grants
 from .auth import admin
 from .enrollment import active_account, activity
 from .identity import bound, chat_account, chat_bound, owner_address, policy_namespace, directory, reserve
-from . import (continuity, invitations, invited, libre, mattermost, primary, teams, telegram,
+from . import (continuity, intervals, invitations, invited, libre, mattermost, primary, teams, telegram,
                telegram_buttons, onboarding_actions, walkin)
 from .turn_response import (TurnFailed, apparent_error, assistant_text, error_category, failed,
                             safe_error, submit as submit_turn)
@@ -105,6 +106,34 @@ def conversation_history(chat, selector, item, session):
     return [message for message in messages if not orphan_error(message)]
 
 
+def turn_evidence(item, payload, route, mid):
+    from .contact import verified_dm
+
+    uid, owner = route['uid'], route['owner']
+    evidence = dict(turn_uid=uid, turn_owner=owner, turn_message_id=mid, turn_verified_dm=False)
+    if ('event' in item or item.get('interactive') is not True
+            or item['platform'] not in intervals.CHAT or not payload.get('channel_id')):
+        return evidence
+    selected = db.users.find_one({'_id': uid, 'org_id': cfg.org_id, 'primary_connection': item['config_id']},
+                                 {'primary_version': 1, 'primary_peer': 1})
+    if not selected or not selected.get('primary_version'):
+        return evidence
+    peer = payload['sender']
+    if selected.get('primary_peer') and decrypt(selected['primary_peer']) != peer:
+        return evidence
+    row = delivery_row(item)
+    account, email = active_account(uid)
+    if not row or not account or account['owner'] != owner:
+        return evidence
+    policy = decrypt(row['policy'])
+    if (policy['config_id'] == item['config_id'] and policy['platform'] == item['platform']
+            and peer != policy['account'] and peer in mapped(row, {uid: email})
+            and verified_dm(uid, owner, email, row, policy, peer, payload['channel_id'], None)):
+        evidence.update(turn_verified_dm=True, turn_sender_hash=digest(peer), turn_activation=row['since'],
+                        turn_primary_version=selected['primary_version'])
+    return evidence
+
+
 def dispatch_turn(chat, item, payload, route, lease):
     text = payload['text']
     if 'event' in item and not item.get('interactive'):
@@ -112,7 +141,7 @@ def dispatch_turn(chat, item, payload, route, lease):
     owner = route['owner']
     # cid orders the durable queue. Resolve its current native destination
     # only at the head, so concurrent intake never splits a queue on deletion.
-    email_action = item['platform'] == 'email'
+    email_action = item['platform'] == 'email' and 'sender' not in payload
     if email_action:
         mappings = db.onboarding
         binding = {'_id': route['uid'], 'org': cfg.org_id, 'uid': route['uid'],
@@ -308,6 +337,8 @@ def dispatch_turn(chat, item, payload, route, lease):
     # Recheck the current grant after the network round trip.
     if email_action:
         current = onboarding_actions.email_target(item, payload)
+    elif item['platform'] in ('email', 'graph'):
+        current = service_mail.target(item, payload)
     elif 'event' in item:
         row = delivery_row(item)
         current = invited.target(item, row, eligible)
@@ -343,7 +374,8 @@ def dispatch_turn(chat, item, payload, route, lease):
     # Commit intent before the single POST. A later lease can only reconcile.
     saved = db.channel_inbox.with_options(write_concern=WriteConcern('majority')).update_one(
         {**lease, 'pending': True, 'due': {'$gt': now()}, 'turn_parent': {'$exists': False}},
-        {'$set': {'turn_parent': parent, 'native_cid': cid, 'response_id': response_id, 'submitted_at': now(),
+        {'$set': {**turn_evidence(item, payload, current, mid),
+                  'turn_parent': parent, 'native_cid': cid, 'response_id': response_id, 'submitted_at': now(),
                   'trigger_prefix_hash': digest(prefix),
                   'turn_hash': digest(owner, email, cid, mid, response_id, parent, text)}})
     if not saved.matched_count:
@@ -371,8 +403,10 @@ def connector_name(row):
     return row.get('name') or PLATFORM_NAMES[row['platform']]
 
 
-class Rename(Strict):
-    name: ConnectorName
+class ServicePatch(Strict):
+    name: ConnectorName | None = None
+    poll_interval_seconds: int | None = Field(default=None, ge=1, le=120)
+    sync_interval_seconds: int | None = Field(default=None, ge=1, le=86400)
 
 
 class AccountSettings(Strict):
@@ -387,6 +421,7 @@ class AccountSettings(Strict):
 
 
 class Cisco(AccountSettings):
+    poll_interval_seconds: int = Field(ge=1, le=120)
     jid: str = Field(max_length=512)
     host: str = Field(pattern=r'^[a-zA-Z0-9.-]{1,253}$')
     search_jid: str = Field(default='', max_length=253)
@@ -404,22 +439,31 @@ class SlackIdentity(Strict):
 
 
 class Slack(AccountSettings, SlackIdentity):
+    poll_interval_seconds: int = Field(ge=1, le=120)
+    sync_interval_seconds: int = Field(ge=1, le=86400)
     app_token: SecretStr | None = Field(default=None, max_length=8192)
     token: SecretStr | None = Field(default=None, max_length=8192)
 
 
-class Mattermost(AccountSettings):
+class MattermostLogin(Strict):
     base_url: str = Field(min_length=1, max_length=2048)
     token: SecretStr = Field(min_length=1, max_length=8192)
 
 
+class Mattermost(AccountSettings, MattermostLogin):
+    poll_interval_seconds: int = Field(ge=1, le=120)
+    sync_interval_seconds: int = Field(ge=1, le=86400)
+
+
 class Teams(AccountSettings):
+    poll_interval_seconds: int = Field(ge=1, le=120)
     region: Literal['emea', 'amer', 'apac'] = 'emea'
     username: str = Field(min_length=1, max_length=254)
     password: SecretStr | None = Field(default=None, min_length=1, max_length=8192)
 
 
 class Telegram(AccountSettings):
+    poll_interval_seconds: int = Field(ge=1, le=20)
     bot_token: SecretStr | None = Field(default=None, min_length=1, max_length=300)
 
 
@@ -429,8 +473,7 @@ PATTERNS = {'teams': teams.MEMBER, 'jabber': r'[a-z0-9._+-]+@[a-z0-9.-]+', 'slac
 
 
 def service_key(platform, config_id):
-    if not re.fullmatch('[0-9a-f]{32}', config_id):
-        raise HTTPException(404, 'Unknown connector configuration')
+    intervals.config_id(platform, config_id, 422)
     return {'_id': config_id, 'org': cfg.org_id, 'platform': platform}
 
 
@@ -501,7 +544,7 @@ def senders(platform, config_id=None):
 
 @router.get('/settings/connectors')
 def connector_catalog(user=Depends(admin)):
-    return {'enabled': list(dict.fromkeys(cfg.connectors_enabled))}
+    return {'enabled': list(dict.fromkeys([*cfg.connectors_enabled, 'graph']))}
 
 
 @router.post('/settings/slack/verify')
@@ -531,7 +574,7 @@ async def verify_slack(data: SlackToken, user=Depends(admin)) -> SlackIdentity:
 
 
 @router.post('/settings/mattermost/verify')
-def verify_mattermost(data: Mattermost, user=Depends(admin)):
+def verify_mattermost(data: MattermostLogin, user=Depends(admin)):
     require_deployed('mattermost')
     return mattermost_accounts.verify(data.base_url, data.token)[1]
 
@@ -550,7 +593,7 @@ def public_settings(platform, row):
             fields.setdefault('search_jid', '')
         if platform == 'teams':
             fields.setdefault('region', 'emea')
-    return dict(fields, config_id=row['_id'], name=connector_name(row), configured=True)
+    return dict(fields, config_id=row['_id'], name=connector_name(row), configured=True, **intervals.settings(platform, row))
 
 
 @router.get('/settings/{platform}')
@@ -576,25 +619,34 @@ def save(platform: Platform, config_id: str, data: ServiceSettings, user=Depends
 
 
 @router.patch('/settings/{platform}/{config_id}', status_code=204)
-def rename(platform: Platform, config_id: str, data: Rename, user=Depends(admin)):
+def patch_settings(platform: Platform, config_id: str, data: ServicePatch, user=Depends(admin)):
     require_deployed(platform)
-    result = db.channel_services.update_one(service_key(platform, config_id), {'$set': {'name': data.name}})
-    if not result.matched_count:
-        raise HTTPException(404, 'Unknown connector configuration')
+    change = data.model_dump(exclude_unset=True)
+    if not change or ('name' in change and change['name'] is None):
+        raise HTTPException(422, 'Supply a connector name or interval.')
+    intervals.validate(platform, change, partial=True, code=422)
+    key = service_key(platform, config_id)
+    with mongo.start_session() as session, session.start_transaction():
+        entry = db.channel_services.find_one(key, session=session)
+        if not entry:
+            raise HTTPException(404, 'Unknown connector configuration')
+        intervals.settings(platform, {**entry, **change})
+        db.channel_services.update_one(key, {'$set': change}, session=session)
 
 
 def store_settings(platform, config_id, data, *, create):
     require_deployed(platform)
     if not isinstance(data, MODELS[platform]):
         raise HTTPException(422, 'Wrong service configuration')
-    values = data.model_dump(exclude={'token', 'app_token', 'bot_token', 'password', 'name'})
+    values = data.model_dump(exclude=intervals.FIELDS | {'token', 'app_token', 'bot_token', 'password', 'name'})
     key = service_key(platform, config_id)
     if platform == 'telegram':
         if data.bot_token is None:
             if create:
                 raise HTTPException(422, 'Supply a Telegram bot token')
-            if data.name:
-                rename(platform, config_id, Rename(name=data.name))
+            change = data.model_dump(exclude_unset=True, exclude={'bot_token'})
+            if change:
+                patch_settings(platform, config_id, ServicePatch(**change))
             elif not db.channel_services.find_one(key, {'_id': 1}):
                 raise HTTPException(404, 'Unknown connector configuration')
             return
@@ -655,23 +707,23 @@ def store_settings(platform, config_id, data, *, create):
                 raise HTTPException(422, 'Supply a dedicated service credential')
             values[credential] = secret.get_secret_value() if secret else old[credential]
         name = data.name or (connector_name(existing) if existing else PLATFORM_NAMES[platform])
+        timing = intervals.validate(platform, data.model_dump(include=intervals.FIELDS), code=422)
         if existing:
             # PUT changes only configuration. Neither the prior route nor
             # outstanding delivery evidence can authorize the edited service.
             if all(old.get(k) == value for k, value in values.items()):
-                if existing.get('name') != name:
-                    db.channel_services.update_one(key, {'$set': {'name': name}}, session=session)
+                db.channel_services.update_one(key, {'$set': dict(name=name, **timing)}, session=session)
                 return
             pending = dict(values, pending_edit=True)
             if platform == 'jabber':
                 pending['previous_search'] = old.get('previous_search', old.get('search_jid', ''))
-            change = {'name': name, 'settings': encrypt(pending)}
+            change = dict(name=name, settings=encrypt(pending), **timing)
             if not unresolved:
                 change['identity'] = digest(cfg.org_id, platform, instance, account)
             grants.revoke_credential(existing, session)
             db.channel_services.update_one(key, {'$set': change, '$unset': {'credential_id': ''}}, session=session)
             return
-        apply_service(key, values, name, None, session)
+        apply_service(key, values, name, None, session, timing)
 
     try:
         with mongo.start_session() as session:
@@ -680,7 +732,7 @@ def store_settings(platform, config_id, data, *, create):
         raise HTTPException(409, 'This server and service account are already configured') from None
 
 
-def apply_service(key, values, name, existing, session):
+def apply_service(key, values, name, existing, session, timing=None):
     platform, config_id = key['platform'], key['_id']
     instance, account = scope(platform, values)
     route = db.channel_routes.find_one(key, session=session)
@@ -698,7 +750,7 @@ def apply_service(key, values, name, existing, session):
         raise HTTPException(403, 'Configuration unavailable')
     native = mattermost.public_site(instance) if platform == 'mattermost' else instance
     entry = ChannelService(**key, name=name, identity=digest(cfg.org_id, platform, native, account),
-                           settings=encrypt(values))
+                           settings=encrypt(values), **(timing or intervals.settings(platform, existing)))
     if existing:
         grants.revoke_credential(existing, session)
         db.channel_services.replace_one({**key, 'settings': existing['settings']}, entry, session=session)
@@ -836,9 +888,10 @@ def configs(platform=Depends(deployed_platform)):
     def read(session):
         result = []
         for entry in db.channel_services.find({'org': cfg.org_id, 'platform': platform},
-                                              {'settings': 1}, session=session):
+                                              session=session):
+            intervals.settings(platform, entry)
             if platform == 'slack' and not slack_credentials(decrypt(entry['settings'])):
-                continue
+                raise intervals.ContractError('Slack requires both bot and app credentials.')
             result.append(dict(config_id=entry['_id'], revision=hashlib.sha256(entry['settings']).hexdigest()))
         return {'configs': sorted(result, key=lambda item: item['config_id'])}
     with mongo.start_session() as session:
@@ -852,6 +905,7 @@ def service(request: Request, platform=Depends(deployed_platform),
     entry = db.channel_services.find_one(service_key(platform, config_id))
     if not entry:
         raise HTTPException(403, 'Configuration unavailable')
+    intervals.settings(platform, entry)
     settings = decrypt(entry['settings'])
     if settings.get('pending_edit'):
         if request.scope['endpoint'] not in (internal, confirm_mattermost_account):
@@ -890,12 +944,15 @@ def configuration(platform, config_id, update=None):
     def read(session):
         key = service_key(platform, config_id)
         entry = db.channel_services.find_one(key, session=session)
-        settings = decrypt(entry['settings']) if entry else {}
+        if not entry:
+            raise HTTPException(403, 'Configuration unavailable')
+        settings = decrypt(entry['settings'])
+        poll = intervals.settings(platform, entry)['poll_interval_seconds']
         if settings.get('pending_edit'):
             if update is not None:
                 raise HTTPException(409, 'Refresh service configuration')
             if platform == 'mattermost':
-                return dict(account_pending=True, revision=hashlib.sha256(entry['settings']).hexdigest(),
+                return dict(account_pending=True, poll_interval_seconds=poll, revision=hashlib.sha256(entry['settings']).hexdigest(),
                             instance=settings['base_url'], base_url=settings['base_url'],
                             **grants.issue(entry, settings, session))
             entry = apply_service(key, settings, connector_name(entry), entry, session)
@@ -911,7 +968,7 @@ def configuration(platform, config_id, update=None):
         if platform == 'telegram':
             if update is not None:
                 raise HTTPException(403, 'Telegram requires personal linking')
-            return dict(instance=telegram.INSTANCE, bot_id=policy['account'], revision=row['revision'],
+            return dict(instance=telegram.INSTANCE, poll_interval_seconds=poll, bot_id=policy['account'], revision=row['revision'],
                         **grants.issue(entry, settings, session),
                         receive_since=read_start(row, session),
                         cursor=decrypt(row['cursor']) if row.get('cursor') else None)
@@ -954,7 +1011,7 @@ def configuration(platform, config_id, update=None):
         start = read_start(row, session)
         refs = grants.issue(entry, settings, session)
         # Allowlist public settings so future secret fields cannot cross HTTP.
-        fields = set(MODELS[platform].model_fields) - {'password', 'token', 'app_token', 'name'}
+        fields = set(MODELS[platform].model_fields) - intervals.FIELDS - {'password', 'token', 'app_token', 'name'}
         if platform == 'mattermost':
             fields.update(('base_url', 'user_id'))
         settings = {k: v for k, v in settings.items() if k in fields}
@@ -977,7 +1034,7 @@ def configuration(platform, config_id, update=None):
         cutoffs = {peer: walkin.direct_since(row['since'], match, attempts.get(match['uid']),
                                             starts.get(match['uid']))
                    for peer, match in verified.items()}
-        return dict(settings, revision=row['revision'], allowed_senders=list(verified),
+        return dict(settings, poll_interval_seconds=poll, revision=row['revision'], allowed_senders=list(verified),
                     receive_since=start if platform == 'jabber' and start else row['since'],
                     sender_since=cutoffs,
                     cursor=decrypt(row['cursor']) if row.get('cursor') else None)
@@ -1445,7 +1502,7 @@ def deliver(chat):
             del _inflight[key]
             if error := future.exception():
                 logger.error('Channel delivery exception=%s', type(error).__name__)
-    pending = {'org': cfg.org_id, 'config_id': {'$exists': True}, 'pending': True, 'platform': {'$in': [*cfg.connectors_enabled, 'alfred']}}
+    pending = {'org': cfg.org_id, 'config_id': {'$exists': True}, 'pending': True, 'platform': {'$in': [*cfg.connectors_enabled, 'alfred', 'graph']}}
     heads = db.channel_inbox.aggregate([
         {'$match': pending}, {'$sort': {'cid': 1, 'sequence': 1}},
         {'$group': {'_id': '$cid',
@@ -1485,16 +1542,20 @@ def deliver_head(chat, pending, head):
             invited.finish(item, selector, outcome)
             return
         payload = decrypt(item['payload'])
-        if item['platform'] == 'email':
-            route = onboarding_actions.email_target(item, payload)
+        if item['platform'] in ('email', 'graph'):
+            route = (service_mail.target(item, payload) if 'sender' in payload
+                     else onboarding_actions.email_target(item, payload))
         else:
             route = delivery_target(item, payload['sender'])
         if route:
             answer = dispatch_turn(chat, item, payload, route, selector)
-            if item['platform'] != 'email':
+            if 'sender' in payload:
                 db.dm_channels.update_one({'_id': item['channel'], 'cid': item['cid'],
                                            'epoch': item['epoch'], 'native_cid': item.get('native_cid')},
                                           {'$set': {'awaiting_first': False, 'native_empty': False}})
+            if item['platform'] in ('email', 'graph'):
+                service_mail.finish(item, payload, route, answer, selector)
+                return
         outcome = {'delivered': now()} if route else {'revoked': True}
         outcome.update(reply_fields(item, payload, route, answer))
         db.channel_inbox.update_one(selector, {
@@ -1697,8 +1758,8 @@ def delivery_result(job_id: str, data: DeliveryResult, platform: Platform, confi
 
 def reply_fields(item, payload, route, text):
     # Group responses have no public destination, including the sender’s own.
-    # Alfred and confirmed email actions stay in the owner's native conversation.
-    if item['platform'] in ('alfred', 'email') or not route or not payload or not text:
+    # Mail completion uses its own transactional outbox.
+    if item['platform'] in ('alfred', 'email', 'graph') or not route or not payload or not text:
         return {}
     if 'event' in item:
         return primary.stage(item, route, text)

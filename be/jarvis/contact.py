@@ -14,8 +14,10 @@ from .identity import bound, policy_namespace
 class Contact(BaseModel):
     model_config = ConfigDict(strict=True, extra='forbid', str_strip_whitespace=True)
     text: str = Field(min_length=1, max_length=4000)
-    connector: str = Field(default='', max_length=64, description='Exact configuration ID or unique platform.')
-    channel: str = Field(default='', max_length=512, description='Verified private DM ID for this owner.')
+    connector: str = Field(default='', max_length=64, description=(
+        'Exact configuration ID or unique platform. Use email for the sole service mailbox '
+        'or graph for Microsoft Graph, or an exact mailbox configuration ID.'))
+    channel: str = Field(default='', max_length=512, description='Verified private DM ID. Omit for email.')
 
 
 def authorized(uid, body, session):
@@ -68,6 +70,23 @@ def explicit(uid, body, email, connector, channel, session):
     return dict(id=uuid4().hex, config_id=key, activation=activation, state='queued')
 
 
+def email_service(connector, session):
+    from . import graph_accounts, mail
+
+    if connector == 'graph':
+        sites = list(db.channel_services.find(graph_accounts.SITES, session=session).limit(2))
+        if len(sites) != 1:
+            raise HTTPException(409, 'Select one Microsoft Graph configuration ID.')
+        return sites[0]
+    if connector == 'email':
+        rows = list(mail.sites(session).limit(2))
+        if len(rows) != 1:
+            raise HTTPException(409, 'Select one configured email service by configuration ID.')
+        return rows[0]
+    return db.channel_services.find_one({'org': cfg.org_id, 'platform': {'$in': ['email', 'graph']},
+                                         '_id': connector}, session=session)
+
+
 def send(uid, owner, proof, args):
     try:
         request = Contact.model_validate(args)
@@ -84,6 +103,21 @@ def send(uid, owner, proof, args):
             projection={'contact_sequence': 1}, return_document=ReturnDocument.AFTER, session=session)
         if not user:
             raise HTTPException(403, 'Owner unavailable')
+        service = email_service(request.connector, session) if request.connector else None
+        if service:
+            from . import mail
+
+            if 'channel' in request.model_fields_set:
+                raise HTTPException(422, 'Omit channel for email contact.')
+            if service['platform'] == 'graph' and access.email:
+                from .graph_accounts import queue_message
+                return queue_message(service, uid, mail.mailbox(access.email), request.text, session,
+                                     dict(owner=owner, proof=proof))
+            if 'email' not in cfg.connectors_enabled or not access.email:
+                raise HTTPException(403, 'Owner email delivery unavailable.')
+            job = mail.queue_contact(service, uid, mail.mailbox(access.email), request.text, session,
+                                     authorization=dict(owner=owner, proof=proof))
+            return {'status': 'queued', 'id': job}
         item = dict(_id=receipt, org=cfg.org_id, private_uid=uid, private_ready=now(),
                     contact_sequence=user['contact_sequence'], pending=False)
         if request.connector or request.channel:

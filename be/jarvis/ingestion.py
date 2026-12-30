@@ -6,7 +6,7 @@ from typing import Literal
 
 from fastapi import HTTPException
 from pydantic import BaseModel, ConfigDict, Field, model_validator
-from .core import cfg, count, db, digest, events
+from .core import cfg, count, db, digest, events, now
 
 
 class Access(BaseModel):
@@ -45,23 +45,26 @@ def persist_record(record, *, graph_binding=None, graph_lease=None):
     if record.source_id.startswith(('mining:', 'alfred:')):
         raise HTTPException(403, 'Reserved source')
     from .imports import write, resources
-    if graph_binding is None and any(g.source_id == record.source_id for g in cfg.graph_sources):
+    if graph_binding is None and record.source_id.startswith('graph:'):
         raise HTTPException(403, 'Reserved Graph source')
     body = record.model_dump()
     if graph_binding:
         body['graph_binding'] = graph_binding
     users = record.access.users if record.access and record.access.resolved else []
-    if users and db.users.count_documents({'_id': {'$in': users}, 'org_id': cfg.org_id,
+    if not graph_binding and users and db.users.count_documents({'_id': {'$in': users}, 'org_id': cfg.org_id,
                                             'profile': {'$exists': True}}) != len(set(users)):
         users = []
     key = digest(cfg.org_id, record.source_id, record.record_id)
     with resources() as stores:
         def check():
-            if users and db.users.count_documents({'_id': {'$in': users}, 'org_id': cfg.org_id,
+            if not graph_binding and users and db.users.count_documents({'_id': {'$in': users}, 'org_id': cfg.org_id,
                                                    'profile': {'$exists': True}}) != len(set(users)):
                 raise HTTPException(409, 'Source grant changed')
-            if graph_binding and not db.scrapers.find_one({'_id': digest(cfg.org_id, record.source_id),
-                                                            'binding': graph_binding, 'lease': graph_lease}):
+            if not graph_binding:
+                return
+            from .graph_accounts import graph_grant, permitted, principal
+            grant = graph_grant(record.source_id, graph_binding, lease=graph_lease, due={'$gt': now()})
+            if not permitted(grant) or (record.operation == 'upsert' and users != [principal(grant)]):
                 raise HTTPException(503, 'Graph lease changed')
 
         scope = {'platform': 'graph', 'binding': graph_binding} if graph_binding else {'platform': 'producer'}

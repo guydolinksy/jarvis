@@ -94,6 +94,9 @@ def select(uid, config_id, session, *, automatic=False, peer=None):
         change['$unset'] = {'primary_peer': ''}
     changed = db.users.update_one(key, change, session=session)
     if changed.matched_count:
+        for item in db.channel_inbox.find({'org': cfg.org_id, 'private_uid': uid,
+                'ask_status': 'queued', 'private_jobs.state': 'queued'}, session=session):
+            finish_ask(item, 'drop', session)
         # Re-evaluate only unclaimed single-destination jobs. A fallback fanout
         # already in progress has a frozen set and must not repeat any send.
         db.channel_inbox.update_many({'org': cfg.org_id, 'private_uid': uid,
@@ -204,7 +207,19 @@ def authorized(item, session):
     return AuthorizedRecipient(email) if account and email and account['owner'] == route['owner'] else None
 
 
+def finish_ask(item, status, session):
+    # Retain only owner-scoped delivery deduplication. No text, permission or reusable approval.
+    db.channel_inbox.update_one({'_id': item['_id'], 'org': cfg.org_id, 'ask_status': 'queued'},
+        {'$set': {'ask_status': status},
+         '$unset': {'private_jobs': '', 'private_ready': '', 'private_body': '',
+                    'ask_until': '', 'contact_sequence': ''}}, session=session)
+
+
 def save(item, jobs, session):
+    if not jobs and 'ask_status' in item:
+        claimed = any(job['state'] == 'claimed' for job in item.get('private_jobs', []))
+        finish_ask(item, 'uncertain' if claimed else 'drop', session)
+        return
     if not jobs and 'contact_sequence' in item:
         db.channel_inbox.delete_one({'_id': item['_id'], 'org': cfg.org_id}, session=session)
         return
@@ -218,12 +233,15 @@ def fail(item, reason, session, job=None):
     # claims retain their exact state and can neither block nor replay.
     logger.error('Private reply failed receipt=%s job=%s reason=%s',
                  item['_id'], job['id'] if job else '-', reason)
+    if 'ask_status' in item:
+        finish_ask(item, 'uncertain' if reason == 'unknown' else 'drop', session)
+        return
     remaining = [other for other in item.get('private_jobs', []) if job and other != job]
     save(item, remaining, session)
 
 
 def schedule(item, session, *, exclude=None):
-    if 'contact_sequence' in item and decrypt(item['private_body']).get('explicit'):
+    if 'ask_status' in item or ('contact_sequence' in item and decrypt(item['private_body']).get('explicit')):
         fail(item, 'explicit_destination_changed', session)
         return
     access = authorized(item, session)
@@ -276,11 +294,15 @@ def expand(session):
     instant = now()
     item = db.channel_inbox.find_one({'org': cfg.org_id, 'private_ready': {'$exists': True}, '$or': [
         {'private_jobs': {'$exists': False}},
+        {'ask_until': {'$lte': instant}, 'private_jobs.state': 'queued'},
         {'contact_sequence': {'$exists': True},
          'private_jobs': {'$elemMatch': {'state': 'claimed', 'until': {'$lte': instant}}}},
     ]}, sort=[('private_ready', 1)], session=session)
     if not item:
         return False
+    if 'ask_status' in item and item.get('private_jobs', [{}])[0].get('state') != 'claimed':
+        fail(item, 'primary_unavailable', session)
+        return True
     if 'private_jobs' in item:
         # Missing reports consume the claim permanently, including on the last message in a sequence.
         expired = next(j for j in item['private_jobs'] if j['state'] == 'claimed' and j['until'] <= instant)
@@ -377,7 +399,14 @@ def claim_destination(item, job, row, policy, settings, session):
     body = decrypt(item['private_body'])
     if 'contact_sequence' in item and email is None:
         policy = dict(policy, standalone=True)
-    check = continuity.verification(item, job, row, policy, uid, email, session)
+    if 'ask_status' in item:
+        from .skills.send_message.scripts import ask
+        if item['ask_until'] <= now() or not ask.current(uid, body, session):
+            fail(item, 'ask_destination_changed', session, job)
+            return None
+        check = None
+    else:
+        check = continuity.verification(item, job, row, policy, uid, email, session)
     if check is not None:
         return check or None
     try:
@@ -454,6 +483,9 @@ def result(config_id, job_id, revision, status, session, channel_id=None, reason
         return
     if 'contact_sequence' in item:
         logger.info('Private contact confirmed receipt=%s job=%s', item['_id'], job_id)
+    if 'ask_status' in item:
+        finish_ask(item, 'delivered', session)
+        return
     save(item, [other for other in item['private_jobs'] if other != job], session)
 
 

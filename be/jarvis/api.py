@@ -12,7 +12,7 @@ from alfred_connector import router as alfred_router
 from jarvis_common.indexes import api_indexes, credential_indexes
 
 from . import (auth, calendar, channels, credentials, deletion, integrations, invitations, invited, jabber,
-               mail, mcp, mining, onboarding, personal, resources, restrictions)
+               graph_accounts, intervals, mail, mcp, mining, onboarding, personal, resources, restrictions)
 from .core import cfg, db, events, tracer
 from .ingestion import Record, accept, search
 from .imports import elastic_tls, totals
@@ -63,6 +63,7 @@ chat = FastAPI(openapi_url=None, redirect_slashes=False)
 for router in (channels.private, mining.private, mail.private, personal.private):
     workers.include_router(router, prefix='/api/v1')
 chat.include_router(mcp.router)
+app.include_router(graph_accounts.router, prefix='/api/v1')
 app.include_router(mining.router, prefix='/api/v1')
 app.include_router(onboarding.router, prefix='/api/v1')
 app.include_router(auth.router, prefix='/api/v1')
@@ -78,6 +79,17 @@ app.include_router(channels.router, prefix='/api/v1')
 @chat.exception_handler(RequestValidationError)
 @app.exception_handler(RequestValidationError)
 async def invalid(request, exc):
+    parts = request.url.path.strip('/').split('/')
+    if (parts[:3] == ['api', 'v1', 'settings'] and len(parts) in (4, 5)
+            and parts[3] in intervals.CHAT | intervals.SYNC_PLATFORMS
+            and request.method in ('PATCH', 'POST', 'PUT')
+            and (len(parts) == 4 or request.method != 'POST') and isinstance(exc.body, dict)):
+        if parts[3] == 'email' and any('trusted_authserv_id' in e['loc'] for e in exc.errors()):
+            return JSONResponse({'detail': 'Email requires a valid trusted_authserv_id hostname.'}, 422)
+        try:
+            intervals.validate(parts[3], exc.body, partial=request.method == 'PATCH', code=422)
+        except intervals.ContractError as error:
+            return JSONResponse({'detail': error.detail}, 422)
     return JSONResponse({'detail': 'Invalid request'}, 422)
 
 

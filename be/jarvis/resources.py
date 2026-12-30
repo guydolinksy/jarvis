@@ -55,6 +55,7 @@ class SkillGroup(BaseModel):
 
 class Skill(ResourceFields):
     kind: Literal['skill']
+    native_name: str | None = Field(default=None, max_length=64, pattern=r'^[a-z0-9]+(-[a-z0-9]+)*$')
     name: str = Field(min_length=1, max_length=128)
     description: str = Field(default='', max_length=1024)
     body: str = Field(min_length=1, max_length=100000)
@@ -62,6 +63,8 @@ class Skill(ResourceFields):
 
     @model_validator(mode='after')
     def native_limits(self):
+        if 'native_name' in self.model_fields_set and self.native_name is None:
+            raise ValueError('Supply a native skill name or omit native_name')
         if not native.valid(native.fields(rendered(self.model_dump()))):
             raise ValueError('Invalid LibreChat name, length after URL expansion or inline always-apply setting')
         return self
@@ -105,7 +108,7 @@ def group_priorities(groups, session=None):
 
 
 def record(data, rid: str) -> ResourceDocument:
-    content = data.model_dump(exclude={'groups', 'enabled'})
+    content = data.model_dump(exclude={'groups', 'enabled'}, exclude_none=True)
     if isinstance(data, Skill):
         content['skill_groups'] = [group.model_dump() for group in data.groups]
         return {'_id': rid, **scope(), 'kind': data.kind, 'groups': [g.group_id for g in data.groups],
@@ -115,7 +118,10 @@ def record(data, rid: str) -> ResourceDocument:
 
 
 def public_content(content):
-    return {key: content[key] for key in ('kind', 'name', 'description', 'body')}
+    result = {key: content[key] for key in ('kind', 'name', 'description', 'body')}
+    if 'native_name' in content:
+        result['native_name'] = content['native_name']
+    return result
 
 
 ROOT_LINK = re.compile(r'(\[[^\]\r\n]+\]\()(/(?!/)[^\s<>()\\]*)\)')
@@ -195,7 +201,7 @@ def winning_rule(content, priorities, default_pull):
                key=lambda rule: priorities[rule['group_id']], default=None)
 
 
-def onboarding_skills(uid, session, *, assign=True):
+def onboarding_skills(uid, session, *, assign=True, installed=None):
     """Choose one action per skill by ascending cohort priority."""
     priorities, default_pull = skill_priorities(uid, session)
     if not priorities:
@@ -210,7 +216,7 @@ def onboarding_skills(uid, session, *, assign=True):
             continue
         if assign:
             pushes.append(row['_id'])
-        if winner['mode'] == 'option':
+        if winner['mode'] == 'option' and (installed is None or native.canonical(content) in installed):
             selected.append((priorities[winner['group_id']],
                              dict(name=content['name'], message=winner['onboarding_message'].strip())))
     if assign and pushes:
@@ -313,7 +319,7 @@ def accessible(uid, groups):
 def catalog_names():
     # Include collisions outside the current view. A later group change must
     # not turn two distinct catalog entries into a silent replacement.
-    return Counter(native.canonical(decrypt(row['content'])['name'])
+    return Counter(native.canonical(decrypt(row['content']))
                    for row in db.resource_catalog.find({**scope(), 'kind': 'skill'}, {'content': 1}))
 
 

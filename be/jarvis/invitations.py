@@ -80,7 +80,6 @@ def queue(uid, cohort, session):
 def release_highlights(uid, owner, installed, session):
     """Release only this owner's pending welcomes alongside the completed enrollment revision."""
     from .enrollment import active
-    from .native_skills import canonical
     from .resources import onboarding_skills
 
     waiting = {**scope(), 'uid': uid, 'state': 'installing'}
@@ -90,8 +89,8 @@ def release_highlights(uid, owner, installed, session):
     account = active(uid, session)
     if not account or account['owner'] != owner:
         raise RuntimeError('Onboarding owner changed')
-    current = {(skill['name'], skill['message']) for skill in onboarding_skills(uid, session, assign=False)
-               if canonical(skill['name']) in installed}
+    current = {(skill['name'], skill['message'])
+               for skill in onboarding_skills(uid, session, assign=False, installed=installed)}
     for job in jobs:
         body = decrypt(job['body'])
         body['skills'] = [skill for skill in body['skills'] if (skill['name'], skill['message']) in current]

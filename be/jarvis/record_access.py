@@ -10,7 +10,7 @@ from .identity import directory_email
 
 
 def import_binding(platform, config):
-    fields = {'slack': ('team_id', 'user_id'), 'mattermost': ('config_id', 'identity', 'user_id'),
+    fields = {'slack': ('config_id', 'team_id', 'user_id'), 'mattermost': ('config_id', 'identity', 'user_id'),
               'email': ('config_id', 'imap_host', 'imap_port', 'username')}
     return digest(platform, *(config.get(k) for k in fields[platform]))
 
@@ -82,13 +82,10 @@ class Access:
             return None
         if key != digest(cfg.org_id, source, record):
             return None
-        graph = [g for g in cfg.graph_sources if g.source_id == source]
-        if graph or body.get('graph_binding'):
-            if len(graph) == 1 and graph[0].user_id == uid and private:
-                binding = digest(graph[0].tenant, graph[0].client_id, uid)
-                if (body.get('graph_binding') == binding and db.scrapers.find_one(
-                        {'_id': digest(cfg.org_id, source), 'uid': uid, 'binding': binding})):
-                    return 'graph'
+        if source.startswith('graph:') or body.get('graph_binding'):
+            from .graph_accounts import graph_grant, permitted
+            if private and permitted(graph_grant(source, body.get('graph_binding'), uid=uid, service=False)):
+                return 'graph'
             return None
         if any(source in producer.sources for producer in cfg.producers):
             return 'producer'

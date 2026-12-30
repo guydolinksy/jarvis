@@ -163,6 +163,8 @@ def cleanup(stores, entry):
 def marker(doc):
     # A minimal ordering fence prevents replay without retaining any source content or ACL.
     result = {k: doc[k] for k in ('org', 'key', 'version', 'fingerprint')}
+    if identity := doc.get('scope', {}).get('file_identity'):
+        result['scope'] = {'file_identity': identity}
     garbage = doc.get('garbage', []) + ([doc['object_key']] if doc.get('object_key') else [])
     if garbage:
         result['cleanup_users'] = sorted(set(doc.get('cleanup_users', []) + doc['users']))
@@ -189,6 +191,10 @@ def write(stores, key, body, users, *, scope=None, check=None, automatic=False):
     for _ in range(10):
         entry = current(es, key)
         old = entry['_source'] if entry else {}
+        # Check the full path identity on every CAS attempt, even for retired
+        # versions. A transcript can supply the same public ID as a file.
+        if old and old.get('scope', {}).get('file_identity') != (scope or {}).get('file_identity'):
+            raise HTTPException(409, 'Conflicting artifact identity')
         if old and old['version'] > version:
             if old['state'] in ('pending', 'retry'):
                 raise unavailable()
@@ -282,9 +288,17 @@ def valid_users(doc):
     platform = scope['platform']
     users = doc['users']
     if platform in ('producer', 'graph'):
-        if platform == 'graph' and not db.scrapers.find_one(
-                {'_id': digest(cfg.org_id, doc['source_id']), 'binding': scope['binding']}, {'_id': 1}):
-            return []
+        if platform == 'graph':
+            from .graph_accounts import graph_grant, principal
+            grant = graph_grant(doc['source_id'], scope['binding'])
+            # An older unscoped scraper row grants no reads. Leave its originals to normal expiry.
+            if not grant and db.scrapers.find_one({'_id': digest(cfg.org_id, doc['source_id']),
+                                                   'binding': scope['binding'], 'org': {'$exists': False}}, {'_id': 1}):
+                return users
+            if not grant or users != [principal(grant)]:
+                return []
+            if grant['service']:
+                return users
         return sorted(db.users.distinct('_id', {'org_id': cfg.org_id, '_id': {'$in': users},
                                                  'profile': {'$exists': True}}))
     if len(users) != 1:

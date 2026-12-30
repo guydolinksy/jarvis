@@ -33,6 +33,7 @@ def revoke(uid, session):
     db.onboarding_actions.delete_many(bindings, session=session)
     owners = set(db.onboarding.distinct('owner', bindings, session=session))
     db.mcp_credentials.delete_one({'_id': uid, 'org': cfg.org_id}, session=session)
+    db.private_schedules.delete_many(bindings, session=session)
     db.onboarding.delete_many(bindings, session=session)
     for collection in (db.credential_sync, db.alfred, db.user_prompts, db.chat_policies):
         collection.delete_one({**key, 'org': cfg.org_id}, session=session)
@@ -40,11 +41,9 @@ def revoke(uid, session):
     db.alfred_devices.delete_many(bindings, session=session)
     db.mining.delete_many({'org': cfg.org_id, 'uid': uid}, session=session)
     db.pages.delete_many({'uid': uid}, session=session)
-    db.scrapers.delete_many({'uid': uid}, session=session)
-    for source in cfg.graph_sources:
-        if source.user_id == uid:
-            db.scrapers.delete_one({'_id': digest(cfg.org_id, source.source_id),
-                                    'binding': digest(source.tenant, source.client_id, uid)}, session=session)
+    db.scrapers.delete_many({'uid': uid, '$or': [{'org': cfg.org_id}, {'org': {'$exists': False}}]},
+                            session=session)
+    db.graph_oauth.delete_many(bindings, session=session)
     for collection in (db.calendar_events, db.calendar_sync):
         collection.delete_many({'org': cfg.org_id, 'owner': uid}, session=session)
     db.resource_copies.delete_many({'org': cfg.org_id, 'owner': uid}, session=session)
@@ -100,7 +99,7 @@ def delete_user(uid: str, data: Confirmation, user=Depends(admin)):
             # Also catch local writes admitted just before revocation.
             session.with_transaction(lambda tx: sweep(tx, finish=True))
     except (PyMongoError, httpx.HTTPError, RuntimeError, ValueError, KeyError):
-        raise HTTPException(503, 'Jarvis cleanup incomplete. Retry DELETE with the same user ID.') from None
+        raise HTTPException(503, 'User cleanup incomplete. Retry DELETE with the same user ID.') from None
     return {'status': 'deleted'}
 
 
@@ -133,7 +132,7 @@ def channels(uid, session):
         db.channel_inbox.delete_many(direct, session=session)
         # Reset this service stream without retaining a user, native channel,
         # conversation, message ID or previous archive cursor.
-        if link.get('source_scope') != 'alfred':
+        if link.get('source_scope') not in ('alfred', 'email', 'graph'):
             db.dm_offsets.replace_one(key, {**key, 'config_id': link['config_id'],
                                             'read_start': now().isoformat(), 'cursor_hash': digest(None)},
                                       upsert=True, session=session)

@@ -25,7 +25,10 @@ def conflict():
     return HTTPException(409, 'Skill changed or name conflicts. Refresh and review.')
 
 
-def canonical(name):
+def canonical(info):
+    if info.get('native_name') is not None:
+        return info['native_name']
+    name = info['name'].strip()
     plain = unicodedata.normalize('NFKD', name.casefold()).encode('ascii', 'ignore').decode()
     slug = re.sub('[^a-z0-9]+', '-', plain).strip('-')
     if not slug:
@@ -35,7 +38,7 @@ def canonical(name):
 
 def fields(info):
     title = info['name'].strip()
-    return dict(name=canonical(title), displayTitle=title,
+    return dict(name=canonical(info), displayTitle=title,
                 description=info['description'].strip() or title, body=info['body'])
 
 

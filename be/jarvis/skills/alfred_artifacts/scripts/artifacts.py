@@ -1,10 +1,25 @@
 """Publish and retrieve paired-device artifacts under current source grants."""
 import json
+from pathlib import PurePosixPath, PureWindowsPath
 import re
 
 from fastapi import HTTPException
 
-from jarvis.core import cfg
+from jarvis.core import cfg, digest
+
+
+def file_identity(device, metadata):
+    path = metadata.get('original_path')
+    version = metadata.get('file_revision')
+    if 'transcript_id' in metadata:
+        raise HTTPException(422, 'Unexpected transcript_id on ordinary file')
+    if (not isinstance(path, str) or not path.strip() or '\x00' in path
+            or not (PurePosixPath(path).is_absolute() or PureWindowsPath(path).is_absolute())):
+        raise HTTPException(422, 'Expected an absolute original_path')
+    if type(version) is not int or not 1 <= version <= 2**63 - 1:
+        raise HTTPException(422, 'Expected a positive signed 64-bit file_revision')
+    # Parse only for validation. The exact supplied spelling identifies the file.
+    return digest('alfred-file', cfg.org_id, device['uid'], device['_id'], path), version
 
 
 def put_artifact(device, key, metadata, data):
@@ -18,14 +33,22 @@ def put_artifact(device, key, metadata, data):
             raise HTTPException(403, 'Device unavailable')
 
     check()
-    if not re.fullmatch('alfred-[0-9a-f]{32}', key):
+    scope = {'platform': 'alfred', 'device': device['_id']}
+    version = 1
+    if key is None:
+        identity, version = file_identity(device, metadata)
+        scope['file_identity'] = identity
+        key = 'alfred-' + identity[:32]
+    elif not isinstance(key, str) or not re.fullmatch('alfred-[0-9a-f]{32}', key):
         raise HTTPException(422, 'Invalid artifact id')
+    # The version fingerprint sees content as a string. Object order is not part of JSON identity.
     body = dict(source_id='alfred:' + device['_id'], record_id=key, provenance=metadata,
-                content=json.dumps(data, ensure_ascii=False, allow_nan=False, separators=(',', ':')),
-                access=dict(users=[uid], resolved=True), operation='upsert', source_version=1)
+                content=json.dumps(data, sort_keys=True, ensure_ascii=False, allow_nan=False, separators=(',', ':')),
+                access=dict(users=[uid], resolved=True), operation='upsert', source_version=version)
     with resources() as stores:
-        write(stores, key, body, [uid], check=check, scope={'platform': 'alfred', 'device': device['_id']})
+        write(stores, key, body, [uid], check=check, scope=scope)
         check()
+    return key
 
 
 def get_artifact(uid, artifact_id, device_id=None):

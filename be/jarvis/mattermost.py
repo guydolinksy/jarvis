@@ -2,6 +2,7 @@
 import re
 from urllib.parse import urlsplit
 
+from . import intervals
 from .core import cfg, db, decrypt, internal_origin
 
 LOCAL_SITE = 'http://localhost:8080/local/mattermost'
@@ -42,6 +43,7 @@ def approved(settings):
 def sites(session=None):
     query = {'org': cfg.org_id, 'platform': 'mattermost'}
     for entry in db.channel_services.find(query, session=session):
+        intervals.settings('mattermost', entry)
         settings = decrypt(entry['settings'])
         if approved(settings):
             yield dict(config_id=entry['_id'], base_url=public_site(settings['base_url']),

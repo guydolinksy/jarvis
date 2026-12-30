@@ -60,6 +60,9 @@ def edit(row, activation, session):
     # answers can use the new account only after proving the DM.
     from .primary import save
     for item in db.channel_inbox.find({'org': cfg.org_id, 'private_jobs.config_id': key}, session=session):
+        if 'ask_status' in item:
+            save(item, [], session)
+            continue
         jobs = []
         for job in item['private_jobs']:
             if job['config_id'] == key:

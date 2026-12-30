@@ -175,30 +175,32 @@ def queue_email(record, action, session):
         upsert=True, return_document=ReturnDocument.AFTER, session=session)
     instant = now()
     # Use the invitation and configuration revision as the receipt scope.
-    # There is no connector peer, DM mapping, or outbound email reply.
+    from .skills.email_delivery.scripts.outbox import message_id
+    parent = message_id(record['_id'])
+    thread = dict(subject=f'Re: Welcome to {cfg.site_name}', in_reply_to=parent, references=[parent])
     text = selection(action['name'])
     receipt = ChannelInbox(_id=digest('email-action', cfg.org_id, action['token']), org=cfg.org_id,
         platform='email', config_id=record['config_id'], private_uid=uid,
         channel=record['_id'], epoch=record['configuration'], cid=cid, sequence=sequence['seq'],
         created=instant, due=instant, pending=True, interactive=True,
-        payload=encrypt(dict(owner=account['owner'], text=text)))
+        payload=encrypt(dict(owner=account['owner'], text=text, thread=thread)))
     db.channel_inbox.insert_one(receipt, session=session)
     activity(uid, session, instant)
     return 'Reply queued. [Open Getting started in LibreChat](' + cfg.librechat_url + '/c/' + cid + ')'
 
 
-def email_target(item, payload):
+def email_target(item, payload, session=None):
     from .channels import trusted
 
     uid = item['private_uid']
-    account, email = active_account(uid)
-    service = db.channel_services.find_one({'org': cfg.org_id, '_id': item['config_id'], 'platform': 'email'})
+    account, email = active_account(uid, session)
+    service = db.channel_services.find_one({'org': cfg.org_id, '_id': item['config_id'], 'platform': 'email'}, session=session)
     if (not account or not email or account['owner'] != payload['owner']
             or account['url'].rsplit('/', 1)[-1] != item['cid']
             or not service or hashlib.sha256(service['settings']).hexdigest() != item['epoch']
             or not trusted('email', decrypt(service['settings']))):
         return None
-    return dict(uid=uid, owner=account['owner'], url=account['url'])
+    return dict(uid=uid, owner=account['owner'], url=account['url'], email=email)
 
 
 def link(token, uid, confirm):

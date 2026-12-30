@@ -17,7 +17,7 @@ from .retention import tick
 router = APIRouter()
 UTC = timezone.utc
 PAGE = 50
-LOCAL = {'default': 'Jarvis', 'work': 'Jarvis Work'}
+LOCAL = {'default': 'Personal', 'work': 'Work'}
 ACTIONS = ('read', 'create', 'update', 'move', 'respond', 'cancel', 'delete')
 # Browser and MCP share the same projection. Keep provider bindings, raw
 # sync data and any future internal fields out of every event response.
@@ -41,7 +41,7 @@ def owner(uid):
 
 
 def calendars(uid, session=None):
-    result = {key: dict(calendar_id=key, name=name, source='Jarvis', permissions=list(ACTIONS),
+    result = {key: dict(calendar_id=key, name=name, source='Local', permissions=list(ACTIONS),
                         default=key == 'default', coverage='local') for key, name in LOCAL.items()}
     # Mailbox and Alfred import tokens are never calendar grants.
     query = {**owner(uid), 'authorized_until': {'$gt': now()}, 'permissions': 'read'}
@@ -203,7 +203,7 @@ TOOLS = {
     'calendar_get': (Get, 'Read an event, its current revision, recurrence and exceptions before editing.'),
     'calendar_create': (Create, 'Save one event. No invitations are sent.'),
     'calendar_update': (Update, 'Patch only the specified event ID, including for recurring meetings.'),
-    'calendar_move': (Move, 'Move between Jarvis local calendars. Use update to change the time.'),
+    'calendar_move': (Move, 'Move between local calendars. Use update to change the time.'),
     'calendar_respond': (Respond, 'Record the owner response after confirmation. No response is transmitted.'),
     'calendar_cancel': (Change, 'Cancel an organizer event after confirmation. No notifications are sent.'),
     'calendar_delete': (Change, 'Remove an item after confirmation. No notifications are sent.'),
@@ -266,7 +266,7 @@ def modify(row, action, args, sources):
         destination = args.destination_calendar_id
         require(sources, destination, 'create')
         if destination == args.calendar_id or not local or destination not in LOCAL:
-            raise HTTPException(422, 'Move requires two different Jarvis calendars')
+            raise HTTPException(422, 'Move requires two different local calendars')
         row['calendar_id'] = destination
     else:
         patch = args.patch.model_dump(exclude_unset=True)

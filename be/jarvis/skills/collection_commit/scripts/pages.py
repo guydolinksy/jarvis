@@ -44,7 +44,7 @@ def commit_page(platform, job_id, data):
         with resources() as stores:
             for n, item in enumerate(data.records):
                 check()
-                key = digest(cfg.org_id, source, epoch, row.get('config_id'), item.record_id)
+                key = digest(cfg.org_id, source, epoch, row['config_id'], item.record_id)
                 users = [row['uid']] if item.operation == 'upsert' else []
                 body = dict(item.model_dump(), source_id=source, source_version=base + n, binding=binding, grant_epoch=epoch,
                             access={'resolved': True, 'users': users})

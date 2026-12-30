@@ -5,7 +5,7 @@ import re
 from fastapi import HTTPException
 
 from jarvis.adapters import mattermost
-from jarvis.core import decrypt, events
+from jarvis.core import cfg, decrypt, events
 from jarvis.mattermost import LOCAL_SITES, site_url
 
 
@@ -66,7 +66,7 @@ def generate(site, email, login):
                 or not isinstance(account.get('id'), str) or not re.fullmatch('[a-z0-9]{26}', account['id'])):
             raise HTTPException(403, 'Sign in with your own verified Mattermost account')
         uid = account['id']
-        pat, _ = post(site, 'users/' + uid + '/tokens', session, {'description': 'Jarvis personal sync'})
+        pat, _ = post(site, 'users/' + uid + '/tokens', session, {'description': f'{cfg.site_name} personal sync'})
         if (not isinstance(pat, dict) or pat.get('user_id') != uid
                 or not isinstance(pat.get('id'), str) or not re.fullmatch('[a-z0-9]{26}', pat['id'])
                 or not isinstance(pat.get('token'), str) or not re.fullmatch('[!-~]{1,8192}', pat['token'])):

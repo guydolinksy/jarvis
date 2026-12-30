@@ -1,11 +1,11 @@
 """Private, single-attempt delivery using the authenticated owner's personal grant."""
 import re
+from typing import Literal
 
 import httpx
 from cryptography.fernet import InvalidToken
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, ConfigDict, Field
-from pymongo.errors import PyMongoError
 
 from . import channels, mail, mining
 from .connector_secrets import publish
@@ -13,27 +13,38 @@ from .core import cfg, db, decrypt, mongo
 from .identity import bound, directory_email, policy_namespace
 
 private = APIRouter()
-ERRORS = {403: 'forbidden', 501: 'unsupported', 422: 'invalid', 503: 'unavailable', 502: 'uncertain'}
+ERRORS = {409: 'stale', 424: 'freshness_unavailable', 403: 'forbidden', 501: 'unsupported', 422: 'invalid', 503: 'unavailable', 502: 'uncertain'}
 
 
-def binding(uid, platform, config_id, channel, session=None):
+def binding(uid, platform, config_id, channel, session=None, *, identity='me'):
+    if identity == 'assistant':
+        if platform != 'email' or not mail.service_recipient(uid, channel, session):
+            return None
+        site = db.channel_services.find_one(channels.service_key(platform, config_id), session=session)
+        if not site:
+            return None
+        settings = decrypt(site['settings'])
+        if settings['username'] == channel:
+            return None
+        return {k: settings[k] for k in mail.FIELDS}, dict(password=settings['password'], imap_password=settings['password'])
     mining.authorize(uid, platform, session)
     key = channels.service_key(platform, config_id)
     grant = {'_id': mining.identity(uid, platform, config_id), 'org': cfg.org_id, 'uid': uid, 'platform': platform}
-    if platform in ('mattermost', 'email'):
-        grant['config_id'] = config_id
-    row = db.mining.find_one(grant, {'credentials': 1, 'config': 1}, session=session)
+    grant['config_id'] = config_id
+    row = db.mining.find_one(grant, {'credentials': 1, 'config': 1, 'config_id': 1}, session=session)
     if not row:
         return None
     credentials = decrypt(row['credentials'])
     config = decrypt(row['config'])
+    if config.get('config_id') != config_id:
+        return None
     if platform == 'email':
         mail.mailbox(channel)
         if (config.get('config_id') != config_id or config.get('allow_send') is not True
                 or type(config.get('smtp_inherit')) is not bool or not mail.current_binding(uid, config, session)):
             return None
         password = mail.password(credentials.get('password' if config['smtp_inherit'] else 'smtp_password'))
-        return {k: config[k] for k in ('smtp_host', 'smtp_port', 'username')}, {'password': password}
+        return {k: config[k] for k in mail.FIELDS}, dict(password=password, imap_password=mail.password(credentials['password']))
 
     credentials.pop('pat_id', None)
     config = mining.validate(platform, config, credentials, uid=uid, stored=True, session=session)
@@ -64,6 +75,8 @@ def binding(uid, platform, config_id, channel, session=None):
 
 
 class PersonalRequest(BaseModel):
+    identity: Literal['me', 'assistant'] = Field(alias='as')
+    at: str
     model_config = ConfigDict(extra='forbid', strict=True)
     user_id: str = Field(min_length=1, max_length=512)
     config_id: str = Field(min_length=1, max_length=512)
@@ -74,35 +87,36 @@ class PersonalRequest(BaseModel):
 def personal(data: PersonalRequest, platform=Depends(mining.worker)):
     with mongo.start_session() as session, session.start_transaction():
         try:
-            verified = binding(data.user_id, platform, data.config_id, data.channel, session)
+            verified = binding(data.user_id, platform, data.config_id, data.channel, session, identity=data.identity)
         except (HTTPException, InvalidToken, ValueError, TypeError, KeyError, AttributeError):
             verified = None
         if not verified:
             raise HTTPException(403, 'Personal sender unavailable')
         config, credentials = verified
-        payload = dict(data.model_dump(), config=config, credentials=credentials, allow_send=True)
+        payload = dict(data.model_dump(by_alias=True), config=config, credentials=credentials, allow_send=True)
         return {'credential_id': publish(platform, data.user_id, payload, session)}
 
 
-def send_as_user(uid: str, platform: str, config_id: str, channel: str, text: str):
-    """Pass uid from authenticated context only. Return (status, safe response)."""
-    if (not all(isinstance(value, str) and value.strip() for value in (uid, platform, config_id, channel, text))
-            or len(text) > 4000):
-        return 422, {'error': 'invalid'}
-    if platform not in ('slack', 'mattermost', 'email'):
+def submit(uid, platform, request):
+    config_id, channel = request.connector, request.channel
+    if platform == 'graph':
+        from .skills.graph_inbox.scripts.delivery import personal
+        return personal(uid, request)
+    if platform not in cfg.connectors_enabled:
+        return 501, {'error': 'unsupported'}
+    if request.identity == 'me' and platform not in ('slack', 'mattermost', 'email'):
         return 501, {'error': 'unsupported'}
     origin = cfg.personal_send_urls.get(platform)
     if not origin:
         return 503, {'error': 'unavailable'}
-    try:
-        verified = binding(uid, platform, config_id, channel)
-    except HTTPException:
-        verified = None
-    except (InvalidToken, KeyError, TypeError, ValueError, AttributeError, PyMongoError):
-        return 503, {'error': 'unavailable'}
-    if not verified:
-        return 403, {'error': 'forbidden'}
-    payload = dict(user_id=uid, config_id=config_id, channel=channel, text=text)
+    if request.identity == 'me' or platform == 'email':
+        try:
+            if not binding(uid, platform, config_id, channel, identity=request.identity):
+                return 403, {'error': 'forbidden'}
+        except Exception:
+            return 403, {'error': 'forbidden'}
+    payload = dict(user_id=uid, config_id=config_id, channel=channel, text=request.text,
+                   at=request.at, **{'as': request.identity})
     try:
         response = httpx.post(origin + '/send', json=payload,
                               follow_redirects=False, trust_env=False, timeout=30)

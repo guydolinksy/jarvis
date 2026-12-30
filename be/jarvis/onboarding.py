@@ -346,7 +346,7 @@ def provision(chat, defaults, uid, account):
     }, upsert=True)
     message = chat.messages.find_one_and_update({**scope, 'messageId': mid},
         {'$setOnInsert': dict(parentMessageId='00000000-0000-0000-0000-000000000000',
-                             sender='Assistant', isCreatedByUser=False, model=cfg.librechat_model,
+                             sender=cfg.site_name, isCreatedByUser=False, model=cfg.librechat_model,
                              endpoint=cfg.librechat_endpoint, createdAt=instant, updatedAt=instant,
                              text=welcome, content=[{'type': 'text', 'text': welcome}])},
         upsert=True, return_document=True)

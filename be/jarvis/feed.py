@@ -10,7 +10,7 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from pymongo.errors import PyMongoError
 
 from . import calendar, conversations, imports
-from .core import cfg, db, decrypt, digest, encrypt, now
+from .core import cfg, db, decrypt, digest, encrypt
 from .record_access import Access
 from .retention import iso, tick
 
@@ -52,7 +52,7 @@ def interval(uid, args):
                 raise invalid
             if query is not None and query != state['query']:
                 raise invalid
-            if ((after and iso(after) != state['after']) or (through and iso(through) != state['through'])):
+            if ((after and iso(after) not in (state['after'], state.get('requested_after'))) or (through and iso(through) != state['through'])):
                 raise invalid
             return state
         cutoff = tick()
@@ -61,8 +61,15 @@ def interval(uid, args):
         through = through or cutoff
         if after and after > through:
             raise invalid
-        return dict(binding=digest('conversation-review-v2', cfg.org_id, uid), after=iso(after) if after else None,
-                    through=iso(through), query=query, position=None, gaps=[], warnings=[])
+        requested = iso(after) if after else None
+        warnings = [] if after else ['retained_history_only']
+        if not query:
+            floor = through - timedelta(days=cfg.jarvis_record_retention_days)
+            if after and after < floor:
+                warnings.append('expired_history')
+            after = max(after or floor, floor)
+        return dict(requested_after=requested, binding=digest('conversation-review-v2', cfg.org_id, uid), after=iso(after) if after else None,
+                    through=iso(through), query=query, position=None, gaps=[], warnings=warnings)
     except (InvalidToken, KeyError, TypeError, ValueError, ValidationError):
         raise invalid from None
 
@@ -137,7 +144,7 @@ def project(stores, access, calendars, selector, kind, key, stamp, gaps, warning
     origin = body['provenance']
     if origin.get('possibly_truncated') or origin.get('truncated'):
         gaps.add('truncated_source')
-    if source == 'graph':
+    if source == 'graph' and origin.get('graph_preview'):
         warnings.add('graph_preview')
     if conversations.SENSITIVE.search(body['content']) or conversations.SENSITIVE.search(json.dumps(origin)):
         gaps.add('sensitive_record_withheld')
@@ -146,23 +153,20 @@ def project(stores, access, calendars, selector, kind, key, stamp, gaps, warning
                 expires_at=entry['_source']['expires_at'])
 
 
-def coverage(uid, left, gaps, warnings):
+def coverage(uid, left, right, gaps, warnings):
     owner = db.onboarding.find_one({'org': cfg.org_id, '_id': uid}, {'expired_records_through': 1})
     if not owner:
         raise HTTPException(403, 'Review owner unavailable')
     lost = owner.get('expired_records_through')
     if left is None:
         warnings.add('retained_history_only')
-    elif (left < now() - timedelta(days=cfg.jarvis_record_retention_days)
+    elif (left < right - timedelta(days=cfg.jarvis_record_retention_days)
           or (lost and lost > left)):
-        gaps.add('expired_history')
-    for source in cfg.graph_sources:
-        if source.user_id == uid:
-            scraper = db.scrapers.find_one({'_id': digest(cfg.org_id, source.source_id), 'uid': uid,
-                                             'binding': digest(source.tenant, source.client_id, uid)},
-                                            {'blocked': 1, 'checkpoint': 1})
-            if not scraper or scraper.get('blocked') or not scraper.get('checkpoint'):
-                gaps.add('graph_incomplete')
+        warnings.add('expired_history')
+    from .graph_accounts import permitted
+    for scraper in db.scrapers.find({'org': cfg.org_id, 'uid': uid, 'service': False}):
+        if not scraper.get('ready') or not permitted(scraper):
+            gaps.add('graph_incomplete')
 
 
 def page(stores, uid, state):
@@ -178,6 +182,9 @@ def page(stores, uid, state):
     calendars = {} if query else calendar.calendars(uid)
     gaps = set(state['gaps']) | access.gaps
     warnings = set(state['warnings'])
+    if 'expired_history' in gaps:
+        gaps.remove('expired_history')
+        warnings.add('expired_history')
     if any(v['coverage'] not in ('local', 'complete') for v in calendars.values()):
         gaps.add('calendar_coverage_unknown')
     events = {**calendar.owner(uid), 'calendar_id': {'$in': list(calendars)}, 'deleted': {'$ne': True}}
@@ -234,7 +241,7 @@ def page(stores, uid, state):
             (access.chats, access.mailboxes, access.outlook, access.email, access.devices)
             or (not query and set(calendar.calendars(uid)) != set(calendars))):
         raise HTTPException(409, 'Review access changed. Restart from the saved checkpoint.')
-    coverage(uid, left, gaps, warnings)
+    coverage(uid, left, right, gaps, warnings)
     state.update(gaps=sorted(gaps), warnings=sorted(warnings))
     return dict(records=records, **({'results': records} if query else {}), through=state['through'], next_cursor=encrypt(state).decode('ascii') if more else None,
                 complete=not more and not gaps, gaps=state['gaps'], warnings=state['warnings'],

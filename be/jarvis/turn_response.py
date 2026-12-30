@@ -162,4 +162,4 @@ def safe_error(detail):
         return 'The model provider has no credits remaining (HTTP 429). Please contact your administrator.'
     if detail in ('rate_limited', 429):
         return 'The model provider reached a usage limit (HTTP 429). Please try again later.'
-    return 'Jarvis could not generate a reply. Please try again later.'
+    return 'The assistant could not generate a reply. Please try again later.'

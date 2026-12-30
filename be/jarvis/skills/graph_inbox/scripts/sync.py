@@ -1,15 +1,19 @@
-"""Lease one delegated inbox page and advance only after publication."""
+"""Serialize token rotation, Inbox pages and sends for one delegated mailbox."""
 from datetime import timedelta
 from uuid import uuid4
 
+import httpx
 from fastapi import HTTPException
-from pydantic import ValidationError
 from pymongo import ReturnDocument
 
+from jarvis import intervals
 from jarvis.adapters import graph
-from jarvis.core import cfg, db, decrypt, digest, encrypt, events, now
+from jarvis.core import cfg, db, decrypt, encrypt, events, now
+from jarvis.graph_accounts import permitted, principal, profile, site
 from jarvis.ingestion import Record, persist_record
 from jarvis.retention import tick
+
+LEASE = timedelta(minutes=3)
 
 
 def save(owner, **values):
@@ -17,60 +21,95 @@ def save(owner, **values):
         raise RuntimeError('Lease lost')
 
 
-def page(client, source, state, owner):
-    link = graph.delta_url(decrypt(state['checkpoint'])) if state.get('checkpoint') else graph.FIRST
-    token = decrypt(state['refresh']) if state.get('refresh') else source.refresh_token.get_secret_value()
-    auth = graph.refresh(client, source.tenant, source.client_id, source.client_secret.get_secret_value(), token)
+def acquire(query, sending=False):
+    lease = uuid4().hex
+    if sending:
+        available = {'allow_send': True, '$or': [{'due': {'$lte': now()}}, {'lease': None}]}
+    else:
+        available = intervals.due('graph')
+    state = db.scrapers.find_one_and_update(
+        {**query, **available, 'org': cfg.org_id, 'blocked': {'$exists': False}},
+        {'$set': {'lease': lease, 'due': now() + LEASE}, '$unset': {'next_sync_from': ''}},
+        return_document=ReturnDocument.BEFORE)
+    if not state:
+        return None, None
+    return state, {'_id': state['_id'], 'binding': state['binding'], 'lease': lease}
+
+
+def access(client, state, owner, sending=False):
+    if not permitted(state):
+        raise HTTPException(403, 'Mailbox unavailable')
+    app = decrypt(site(state['config_id'])['settings'])
+    auth = graph.token(client, app, sending, grant_type='refresh_token', refresh_token=decrypt(state['refresh']))
     if auth.get('refresh_token'):
         save(owner, refresh=encrypt(auth['refresh_token']))
-    data = graph.delta(client, link, auth['access_token'])
+    token = auth['access_token']
+    if profile(client, app, token) != (state['account'], decrypt(state['mailbox'])):
+        raise ValueError('Mailbox changed')
+    current = db.scrapers.find_one({**owner, 'due': {'$gt': now()}})
+    if not permitted(current) or (sending and not current['allow_send']):
+        raise HTTPException(403, 'Mailbox unavailable')
+    return token
+
+
+def page(client, state, owner):
+    link = decrypt(state['checkpoint']) if state.get('checkpoint') else graph.FIRST
+    if state['service'] and 'inbox_start' not in state:
+        state['inbox_start'] = now()
+        save(owner, inbox_start=state['inbox_start'])
+    token = access(client, state, owner)
+    data = graph.delta(client, link, token)
     version = round(tick().timestamp() * 1000) * 1000
-    rows = []
     for msg in data['value']:
+        if state['service']:
+            from .service import receive
+            save(owner, due=now() + LEASE)
+            receive(client, token, state, owner, msg)
         version += 1
-        row = dict(source_id=source.source_id, record_id=msg['id'], source_version=version,
+        row = dict(source_id=state['source_id'], record_id=msg['id'], source_version=version,
                    operation='delete' if '@removed' in msg else 'upsert',
-                   provenance={'provider': 'graph', 'folder': 'inbox',
+                   provenance={'provider': 'graph', 'folder': 'inbox', 'from': msg.get('from'),
+                               'received': msg.get('receivedDateTime'),
                                'url': msg.get('webLink'), 'updated': msg.get('lastModifiedDateTime')})
         if row['operation'] == 'upsert':
-            row.update(content=(msg.get('subject') or '') + '\n' + (msg.get('bodyPreview') or ''),
-                       access={'users': [source.user_id], 'resolved': True})
-        rows.append(row)
-    return dict(rows=rows, more='@odata.nextLink' in data,
-                link=data.get('@odata.nextLink') or data['@odata.deltaLink'])
+            body = msg.get('body') or {}
+            preview = not isinstance(body.get('content'), str) or (
+                not body['content'] and bool(msg.get('bodyPreview')))
+            text = (msg.get('bodyPreview') or '') if preview else body['content']
+            content = (msg.get('subject') or '') + '\n' + text
+            row['provenance'].update(graph_preview=preview, truncated=len(content) > 500000)
+            row.update(content=content[:500000], access={'users': [principal(state)], 'resolved': True})
+        save(owner, due=now() + LEASE)
+        result = persist_record(Record.model_validate(row), graph_binding=state['binding'],
+                                graph_lease=owner['lease'])
+        if result['status'] not in ('accepted', 'duplicate'):
+            raise RuntimeError('No acknowledgment')
+    more = '@odata.nextLink' in data
+    continuation = graph.delta_url(data.get('@odata.nextLink') or data['@odata.deltaLink'])
+    stamp = now()
+    values = dict(checkpoint=encrypt(continuation), ready=not more, lease=None, due=stamp)
+    if not more:
+        seconds = intervals.sync_seconds('graph', state['config_id'])
+        values.update(next_sync_from=stamp, due=stamp + timedelta(seconds=seconds))
+    save(owner, **values)
+    events.add(1, {'operation': 'scrape_page'})
 
 
-def sync(client, source):
-    key = digest(cfg.org_id, source.source_id)
-    identity = digest(source.tenant, source.client_id, source.user_id)
-    db.scrapers.update_one({'_id': key}, {'$setOnInsert': {
-        'due': now(), 'binding': identity, 'uid': source.user_id}}, upsert=True)
-    owner = {'_id': key, 'lease': uuid4().hex}
-    state = db.scrapers.find_one_and_update(
-        {'_id': key, 'due': {'$lte': now()}, 'binding': identity},
-        {'$set': {'lease': owner['lease'], 'due': now() + timedelta(minutes=3), 'uid': source.user_id}},
-        return_document=ReturnDocument.AFTER)
+def sync(client, key):
+    state, owner = acquire({'_id': key})
     if not state:
         return
-    if not db.users.find_one({'_id': source.user_id, 'org_id': cfg.org_id, 'profile': {'$exists': True}}, {'_id': 1}):
-        raise ValueError('Unknown source owner')
-    pending = page(client, source, state, owner)
-    for row in pending['rows']:
-        save(owner, due=now() + timedelta(minutes=3))
-        try:
-            record = Record.model_validate(row)
-            if (record.source_id != source.source_id or
-                    (record.access and record.access.users != [source.user_id])):
-                raise HTTPException(403, 'Source binding changed')
-            result = persist_record(record, graph_binding=identity, graph_lease=owner['lease'])
-        except (HTTPException, ValidationError) as exc:
-            status = exc.status_code if isinstance(exc, HTTPException) else 422
-            if status >= 500:
-                raise
-            save(owner, blocked=status, due=None)
-            return
-        if result['status'] not in ('accepted', 'duplicate'):
-            raise ValueError('No acknowledgment')
-    save(owner, checkpoint=encrypt(pending['link']),
-         due=now() + timedelta(seconds=0 if pending['more'] else source.interval_seconds))
-    events.add(1, {'operation': 'scrape_page'})
+    try:
+        intervals.sync_seconds('graph', state.get('config_id'))
+        page(client, state, owner)
+    except httpx.HTTPStatusError as exc:
+        status = exc.response.status_code
+        if status == 410:
+            # Retire the stale grant generation before a clean delta baseline.
+            save(owner, binding=uuid4().hex, checkpoint=None, ready=False, due=now(), lease=None)
+        elif status in (400, 401, 403, 404):
+            save(owner, blocked=status, due=None, lease=None)
+        else:
+            raise
+    except ValueError:
+        save(owner, blocked=422, due=None, lease=None)

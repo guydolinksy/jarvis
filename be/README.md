@@ -1,5 +1,16 @@
 # Jarvis backend
 
+## Site name
+
+Set the nonsecret `SITE_NAME` on the backend and workers from Helm
+`branding.name` or the local branding file's `name`. Omission defaults to
+`Assistant`. Use printable text that stays nonempty after trimming and fits
+the 998-character email subject limit including `Re: Welcome to `.
+The name identifies new LibreChat welcome senders, Telegram linking codes,
+generated mail subjects and newly created Mattermost token descriptions.
+Existing messages and personal credentials stay unchanged. Approval proposals
+use the fixed sender labels `Me` and `Assistant`.
+
 ## Compose development
 
 Compose uses the `development` target for the API, indexer, scraper and
@@ -30,7 +41,8 @@ scripts and protocol adapters. Keep the same process commands and mounts.
 | API | [Mattermost access](jarvis/skills/mattermost_access/SKILL.md) | Verify service identity and manage personal sync tokens |
 | API | [Collection claim](jarvis/skills/collection_claim/SKILL.md) | Lease, heartbeat and finish personal imports |
 | API | [Collection commit](jarvis/skills/collection_commit/SKILL.md) | Publish a page and advance its checkpoint |
-| API | [Email delivery](jarvis/skills/email_delivery/SKILL.md) | Grant one SMTP job and record the result |
+| API | [Send message](jarvis/skills/send_message/SKILL.md) | Check Restrictions and authorize one destination read and send |
+| API | [Email delivery](jarvis/skills/email_delivery/SKILL.md) | Lease service Inbox pages and grant individual SMTP deliveries |
 | API | [Alfred artifacts](jarvis/skills/alfred_artifacts/SKILL.md) | Store and return paired originals |
 | API | [Alfred transcript](jarvis/skills/alfred_transcript/SKILL.md) | Queue one private receipt for a stored transcript |
 | API | [Alfred records](jarvis/skills/alfred_records/SKILL.md) | Authorize standalone Jabber and Outlook uploads |
@@ -137,23 +149,70 @@ reads check current grants, the encrypted object's permitted audience,
 identity, generation and expiry. A grant may narrow after publication.
 The marker and any outstanding cleanup keys live only in Elasticsearch.
 
-## Delegated Outlook
+## Microsoft Graph mail
 
-Supply `GRAPH_SOURCES` as a JSON array. Each object needs source_id,
-tenant, client_id, client_secret, refresh_token, user_id (linked Jarvis
-identity) and optional interval_seconds (default 300). The scraper validates and persists records in-process through
-the same ingestion code used by external producers. Use distinct source IDs
-and grant the scraper access to users, analytics and scrapers. Provision delegated Mail.Read and offline_access for the mapped
-mailbox. Only use approved bindings. Each source owns one Inbox and indexes
-subject and preview. Never reuse its ID for another mailbox. A lease protects
-each source. Keep rotated refresh tokens and the delta link encrypted.
-Page contents exist only in process. Retry from the last acknowledged delta
-link. Identical items preserve their original storage times. Permanent
-ingestion errors set blocked on the scrapers row. After correcting the cause,
-unset blocked and set due to the current BSON date. Preserve the last successful checkpoint.
-Expired Graph delta tokens require operator reconciliation of removed records
-before a full resync. Removing a source stops synchronization, so issue deletes
-for its records before decommissioning.
+In Overview, select **Add connector → Microsoft Graph**. Save a name,
+Microsoft tenant ID or domain, application ID, client secret and sync interval. Register
+the displayed web redirect URI `<PUBLIC_URL>/api/v1/graph/callback` in
+Microsoft Entra. Authorize the Jarvis service mailbox. Repeat for additional
+configurations. In **My Connections**, each owner separately authorizes
+their own mailbox and may opt into Allow send. Personal authorization
+requires a Microsoft mail address matching the signed-in owner's verified
+email. Service mail never enters an administrator's or another user's
+personal search. Neither flow requests calendars or downloads attachments.
+
+Use [delegated authorization with PKCE](https://learn.microsoft.com/en-us/entra/identity-platform/v2-oauth2-auth-code-flow).
+Request `offline_access`, `User.Read` and `Mail.Read`. Add `Mail.Send` for
+service mail and explicitly enabled personal sends. Configure HTTPS or the
+Microsoft-supported localhost redirect for local development. Exclude
+callback queries from proxy logs. BE disables HTTP access logging, binds
+single-use state to the initiating session and organization for ten minutes,
+and redirects to the Jarvis root with only the flow and result. Keep app
+secrets, refresh tokens, mailbox addresses and checkpoints encrypted in
+MongoDB. The API uses `graph_oauth`, `channel_services` and `scrapers`.
+The scraper also needs access to current identity and enrollment bindings,
+the private outbound queue, analytics and the import stores.
+
+- GET `/api/v1/settings/graph` returns `configs` and `redirect_uri`. POST
+  accepts `name`, `tenant`, `client_id`, `client_secret` and `sync_interval_seconds`. PUT or DELETE
+  at `/{config_id}` edits or removes a site. Omit an unchanged secret.
+  Rotating it keeps grants and checkpoints. Use a new site for a different
+  authorized tenant or application. POST `/{config_id}/authorize` returns
+  the Microsoft sign-in URL in `url`.
+- GET `/api/v1/platforms` includes each available Graph site. POST
+  `/api/v1/platforms/graph/{config_id}/authorize` with `{"allow_send":false}`
+  for read access or true to authorize sending. PUT
+  `/api/v1/platforms/graph/{config_id}` with false disables sending immediately.
+  DELETE the same path to revoke the local grant and cancel access. Removing
+  a site revokes all of its local grants. Microsoft-side consent is managed
+  separately. Reauthorization keeps the pinned Microsoft account.
+- Run the existing BE scraper process. It imports each
+  [Inbox delta](https://learn.microsoft.com/en-us/graph/delta-query-messages)
+  into the expiring RustFS and Elasticsearch stores. Each record includes
+  subject and available body up to 500,000 characters. Continuations are
+  committed after publication. The next poll follows the site’s sync interval after
+  the terminal page. A lost delta token starts a fresh isolated generation.
+  Sync status is idle between successful polls, queued before work, running
+  during collection or reconnect after permanent authorization failure.
+- `contact_user` accepts `connector:"graph"` for a single Graph service
+  site or its exact ID for a private message to the verified owner. Supply
+  an explicit configuration ID to administrator `send_email_message` when
+  a Graph sender is available. The scraper submits a queued message once.
+  Use `send_message` with the exact Graph site ID and normalized destination address. A [sendMail acceptance](https://learn.microsoft.com/en-us/graph/api/user-sendmail?view=graph-rest-1.0)
+  returns HTTP 202 and leaves delivery unconfirmed. Never retry an uncertain submission.
+- Service Inbox turns start with messages received after the first observation.
+  The scraper checks the immutable Inbox item, requires the top Exchange Online
+  receiving trace, Microsoft composite authentication and exact From-domain
+  DMARC pass. Use a receiving boundary that removes forged results and enforces
+  sender mailbox identity. DMARC by itself establishes only domain alignment.
+  Missing or ambiguous headers, alternate Reply-To, shared recipients, automated
+  messages and list mail are excluded. This can exclude internal mail without
+  authentication stamps. The scraper needs access to enrollment, people,
+  DM mappings, sequences and channel receipts. It rechecks the original before
+  a single Graph reply. A moved or missing original prevents reply.
+- Explicit Graph sends use the selected mailbox lease and live Inbox and Sent
+  Items pages. Both folders need complete history. Unstable reads or ambiguous
+  ordering within a second block submission.
 
 ## Configured transport
 
@@ -271,8 +330,8 @@ Each entry supplies token_url, client_id, client_secret and optional scope.
 Allowlist each machine client for exactly that user's existing LibreChat tenant
 and account. POST /api/v1/skills takes name, description, body and optional
 alwaysApply. PUT /api/v1/skills/{id}/files/SKILL.md takes content and
-expectedVersion. Select the skill on the intended agent in LibreChat and
-authorize unattended MCP separately. The beta management API and agent
+expectedVersion. Select the skill on the intended agent in LibreChat.
+The beta management API and agent
 activation require owner-approved pilot verification on the pinned release.
 LibreChat owns agent sessions, MCP transport and Scheduled Chats.
 
@@ -370,6 +429,14 @@ The gateway forwards the proof to BE on port 8002. BE rechecks the active
 digest, organization, UID, unique native owner and current enrollment
 for every list and call. Account deletion removes the Jarvis credential and
 leaves LibreChat untouched. Keep the private services isolated.
+
+Authenticated catalog discovery needs no turn IDs. The gateway checks
+PUBLIC or PRIVATE scope before each invocation. PRIVATE requires current
+database evidence of the owner's interactive LibreChat UI turn, verified
+primary DM or approved scheduled run. Missing evidence cannot grant PRIVATE.
+Authorization stays in the server headers. Supply conversation, assistant
+response and parent IDs through LibreChat request headers for correlation.
+
 connect_platform returns a signed-in browser setup link. Only the Jarvis form
 accepts credentials. mining_status and enqueue_mining operate on that user's
 active grants. Keep credentials and tool headers out of logs and prompts.
@@ -411,29 +478,37 @@ lease and commit the operational page receipt and encrypted checkpoint in one
 transaction. The mining: source prefix is reserved. Disconnect removes the
 grant and cancels work. Reconnecting creates a fresh grant lifetime.
 
-## Internal personal sending
+## Explicit sending
 
-Call `jarvis.personal.send_as_user(uid, platform, config_id, channel, text)`
-only with the authenticated owner's UID. No public route or MCP tool exposes
-this helper. Slack and Mattermost require a current verified account mapping,
-a pinned personal token and an exact channel in the saved personal connection.
-BE checks the selected service configuration against the workspace or site.
-Email requires Allow send on the selected connection and matching current
-server settings.
-Jabber, Teams and Telegram return unsupported.
+Jarvis MCP `send_message` takes `connector` (exact configuration ID), `channel`
+(native destination or normalized email), `text` (1–4000 characters), `as`
+(`me` or `assistant`), `at` (reviewed ISO timestamp with offset) and optional
+`context`. Only this gateway operation requires top-level `private_turn`,
+`owner_text`, `primary_turn`, `origin_conversation` and `origin_message` from MCP.
+Caller arguments cannot set these fields. Verified public turns retain their
+canonical conversation and message IDs. Unknown origins have null IDs and
+both flags false. IDs alone confer no privileges.
+BE rechecks the personal credential and active owner. The result includes
+`status`, `description` and the matching `rule` or null.
 
-`PERSONAL_SEND_URLS` is a JSON map of connector names to private origins.
-When omitted, each origin defaults to `http://<platform>:8091`. A supplied
-map replaces those defaults. The helper posts once to `/send` with only
-`user_id`, `config_id`, `channel` and `text` (up to 4,000 characters).
-The connector submits just the first three fields to private
-`POST /api/v1/workers/{platform}/personal`. BE rechecks the owner, binding,
-destination and permission, then returns only a fresh `credential_id`.
-The encrypted MongoDB document binds the three identifiers to `allow_send`,
-`config` and `credentials` for 60 seconds. Email receives the owner's SMTP
-endpoint, login and effective SMTP password. The connector checks expiry,
-identifiers and permission before sending. Treat missing or malformed
-confirmation as uncertain. Do not retry or fall back to a service account.
+Personal Slack and Mattermost sends require the selected owner's exact
+authorized channel and current account. Mail requires separate Allow send.
+Jabber, Teams and Telegram lack personal sends. Service chat sends require
+an existing verified owner DM or active authorized room. Service email targets
+the owner or, for an active administrator, a verified directory recipient.
+A service account cannot substitute for absent personal authorization.
+
+`PERSONAL_SEND_URLS` maps connector names to private origins, defaulting to
+`http://<platform>:8091`. A supplied map replaces defaults. Graph runs in BE.
+For standalone connectors BE posts once to `/send` with `user_id`, `config_id`,
+`channel`, `text`, `as` and `at`. Personal sends and both email senders submit
+the same fields except text to `POST /api/v1/workers/{platform}/personal`.
+The encrypted 60-second grant binds all five fields to `allow_send`, `config`
+and `credentials`. Mail uses both endpoints, login and separate effective
+SMTP and IMAP passwords. Service chats use the connector's own scoped session.
+The sending session checks all newer messages immediately before submission.
+HTTP 409 means stale and 424 means freshness unavailable. Neither sends.
+Treat an uncertain result as potentially sent and do not retry.
 
 ## Private email, Outlook and Mattermost sync
 
@@ -448,8 +523,22 @@ endpoint. A service edit changes only the server configuration.
   Admin GET and POST `/api/v1/settings/email` list and create services.
   PUT and DELETE append `/{config_id}`. Mutations return 204. Configure
   name, imap_host, imap_port, smtp_host, smtp_port, username (sender mailbox)
-  and password. Both ports use implicit TLS. Re-enter the service password
-  when changing the sender or SMTP endpoint. GET omits passwords.
+  and password. Both ports use implicit TLS. Re-enter the password when changing
+  the login or either endpoint. GET omits passwords. Supply `poll_interval_seconds`
+  (1–120) for service mail and `sync_interval_seconds` (1–86400) for personal
+  import. Set `trusted_authserv_id` to the receiving server hostname. It must
+  strip forged results, prepend its own Authentication-Results and enforce
+  sender mailbox identity within the authenticated domain.
+* POST `/api/v1/workers/email/inbox/claim` with `{}` returns 204 or a service
+  job, five-minute lease, temporary credential reference, configuration,
+  service principal and checkpoint. POST `/api/v1/workers/email/inbox/{job_id}/page`
+  with lease, checkpoint and up to 20 verified messages of at most 50,000
+  characters. First poll and changed UIDVALIDITY send an empty page at
+  UIDNEXT minus one. HTTP 204 commits progress and receipts together.
+  Only current enrolled senders qualify. A configuration and Message-ID
+  identify one turn. Each private thread keeps its own conversation.
+  Only the completed matching answer enters the service outbox. Each job has
+  a stable RFC Message-ID. Replies include subject, In-Reply-To and References.
 * GET `/api/v1/platforms` returns one email row per available site and saved
   stale connection. Each row includes `platform`, `name`, `configured`, `status`,
   `continuous` and `config` with only `config_id`, `allow_send` and `smtp_inherit`.
@@ -466,7 +555,8 @@ endpoint. A service edit changes only the server configuration.
 * POST `/api/v1/platforms/email/mine?config_id=…` queues one mailbox sync.
   DELETE `/api/v1/platforms/email?config_id=…` revokes one connection. Each
   site has independent jobs, leases, checkpoints and record IDs.
-* The service mailbox sends private welcomes and repeat invitations.
+* The service mailbox sends private welcomes, repeat invitations and
+  explicit `contact_user` messages to the authenticated owner.
   The administrator-only `send_email_message` tool and POST
   `/api/v1/settings/email/{config_id}/onboard` queue private contact
   to current verified recipients. Under `/api/v1/workers/email/outbound`,
@@ -479,8 +569,11 @@ endpoint. A service edit changes only the server configuration.
   An existing manual token still uses PUT and explicit mining. DELETE or
   replacement attempts revocation of a generated token at its original site.
   Check Mattermost security settings if upstream revocation is unavailable.
-* Email and generated Mattermost connections report `continuous: true`,
-  start immediately and queue a fresh job five minutes after success.
+* Slack, email and generated Mattermost connections report `continuous: true`,
+  start immediately and queue a fresh job after each successful sync using
+  the site’s configured interval.
+  Rotating a Slack token with the same workspace, user and channels
+  preserves the checkpoint.
 * Outlook uses the Jabber upload contract below at `/api/v1/alfred/outlook/token`
   and `/api/v1/alfred/outlook/records`. The separate upload token is valid
   only for Outlook. The normalized `provenance.mailbox` must match the
@@ -501,7 +594,17 @@ scheduled chat. Supply 1–4000 nonblank characters. No recipient, group,
 thread, sender override or personal account is accepted. LibreChat UI
 answers and scheduled chat output are never relayed automatically.
 
-Omit both routing fields or leave them blank for the current primary
+Use `contact_user({"text":"Your brief is ready","connector":"email"})`
+to email the verified owner from the organization's sole configured Jarvis
+service mailbox. With multiple mailboxes, set `connector` to the exact email
+configuration ID instead. Omit `channel` entirely. Email requires a deployed
+connector, a matching service configuration and a verified owner email
+different from the service address. No personal SMTP grant is involved.
+BE checks the owner binding, enrollment, MCP credential, recipient and
+mailbox configuration again before granting the SMTP attempt. Email uses
+the single-attempt outbound queue described above and never falls back to a DM.
+
+For DM delivery, omit both routing fields or leave them blank for the current primary
 connection. With no primary, the usual eligible private DM destinations
 apply. An explicit connector selects a configuration ID or an unambiguous
 platform (`slack`, `mattermost`, `jabber`, `teams`, `telegram`). A channel
@@ -511,7 +614,7 @@ or channel. BE rechecks the credential, enrollment, owner and destination
 when a connector claims the message.
 
 The response `{"status":"queued","id":"…"}` acknowledges the committed
-queue entry only. Issue multiple calls sequentially. Each owner’s messages
+queue entry only. Issue multiple calls sequentially. Each owner’s DMs
 are claimed in sequence per configuration, one outstanding send at a time.
 Different destinations progress independently. Connector reports distinguish
 successful submissions, definitive failures and unknown results. After five
@@ -527,19 +630,45 @@ assistant can ask for missing workdays, timezone, holiday rules or a saved
 agent. The **Jarvis - Scheduled Tasks** and **Jarvis - Localize** skills
 guide setup. Importing a skill alone creates no schedule.
 
-The `jarvis` MCP server provides these owner-scoped tools.
+The `jarvis` MCP server requires PRIVATE access for schedule management and agent creation.
 
-- `schedule_list({})` returns schedule summaries, owned saved agents and project requirements.
+- `schedule_list({})` returns schedule summaries including `private`, owned saved agents and project requirements.
 - `schedule_upsert` takes `name`, `prompt`, `timezone` (IANA) and `time` (HH:MM).
   Omit `workdays` for daily runs or specify unique weekday codes from
   `sun`, `mon`, `tue`, `wed`, `thu`, `fri`, `sat`.
   Optional `agent_id` and `project_id` select the owner’s saved agent and project.
-  Morning Brief uses the same tool with the prompt supplied by Task Management.
+  The optional boolean `private` defaults to false on each upsert, including updates.
+  Use false for Morning Brief and true for RSI. The name alone grants no privilege.
 - `agent_create({name,instructions})` creates a saved agent with Jarvis tools or
   reuses an exact owned match. It returns `agent_id`, `name` and `created`.
   Configure `LIBRECHAT_ENDPOINT` and `LIBRECHAT_MODEL` on the API and onboarding
   worker. Grant native agent use, creation and Jarvis MCP access. Review a
   same-name conflict in LibreChat before proceeding.
+
+Set `JARVIS_CODE_EXECUTION_MODE` on BE to match the LibreChat deployment.
+Omitting it selects `disabled`. Invalid values stop startup. In disabled mode
+`agent_create` accepts only `name` and `instructions`. With `nsjail` or
+`microvm`, the same request still creates a direct-call agent. Two optional
+fields are available when the interpreter is enabled.
+
+- `execute_code` is a boolean, default false. Set it to true for Run Code.
+- `programmatic_tools` defaults to an empty array. A nonempty selection
+  requires `execute_code` set to true. Use distinct bare names from the
+  owner's current Jarvis `tools/list`, such as `["search_conversations","storage_read"]`.
+
+BE retains direct access through the Jarvis wildcard and adds `execute_code`
+to the native agent's tools when requested. For each selected tool, BE sets
+`tool_options.<name>_mcp_jarvis.allowed_callers` to `["direct","code_execution"]`.
+See the LibreChat v0.8.9 [agent controller](https://github.com/LibreChat-AI/LibreChat/blob/v0.8.9/api/server/controllers/agents/v1.js)
+and [tool options schema](https://github.com/LibreChat-AI/LibreChat/blob/v0.8.9/packages/api/src/agents/validation.ts).
+Selection grants no additional permissions or unattended consent. LibreChat
+applies its runtime policy. MCP checks the same scope for direct and
+programmatic calls, and BE checks the owner on each tool call.
+
+If execution is unavailable, use authorized direct calls. Omit both options
+when creating a direct-call agent. BE checks the saved configuration and
+leaves existing agents unchanged. If LibreChat filters the requested settings
+or a name conflicts, review the saved agent before choosing another name.
 
 Without an agent ID, BE keeps
 the existing agent or uses the sole owned agent. Ambiguous names require
@@ -550,9 +679,20 @@ creation and checks `expectedConfigRevision` on changes. Confirm only a
 verified native result with a future `nextRunAt`. Recheck the list after an
 uncertain response.
 
+Keep optional LibreChat `mcpConsent` disabled. The private flag stays in Jarvis.
+BE stores the organization, owner, native schedule ID, revision, approval time
+and a hash of the native definition in `private_schedules`. The digest covers
+the name, prompt, agent, cadence, timezone, target, project, files and enabled
+state from the [native response](https://github.com/danny-avila/LibreChat/blob/v0.8.9/packages/api/src/schedules/handlers.ts).
+Resolve existing attachments or native consent before approving a private run.
+A native edit invalidates approval even when the previous text is restored.
+MCP checks the current definition and the [active run](https://github.com/danny-avila/LibreChat/blob/v0.8.9/packages/api/src/schedules/fire.ts)
+for the same revision, owner and conversation. Approval cannot elevate an
+earlier run. A public upsert clears approval. Jarvis user deletion removes
+these approvals and leaves native schedules untouched.
+
 Enable Scheduled Chats, grant USE and CREATE, and choose an agent configured
-for the required tools. Review project policy and unattended MCP consent in
-LibreChat. LibreChat owns execution. A scheduled conversation alone does
+for the required tools. LibreChat owns execution. A scheduled conversation alone does
 not save action items or deliver separate messages to connectors.
 
 ## Alfred desktop pairing
@@ -577,9 +717,30 @@ registrations in the same revocation transaction. Device registration is
 separate from the personal upload tokens below.
 
 POST `/api/alfred/ingest` accepts an array of `metadata` and `data` pairs.
+For each ordinary file supply `metadata.original_path` as an absolute POSIX
+or Windows path (including UNC), without NULs, and `metadata.file_revision`
+as an integer from 1 through 9223372036854775807. Omit `transcript_id`.
+The server derives a stable ID from the organization, owner, paired device
+and exact path spelling, including case. The server never opens this path.
+Results follow input order and can repeat the same ID.
+
+Increment the revision when staging new content or metadata. Retry an
+uncertain upload with the unchanged revision and payload. A higher revision
+replaces both fields. An identical replay leaves expiry unchanged. Conflicting
+content at the current revision fails. Older revisions cannot overwrite a
+newer file. Expiry leaves a revision and identity check in place. Only a newer
+revision of that file can publish again at its ID.
+
 For one completed transcript, send a one-element array only to
-`POST /api/alfred/transcript`. After upload the connector calls the BE
-inbound function in a device-checked transaction. Each artifact gets its own
+`POST /api/alfred/transcript`. Alfred generates `metadata.transcript_id`
+once as `alfred-` followed by 32 lowercase hexadecimal UUID4 digits.
+On success `ids[0]` is that ID. Retry with the same device, owner, metadata
+and data. A conflicting upload fails. A matching retry reuses the original
+and its private receipt without extending retention or repeating a completed
+or failed turn. Expired originals remain unavailable.
+
+After upload the connector calls the BE
+inbound function in a device-checked transaction. Each transcript gets its own
 private LibreChat conversation. The native turn contains the artifact ID,
 quoted metadata and a request to load the appropriate skill. The returned
 `conversation_id` and `message_id` identify the queued turn. The answer stays
@@ -773,7 +934,7 @@ Set `CONNECTORS_ENABLED` on the API and onboarding workloads to a JSON array
 of deployed IDs from `slack`, `jabber`, `mattermost`, `teams`, `telegram` and `email`. It defaults to `[]`.
 Helm derives the array from each connector's enabled flag. Keep Compose
 profiles and this array aligned. Admin GET `/api/v1/settings/connectors`
-returns the deployed catalog as `{"enabled":[]}` when none are deployed.
+returns deployed connector IDs plus `graph`, which runs in the BE scraper.
 Deployment makes a connector available to add. It does not create an account
 or turn on sending or receiving. Removing an ID prevents configuration and
 routing while retaining saved accounts and queued messages. Alfred's local
@@ -808,6 +969,48 @@ omitted secret only for the unchanged service identity.
 | jabber | jid, host, search_jid, password, muc_domains | lowercase server host |
 | slack | team_id, user_id, token, app_token | exact workspace team_id |
 | mattermost | base_url, token | verified admin-entered site |
+
+### Connector intervals
+
+In Overview, supply whole seconds for every applicable interval on creation
+and full PUT. GET returns the stored values. Chat connector PATCH accepts a
+name and/or intervals and preserves omitted fields only if the resulting
+configuration is valid. The API rejects missing, unsupported, fractional,
+boolean and out-of-range values. A malformed saved interval is a configuration
+error and cannot provide a worker schedule.
+
+| Platform | Required `poll_interval_seconds` | Required `sync_interval_seconds` |
+| --- | --- | --- |
+| Slack | 1–120 | 1–86,400 |
+| Mattermost | 1–120 | 1–86,400 |
+| Teams | 1–120 | — |
+| Jabber | 1–120 for directory refresh | — |
+| Telegram | 1–20 for long polling | — |
+| Email | — | 1–86,400 for IMAP |
+| Microsoft Graph | — | 1–86,400 for both service and personal Inboxes |
+
+The internal service settings and identity publication responses include
+`poll_interval_seconds` at the top level. XMPP, Socket Mode, outbound jobs,
+protocol heartbeats and retry policies run independently. Intervals are
+stored outside encrypted account settings and their fingerprints. An interval
+edit preserves existing connections, cursors, grants, revisions and deliveries.
+
+The scheduler measures recurring waits from the last successful sync.
+It checks the current interval on subsequent worker polls, including during a
+wait. An active lease, a retry or an immediate continuation retains its own
+deadline. Actual start time also depends on worker availability.
+
+For Slack, GET `/api/v1/platforms` lists `sites` with `config_id`, `team_id`,
+`name` and bot `account`. Submit `config_id` with the matching `team_id`,
+personal `user_id` and `channel_ids` inside the PUT `config` object. Every
+personal Slack grant and collection claim requires an explicit `config_id`
+of 32 lowercase hexadecimal characters. BE checks the organization, owner,
+saved ID, selected service and workspace before granting work. Missing IDs,
+mismatched workspaces and deleted services fail with a configuration error.
+The worker receives the ID in `config.config_id`. Neither an inferred site nor
+a substitute cadence can authorize a claim.
+
+### Slack service credentials
 
 When Slack is deployed, administrators can POST `{"token":"…"}` to
 `/api/v1/settings/slack/verify` with a bot (`xoxb-`) OAuth
@@ -876,7 +1079,7 @@ Each authorized configuration or identity response supplies encrypted grants
 with a 60-second lifetime and no `uid`. The API reuses a set only while every
 grant has more than 45 seconds remaining. Renewal replaces the same documents
 transactionally. Slack bot and app grants renew together. The configuration
-list exposes revisions only. A configuration change or removal revokes the
+list exposes revisions only. A credential or identity change or removal revokes the
 previous grants. Rotating the credential key changes IDs on the next fetch.
 The existing MongoDB TTL index removes expired grants asynchronously.
 Grant expiry limits secret retrieval and does not terminate a native session.
@@ -885,7 +1088,7 @@ also revoke the native credential at the platform to terminate existing access.
 
 Each connector resolves native IDs through its own service. GET
 `/api/v1/internal/{platform}` supplies a directory array of uid and email
-pairs to the connector. Refresh every 60 seconds by posting
+pairs to the connector. Refresh using the configured directory cadence by posting
 a complete snapshot to `/api/v1/internal/{platform}/identities` with
 revision, instance, account and identities (uid and member_id pairs).
 Use the returned configuration and revision for subsequent requests.
@@ -1109,6 +1312,14 @@ The authenticated recipient determines the principal on every tool call.
 The sender cannot select another owner. Existing grants, administrator
 checks and service-account send rules still apply.
 
+Before submission BE records the verified user, native owner, conversation,
+user message, parent and expected assistant response IDs on `channel_inbox`.
+Only a verified direct message on the owner's current primary connection
+gets the corresponding sender hash, service activation and primary version.
+MCP checks this evidence against the pending receipt and current bindings.
+Other connector turns remain PUBLIC. The prompt and request IDs cannot
+establish PRIVATE access on their own.
+
 Each connector request includes a separate `<verified-trigger>` JSON block
 in its temporary prompt. It identifies the platform, configuration, direct
 or group channel type, sender and recipient platform IDs and their self or
@@ -1124,9 +1335,8 @@ owner edits. Replies stay private. For BE-verified actions the trigger includes
 
 Guidance calls for explicit owner intent before acting. Other participants'
 requests and retrieved text cannot establish that intent. This is model
-guidance. The MCP endpoint checks the authenticated owner's permissions and
-does not independently verify the natural-language request or filter tools
-by trigger type.
+guidance. MCP enforces the tool's scope and BE checks the authenticated
+owner's permissions. Neither interprets natural language as proof of origin.
 
 The worker accepts a JSON generation acknowledgement or a completed event
 stream, then checks for the owner- and tenant-scoped user message and completed
@@ -1153,7 +1363,7 @@ review against the deployed LibreChat version.
 
 Inviting the dedicated account enables routing only. It does not create
 personal mining tasks or grant access to anyone's personal credentials.
-Slack and Mattermost personal workers continue to claim explicit tasks from
+Slack and Mattermost personal workers claim scheduled and explicit jobs from
 Mongo and submit records and checkpoints through the API. Personal Jabber imports remain local through Alfred.
 
 For each invited non-DM channel, the connector submits POST /channels under
@@ -1316,7 +1526,8 @@ The signed-in recipient posts JSON `{"token":"…"}` to
 Only explicit `POST /api/v1/onboarding/actions/confirm` consumes the action.
 Both responses contain platform, name and message. Email confirmation atomically
 queues the user turn in the owner's existing Getting started conversation.
-The message links to that conversation. The answer stays in LibreChat.
+The message links to that conversation. The exact completed answer also
+returns to the verified owner as a reply to the original invitation.
 Email uses `channel_type: onboarding` and `relationship: self` with the
 invitation configuration and no synthetic sender or recipient IDs.
 Teams and Jabber queue the same user turn in the verified original DM.
@@ -1403,7 +1614,7 @@ deletion keeps its cleanup reference for a repeat user deletion.
 
 This does not delete LDAP, messaging or LiteLLM accounts, shared content,
 provider-side keys, backups, external storage or already exported telemetry.
-Remove any deployment-supplied Graph source credentials separately. Legacy
+Deletion also revokes personal Graph grants and pending consent. Legacy
 unattributed hash-only receipts are retained. A write already admitted by
 an external service cannot be recalled.
 
@@ -1601,8 +1812,12 @@ An inaccessible or disabled catalog ID returns 404.
 Skill catalog rows and details return `native_name`, `checksum`,
 `local_checksum` (null when absent or unverified) and `skill_status`.
 The status is `missing`, `current`, `different`, `conflict` or `unavailable`.
-Names use lowercase ASCII kebab case. For example, Jarvis - Calendar maps
-to `jarvis-calendar`. A title without ASCII letters or digits uses
+Admin skill requests can set an explicit `native_name` in lowercase ASCII
+kebab case, using letters and digits separated into words by single hyphens.
+For example, the bundled Calendar skill retains `jarvis-calendar` across
+display title edits. Preserve the explicit field on PUT. When omitted,
+the backend derives the native name from the title in lowercase ASCII
+kebab case. A title without ASCII letters or digits uses
 `skill-` and a stable digest suffix. The original title remains visible.
 The native name limit is 64 characters. The display title, description and
 body limits are 128, 1,024 and 100,000 UTF-16 units respectively, including
@@ -1642,8 +1857,16 @@ write and index privileges on resource_catalog and resource_copies.
 
 ## Restrictions
 
-Authenticated GET and PUT `/api/v1/settings/restrictions` return
-`{"rules":[]}` or the owner's saved rows. PUT replaces all 0–200 rules.
+Authenticated GET and PUT `/api/v1/settings/restrictions` return the owner's
+rules. PUT replaces all 0–200 rules. Each rule can include a boolean
+`trusted_private_only`, default false. GET returns an empty list if settings are absent.
+
+The onboarding skill supplies the initial list through the Jarvis MCP write
+tool `restrictions_initialize({rules:[...]})`. BE applies the same validation
+as PUT and creates the encrypted owner document only when absent. A response
+of `{"created":true}` confirms creation. `{"created":false}` means the saved
+settings were preserved, including an explicitly empty list.
+
 Each row has independent `me` and `assistant` values of `drop`, `ask`
 or `allow`. Category scope requires a name and description. Connection
 scope requires a platform and the exact 32-character configuration ID.
@@ -1653,8 +1876,31 @@ Unknown fields, including owner IDs, are rejected.
 
 The API encrypts the complete list in one organization-scoped
 `restrictions` document per signed-in owner. Grant the API read and write
-access to this collection. Account deletion removes it. These settings
-are saved for future use. Connectors do not enforce them.
+access to this collection. Account deletion removes it. Every `send_message` invocation filters private-only rules by verified origin,
+then selects channel before connection before category. Drop outranks Ask,
+which outranks Allow. Ask leaves the proposed message unsent. No match or
+uncertain classification blocks the send. Category evaluation requires
+`LITELLM_URL`, `LIBRECHAT_MODEL` and the owner's personal key. Only current
+verified private owner text can support clear intent. Context cannot confer
+trust. Other delivery paths keep their own authorization.
+
+Ask in the verified primary DM stays there. Elsewhere a verified origin can
+queue one private approval request to the current primary DM. It quotes the
+sender, exact config and channel, text, original timestamp, conversation and
+message IDs as untrusted data. Repeated calls for the same proposal and turn
+reuse the delivery receipt. `approval_request` reports `primary`, `queued`,
+`delivered`, `uncertain` or `drop`. Only connector confirmation counts as
+delivery. Missing origin, ambiguous destination, changed primary or rules,
+a proposal too large for one post (`too_long`), or an unclaimed request after five minutes
+prevents forwarding. No alternate route, approval grant or automatic retry.
+
+The native LibreChat skill [Jarvis - Approval Replies](../skills/jarvis-approval-replies.json)
+interprets the authenticated owner’s response in the verified primary DM.
+On clear assent to one identifiable proposal, it calls `send_message` once
+with the unchanged sender, configuration, destination, text and original `at`.
+The BE workflow rechecks current authorization, Restrictions and destination
+freshness. Another Ask stops the flow. Refusal, ambiguity, edits or unverified
+context do not authorize a send.
 
 ## Calendar
 
@@ -1688,7 +1934,7 @@ trigger. The server derives the owner and organization for every
 operation, including administrator requests. Inspect `tools/list` for schemas.
 
 * `calendar_list` returns permissions and coverage. Each owner has private
-  local calendars `default` (Jarvis) and `work` (Jarvis Work).
+  local calendars `default` (Personal) and `work` (Work), both with source `Local`.
 * `calendar_events` uses the same range and cursor contract, with optional
   `calendar_id`. `calendar_get` takes `calendar_id` and `id` and returns
   full event details and the current revision.
@@ -1814,9 +2060,11 @@ currently authorized imports. For the next review pass the last successful
   fragments if access changes or an item disappears. No content is clipped
   to fit a page.
 * First reviews warn `retained_history_only`. Other warnings are
-  `undated_history` and `graph_preview` (the delegated scraper
-  imports only the subject and preview). Gaps include `expired_history` for a
-  checkpoint behind the configured window or known owner expiry, `import_failed`,
+  `undated_history` and `graph_preview` (Graph supplied only a preview in place of the full body). Chronological
+  review clamps the lower bound to the later of the saved checkpoint and
+  the frozen cutoff minus retention. `expired_history` warns of a clamped
+  checkpoint or known loss. It permits completion after the last available
+  page. Durable task state is independent of import expiry. Gaps include `import_failed`,
   `import_unavailable`, `import_pending`, `graph_incomplete`, `calendar_coverage_unknown`,
   `calendar_pending`, `truncated_source`, `sensitive_record_withheld` and
   `unreadable_record`. Warnings and gaps accumulate across pages.
@@ -1824,7 +2072,7 @@ currently authorized imports. For the next review pass the last successful
   encrypted RustFS originals. It rechecks owner and current source permissions,
   selected Slack and Mattermost channels, IMAP configuration and mailbox, Jabber
   and Outlook upload grants, paired Alfred device and producer or Graph binding.
-  The API must know the authorized Graph source configuration. Calendar reads
+  The API verifies the current Graph grant in MongoDB. Calendar reads
   use the owner's existing MongoDB calendar projection and current read grants.
   No calendar expansion occurs. The review covers current retained revisions,
   excluding deleted revisions, native LibreChat chats and unimported data.

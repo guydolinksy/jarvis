@@ -18,14 +18,17 @@ def inbound(device, artifact_id, metadata, session):
     account, email = active_account(uid, session)
     if (device['org'] != cfg.org_id or not account or not email or not paired(uid, device_id, session)):
         raise HTTPException(403, 'Active paired owner required')
+    if not isinstance(artifact_id, str) or metadata.get('transcript_id') != artifact_id:
+        raise HTTPException(422, 'Transcript ID must match artifact ID')
     from jarvis.imports import get_artifact
     artifact = get_artifact(uid, artifact_id, device_id)
-    if artifact['metadata'] != metadata:
+    if digest(artifact['metadata']) != digest(metadata):
         raise HTTPException(404, 'Transcript unavailable')
     channel = digest(cfg.org_id, 'alfred', uid, device_id, artifact_id)
     key = receipt_key(channel, artifact_id)
     link = db.dm_channels.find_one({'_id': channel}, session=session)
-    if not link:
+    new_channel = link is None
+    if link is None:
         cid, epoch = str(uuid4()), uuid4().hex
         route = dict(uid=uid, owner=account['owner'], cid=cid, epoch=epoch, channel=channel, receipt=key)
         link = DMChannel(_id=channel, config_id=device_id, sender=digest(uid), epoch=epoch,
@@ -35,8 +38,14 @@ def inbound(device, artifact_id, metadata, session):
                 epoch=link['epoch'], cid=link['cid'])
     if not target(item, uid, session):
         raise HTTPException(403, 'Alfred channel binding changed')
-    existing = db.channel_inbox.find_one(item, {'native_cid': 1}, session=session)
-    if not existing:
+    # Channel and receipt commit together. Never rebuild a missing receipt on replay.
+    if not new_channel:
+        existing = db.channel_inbox.find_one(item, {'native_cid': 1}, session=session)
+        if existing is None:
+            raise HTTPException(409, 'Inconsistent transcript receipt')
+        cid = existing.get('native_cid', link.get('native_cid', link['cid']))
+    else:
+        cid = link['cid']
         quoted = json.dumps(metadata, ensure_ascii=False, allow_nan=False, separators=(',', ':'))
         text = (f'Alfred transcript uploaded. Artifact ID: {artifact_id}\n'
                 'Load the appropriate skill to review this transcript, summarize it and extract action items.\n'
@@ -51,5 +60,4 @@ def inbound(device, artifact_id, metadata, session):
             payload=encrypt(dict(channel_id=channel, sender=uid, message_id=artifact_id, text=text, thread=None)))
         db.channel_inbox.insert_one(receipt, session=session)
         activity(uid, session, instant)
-    return dict(conversation_id=(existing or {}).get('native_cid', link.get('native_cid', link['cid'])),
-                message_id=native_message_id(key))
+    return dict(conversation_id=cid, message_id=native_message_id(key))

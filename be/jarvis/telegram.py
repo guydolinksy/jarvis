@@ -154,7 +154,7 @@ def challenge(row, policy, data, session):
         code_hash=code_hash(claim, code), attempts=0)}, session=session)
     if not result.matched_count:
         raise HTTPException(403, 'Invalid or expired Telegram link')
-    return (f'Your Telegram ID is {data.sender}. Your Jarvis linking code is {code}. '
+    return (f'Your Telegram ID is {data.sender}. Your {cfg.site_name} linking code is {code}. '
             'Enter it only in your own My Connections page if you requested this link. '
             'Never share it. Otherwise ignore this message.')
 

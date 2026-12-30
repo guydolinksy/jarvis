@@ -1,10 +1,12 @@
 """Private owner-verified tool execution for the Jarvis MCP gateway."""
 from hashlib import sha256
+from uuid import UUID
 import re
 
 from fastapi import APIRouter, HTTPException, Request
 
-from . import alfred, calendar, contact, feed, schedules, sender, storage
+from . import alfred, calendar, contact, feed, restrictions, schedules, sender, storage
+from .skills.send_message.scripts import send as outbound
 from .core import cfg, db, now
 from .enrollment import active
 from .mining import authorize, enqueue, platforms
@@ -13,12 +15,14 @@ router = APIRouter()
 NAMES = ['slack', 'jabber', 'mattermost', 'email', 'outlook']
 SENDERS = {'send_email_message': 'email', 'send_jabber_message': 'jabber', 'send_teams_message': 'teams', 'send_telegram_message': 'telegram'}
 TOOLS = {
-    'contact_user': 'Queue a private message from Jarvis to the authenticated owner. A queued message is unconfirmed. Do not retry.',
+    'send_message': 'Send once subject to Restrictions and destination freshness. Never retry an uncertain result.',
+    'restrictions_initialize': 'Initialize owner restrictions only if absent. Preserve all saved lists, including empty ones.',
+    'contact_user': 'Queue a private message from the assistant to the authenticated owner. A queued message is unconfirmed. Do not retry.',
     'alfred_routes': 'List the owner’s connected Alfred devices and advertised tool prefixes.',
     'alfred_call': 'List or invoke tools on one connected Alfred device and prefix.',
     'artifact_get': 'Read one Alfred artifact owned by the signed-in user from a currently paired device.',
     'search_conversations': 'Search the signed-in owner’s imported chat history.',
-    'send_email_message': 'Queue one explicitly requested email to a verified Jarvis user. Never retry.',
+    'send_email_message': 'Queue one explicitly requested email to a verified user. Never retry.',
     'send_telegram_message': 'Send one explicitly requested private DM to a linked Telegram user ID. Never retry.',
     'send_teams_message': 'Send one explicitly requested Teams DM to a work email. Never retry.',
     'connect_platform': 'Return a secure setup link. Never ask for credentials in chat.',
@@ -50,10 +54,16 @@ def principal(request, body):
 
 
 def schema(name):
+    if name == 'send_message':
+        return dict(name=name, description=TOOLS[name], inputSchema=outbound.Request.model_json_schema(),
+                    annotations={'readOnlyHint': False, 'idempotentHint': False})
     if name == 'search_conversations':
         return feed.schema()
     if name in storage.TOOLS:
         return storage.schema(name)
+    if name == 'restrictions_initialize':
+        return dict(name=name, description=TOOLS[name], inputSchema=restrictions.Settings.model_json_schema(),
+                    annotations={'readOnlyHint': False, 'idempotentHint': True, 'destructiveHint': False})
     if name == 'contact_user':
         return dict(name=name, description=TOOLS[name], inputSchema=contact.Contact.model_json_schema(),
                     annotations={'readOnlyHint': False, 'idempotentHint': False})
@@ -97,13 +107,18 @@ def schema(name):
                              'required': [k for k in fields if k not in ('thread', 'config_id')], 'additionalProperties': False})
 
 
+ALL_TOOLS = (*TOOLS, *calendar.TOOLS, *schedules.TOOLS, *storage.TOOLS)
+
+
+def visible(uid, name):
+    return name in ALL_TOOLS and (name not in SENDERS or sender.can_send(uid, SENDERS[name]))
+
+
 def call(uid, name, args):
     if name == 'search_conversations':
         return feed.call(uid, args)
     if name in storage.TOOLS:
         return storage.call(uid, name, args)
-    if name in schedules.TOOLS:
-        return schedules.call(uid, name, args)
     if name == 'artifact_get':
         return alfred.artifact_get(uid, args)
     if name in ('alfred_routes', 'alfred_call'):
@@ -138,14 +153,32 @@ def call(uid, name, args):
 @router.post('/internal/tools')
 def execute(request: Request, body: dict):
     uid, owner, proof = principal(request, body)
-    allowed = (*TOOLS, *calendar.TOOLS, *schedules.TOOLS, *storage.TOOLS)
     fields = {'uid', 'org', 'owner', 'operation'}
     if body.get('operation') == 'list' and set(body) == fields:
-        return {'tools': [schema(name) for name in allowed
-                          if name not in SENDERS or sender.can_send(uid, SENDERS[name])]}
+        return {'tools': [schema(name) for name in ALL_TOOLS if visible(uid, name)]}
+    if body.get('name') == 'send_message':
+        fields |= {'private_turn', 'owner_text', 'primary_turn', 'origin_conversation', 'origin_message'}
+        primary = body.get('primary_turn')
+        origin, message = body.get('origin_conversation'), body.get('origin_message')
+        private, text = body.get('private_turn'), body.get('owner_text')
+        try:
+            known = (isinstance(origin, str) and isinstance(message, str) and origin != message
+                     and str(UUID(origin)) == origin and str(UUID(message)) == message)
+        except ValueError:
+            known = False
+        if (type(private) is not bool or type(primary) is not bool or (primary and not private)
+                or (not known and (private or origin is not None or message is not None))
+                or (text is not None and (not private or not isinstance(text, str)))):
+            raise HTTPException(422, 'Invalid send evidence')
     if (body.get('operation') != 'call' or set(body) != fields | {'name', 'arguments'}
-            or not isinstance(body['arguments'], dict) or body['name'] not in allowed):
+            or not isinstance(body['arguments'], dict) or body['name'] not in ALL_TOOLS):
         raise HTTPException(422, 'Invalid tool request')
+    if body['name'] == 'send_message':
+        return {'output': outbound.send(uid, owner, proof, body['arguments'], private, text, primary, origin, message)}
+    if body['name'] == 'restrictions_initialize':
+        return {'output': restrictions.initialize(uid, owner, proof, body['arguments'])}
     if body['name'] == 'contact_user':
         return {'output': contact.send(uid, owner, proof, body['arguments'])}
+    if body['name'] in schedules.TOOLS:
+        return {'output': schedules.call(uid, owner, proof, body['name'], body['arguments'], visible)}
     return {'output': call(uid, body['name'], body['arguments'])}
