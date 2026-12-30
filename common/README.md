@@ -143,19 +143,39 @@ use `group_ids`, `priority`, `system_prompt`, `platforms` and
 
 In Restrictions, users add category, connection or channel rows and
 choose Drop, Ask or Allow independently for Send as Me and Send as 🧞.
-These settings are saved only. Connectors do not enforce them yet.
+BE enforces Restrictions only for MCP `send_message`, for both sender choices.
+Onboarding, automatic replies and `contact_user` keep their own authorization
+checks. Only Allow can proceed to the destination freshness check. No matching
+rule means Drop. Ask leaves the proposed message unsent.
 
 `GET` and `PUT` at `/api/v1/settings/restrictions` return `{"rules": [...]}`.
-PUT accepts the same shape with 0–200 rows. Each row has `scope`, `me`
-and `assistant`. Both sender decisions use `drop`, `ask` or `allow`.
+PUT accepts the same shape with 0–200 rows. Each row has `scope`, `me`,
+`assistant` and a boolean `trusted_private_only`. BE defaults an omitted
+flag to false. When true, the rule applies only in a verified
+trusted private chat. Both sender decisions use `drop`, `ask` or `allow`.
+
+If the owner has no saved document, GET returns `{"rules":[]}` without
+writing anything. The owner-scoped Jarvis MCP tool
+`restrictions_initialize({rules:[...]})` atomically creates settings from
+the supplied rules only when the document is absent. It returns
+`{"created":true}` on creation or `{"created":false}` when settings already
+exist. Preserve all saved edits, including an intentionally empty list.
+
+Only the onboarding skill supplies the editable first category `clear intent`
+with `trusted_private_only` set to true. The classifier requires the owner's
+own words in a verified private chat to establish intent for that specific
+sender, destination and message. Model-supplied context alone cannot
+establish intent or chat trust.
+
+Connection and channel rows can target Microsoft Graph (`platform="graph"`).
 
 | Scope | Additional fields |
 | --- | --- |
-| `category` | `name` and `description` for future classification |
+| `category` | `name` and `description` for classification |
 | `connection` | `platform` and `connection` (exact configuration ID) |
 | `channel` | `platform`, `connection` and `channel` (exact channel ID) |
 
-The intended priority is channel, then connection, then category.
+Match channel first, then connection. Classify categories only if neither matches.
 Within the highest matching scope, Drop takes precedence over Ask,
 then Allow, for the selected sender.
 
@@ -166,6 +186,37 @@ the entire rule list encrypted in `rules`. Scope reads, updates and
 user deletion by both `org` and `_id`. Each save increments the integer
 `users.restrictions_revision` in the same transaction as the rules update
 to serialize saves with user deletion. The first save creates the field.
+
+### Ask delivery
+
+Outside the owner's verified primary DM, Ask forwards one private request
+to that DM only. It quotes the proposed sender, configuration, destination,
+text, original `at` and verified originating conversation and message IDs.
+In the primary DM, ask there without forwarding again. Drop the request
+when the route is missing, ambiguous or unreachable, or the complete request
+cannot fit in one post. No alternate destination is eligible.
+
+`channel_inbox` stores a delivery-only `AskReceipt` with `pending=false`.
+Its ID deduplicates the proposal and verified origin for that organization
+and owner. A `queued` receipt contains the encrypted request and routing
+evidence in `private_body`, a contact sequence, ready time, five-minute
+`ask_until` deadline and one job pinned to the primary version. Before
+claiming, BE rechecks the route and Restrictions. A claimed job records
+the route revision and its own five-minute result deadline. The receipt
+stays `queued` until delivery is resolved.
+
+On completion BE retains only `_id`, `org`, `private_uid`, `pending=false`
+and `ask_status` (`delivered`, `drop` or `uncertain`). Only `delivered`
+confirms delivery of the question. Do not retry uncertain delivery.
+No status records approval or authorizes a send.
+
+The native LibreChat skill **Jarvis - Approval Replies** interprets the
+authenticated owner's reply in the verified primary DM. If the owner clearly
+approves one identifiable proposal, the skill reissues `send_message` once
+with the exact sender, configuration, destination, text and original `at`.
+BE rechecks current authorization and Restrictions. An allowed send still
+requires a fresh destination check. The skill stops on another Ask.
+Refusals, ambiguous replies, edits and unverified context do not trigger a reissue.
 
 ## Personal MCP credentials
 
@@ -190,39 +241,78 @@ to private BE at `POST /internal/tools` on port 8002. Send the verified
 organization, owner binding, enrollment and access flags on every operation.
 Only the gateway serves `/api/mcp`. No service token is involved.
 
-## Private personal sending
+## MCP turn scope
+
+Authenticated catalog discovery needs no turn IDs. Check scope before each
+direct or programmatic tool call. PUBLIC still requires owner authorization.
+PRIVATE requires database evidence of the verified owner's current primary
+DM, authenticated interactive LibreChat UI turn or approved native schedule
+run. IDs only correlate records. Missing or ambiguous evidence, lookup
+errors and caller claims cannot establish PRIVATE scope.
+
+API startup indexes `channel_inbox` by `(org, native_cid, response_id)`.
+The optional fields `turn_uid`, `turn_owner` and `turn_message_id` identify
+the Jarvis user, LibreChat owner and native input message. Check
+`turn_verified_dm`, `turn_primary_version`, `turn_sender_hash` and
+`turn_activation` against the current primary connection and account
+binding before treating a connector turn as private.
+
+Native schedules are PUBLIC unless approved for PRIVATE access. Resolve
+the run through its native conversation mapping. API startup creates a
+unique index on `(org, uid, owner, schedule_id)` in `private_schedules`.
+Each approval records the approved `definition_hash`, integer `revision`
+and UTC BSON date `approved_at`. A changed definition loses private access.
+BE increments `users.schedule_scope_revision` in the approval transaction
+to serialize approval writes with synchronous user deletion.
+
+## Private connector sending
 
 Each standalone connector installs `jarvis_common` and starts
-`jarvis_common.personal.start_personal_server(platform, handler=None)` with
+`jarvis_common.personal.start_personal_server(platform, handler=None, *, service_handler=None)` with
 its literal platform name. The daemon listens privately on port 8091.
 Keep this port off public ingress. No internal service bearer is used.
 Connectors use the private BE origin in `JARVIS_URL` on port 8000 for
 `/api/v1/internal/*` and `/api/v1/workers/*`.
 Public BE serves the other routes, including health, on port 8001.
 
-Send `POST /send` with exactly four nonblank UTF-8 JSON string fields,
-`user_id`, `config_id`, `channel` and `text`. Limit text to 4,000 characters.
+Send `POST /send` with exactly six nonblank UTF-8 JSON string fields,
+`user_id`, `config_id`, `channel`, `text`, `at` and `as`. Use the exact service
+configuration ID and native destination. Supply `at` as an ISO 8601 timestamp
+with seconds, optional fractional seconds and an explicit offset, such as
+`2026-01-01T12:00:00Z` or `2026-01-01T14:00:00+02:00`. Future timestamps
+are invalid. Limit text to 4,000 characters.
 Supply a single Content-Length up to 256 KiB. The socket read timeout is
 10 seconds. The listener rejects extra fields, including credentials.
 
-For a supported platform, the session broker posts only `user_id`, `config_id`
-and `channel` to `/api/v1/workers/{platform}/personal`. BE checks current
+Set `as` to `me` for the personal handler or `assistant` for the service
+handler. A missing handler returns 501 without switching identities.
+On chat platforms the service handler receives only the six request fields.
+The trusted service host obtains the current session for that configuration
+and verifies the service account and destination.
+
+For personal sends and both email identities, the session broker posts only
+`user_id`, `config_id`, `channel`, `as` and `at` to
+`/api/v1/workers/{platform}/personal`. BE checks current
 owner, configuration, account binding and permission and returns only
 `credential_id`. The broker resolves the temporary MongoDB record
-described below. Its encrypted JSON contains those same three fields plus
+described below. Its encrypted JSON contains those same five fields plus
 `allow_send`, `config` and `credentials`. Require exact matching values
 and boolean true for `allow_send` before adding the three authorized
 fields to the handler payload. Missing or disabled access returns 403.
 
 The synchronous handler receives the decoded dictionary once and returns
-`(status, body)`. Verify the personal account and destination before sending.
-Never substitute a service identity or log credentials or request bodies.
+`(status, body)`. Verify the selected account and destination. Immediately
+before sending, check the destination for messages newer than `at`. Return
+409 if any exist or 424 if freshness cannot be established. Neither outcome
+permits sending. Keep credentials and request bodies out of logs.
 Return 200 with `{"message_id":"…"}` on confirmed success. Errors contain
 only `error` with the corresponding value below.
 
 | Status | Error |
 | --- | --- |
 | 403 | `forbidden` |
+| 409 | `stale` |
+| 424 | `freshness_unavailable` |
 | 501 | `unsupported` (returned when no handler is installed) |
 | 422 | `invalid` |
 | 503 | `unavailable` |
@@ -230,6 +320,40 @@ only `error` with the corresponding value below.
 
 Handler exceptions and invalid results count as uncertain. Do not retry
 an uncertain send. The listener does not evaluate Restrictions or approvals.
+
+## Connector intervals
+
+Administrators set whole seconds per configuration. Require each applicable
+top-level field on create, full PUT, stored `channel_services` documents and
+admin configuration responses. PATCH may retain valid unchanged fields.
+The `StoredChannelService` variants specify the required fields by platform.
+A dash marks an inapplicable field. There are no default intervals.
+
+| Platform | `poll_interval_seconds` | `sync_interval_seconds` |
+| --- | --- | --- |
+| Slack | 1–120 | 1–86400 for personal imports |
+| Mattermost | 1–120 | 1–86400 for personal imports |
+| Teams | 1–120 | — |
+| Jabber | 1–120 for directory refresh | — |
+| Telegram | 1–20 for long poll timeout | — |
+| Email | 1–120 for service IMAP | 1–86400 for personal IMAP imports |
+| Microsoft Graph | — | 1–86400 for service and personal mail |
+
+Require `poll_interval_seconds` at the top level of chat worker configuration
+responses, including responses to identity publication. Keep XMPP live.
+BE schedules recurring imports using the selected service configuration's
+`sync_interval_seconds`. For missing or invalid data, report the specific
+field and expected range without exposing credentials. Stop the affected
+poll or sync until the configuration is valid. Do not substitute a timer.
+
+For recurring imports, BE can record the UTC BSON date `next_sync_from`
+on `mining` and `scrapers`. Recalculate the next regular `due` time from
+that date plus the current interval. Leave retries and active leases alone.
+
+An interval edit preserves service identity, sessions, grants, cursors,
+conversations, routing revision and pending deliveries. Keep intervals out
+of identity and delivery checks. They do not control protocol heartbeats,
+live streams, retry backoff, internal job polling or outbound queues.
 
 ## Connector identity
 
@@ -332,7 +456,22 @@ the OS credential store and checks status with that bearer. A pending
 device receives 202, an active device receives 200, and an invalid,
 expired or revoked credential receives 403.
 
-Store devices in `alfred_devices`, separate from Alfred upload tokens.
+Alternatively, the signed-in owner can generate a single-use code in
+My Connections and enter it in Alfred. Under `/api/alfred`, same-origin
+`POST /codes` with `{}` returns the code and UTC `expires_at`. A new code
+replaces the previous one. `DELETE /codes` cancels it and returns 204.
+
+Generate 20 random characters from `ABCDEFGHJKLMNPQRSTUVWXYZ23456789`
+and display five groups of four separated by hyphens. Uppercase the input
+and remove spaces and hyphens before hashing. Store only the latest
+`users.alfred_pairing` with `code_hash` and UTC BSON `expires` ten minutes
+after issuance. API startup creates a unique sparse index on
+`alfred_pairing.code_hash` alone. Do not apply TTL to users.
+Native `POST /redeem` accepts `code`, `name` and `credential`. Check the
+organization, active owner and expiry, then atomically consume the code
+and create the active device. Invalid, used or expired codes return 404.
+
+Store devices in `alfred_devices`, separate from upload and route tokens.
 Both states have an opaque string `_id`, `org`, `name` and a unique
 `token_hash`. Store only hashes of the credential and pairing state.
 
@@ -347,6 +486,62 @@ Both states have an opaque string `_id`, `org`, `name` and a unique
 The sparse unique state index excludes active devices. Scope listing and
 revocation by the indexed pair `(org, uid)` and include the device ID
 when revoking.
+
+### Device credential renewal
+
+Alfred generates each credential with `secrets.token_urlsafe(32)` and saves
+it in the native vault before submitting it. Native `POST /renew` uses the
+current active bearer and a fresh `credential` in the body. Recheck the
+active account and rotate the hash in place, preserving the device ID,
+owner, creation time and grants. Keep codes and credentials out of URLs,
+logs, validation errors and configuration. Only code issuance displays
+the code. No response echoes submitted secrets.
+
+Rotation appends the previous hash to `retired_token_hashes` in the same
+update that replaces `token_hash`. The array is optional before the first
+rotation. Reject a proposed credential if its hash matches a current hash
+or any retired hash on a stored device. API startup creates a sparse,
+nonunique multikey index on `retired_token_hashes` for this equality lookup.
+
+On activation or rotation set UTC BSON dates `renew_after` at 60 days and
+`credential_expires_at` at 90 days. Enforce expiry during authentication.
+Keep `expires` exclusive to pending browser devices. Credential expiry
+does not delete a paired device. Successful redemption and renewal return
+200 with `id`, `name`, `created_at` and both renewal dates in UTC ISO 8601.
+Active `GET /status` includes both dates. Existing pairings without these
+fields return null for both and are due immediately. Their credentials
+remain valid until first rotation unless revoked.
+
+## Slack polling
+
+Require an explicit Slack `config_id` on the personal connection and store
+it on the owner's `mining` document. Check that the selected service belongs
+to the organization and matches the workspace. A workspace cannot select
+a service, even if only one matches. Reject missing or invalid bindings
+with a specific safe error. Do not adopt or repair unbound grants.
+
+Set `continuous` to true and use `status`, `due` and the worker
+lease to schedule polls. Advance the encrypted checkpoint only after
+acceptance. Keep this progress separate from the service bot's read position.
+
+## Microsoft Graph mail
+
+Administrators add Microsoft Graph in Connectors. Store each Jarvis mailbox
+configuration in `channel_services` with `platform="graph"` and encrypted
+settings. Owners authorize personal mailboxes separately in My Connections.
+Derive the owner from the signed-in session. Mail access grants no calendar access.
+
+Store temporary authorization in `graph_oauth`. Bind the request to `org`,
+`uid`, `config_id` and `session`, including the initiating administrator for
+a service mailbox. Encrypt `state`. Check the UTC BSON date `expires` before
+consuming the request once. The API creates a zero-delay TTL index for cleanup.
+
+Keep each delegated grant in `scrapers` with its own `org`, `config_id`,
+`source_id`, binding, encrypted mailbox, account digest and polling state.
+Service grants set `service` to true and omit `uid`. Personal grants carry
+the verified owner's `uid` and their own `allow_send` decision. Check
+readiness (`ready`) and the current binding before use. Keep refresh tokens
+and checkpoints encrypted and separate for each grant.
 
 ## Email and Outlook
 
@@ -399,13 +594,34 @@ SMTP binding before sending. Personal sends resolve only `smtp_host`,
 effective SMTP `password` in credentials. Never include the SMTP override
 in a mining claim.
 
-Use `POST /api/v1/workers/email/claim` for inbox work. The claim includes
+Use `POST /api/v1/workers/email/claim` for personal imports. The claim includes
 `config` with `config_id`, `imap_host`, `imap_port` and `username`, plus
 `credential_id`. Resolve only the IMAP password via `claim_credentials`.
 Read INBOX using implicit TLS. Use the
 existing `/{job_id}/heartbeat`, `/{job_id}/page` and `/{job_id}/finish`
 routes under the same worker prefix. Advance the checkpoint only after
-BE accepts the page. BE schedules the next run five minutes after success.
+BE accepts the page. After success, BE schedules the next run using
+the selected email configuration's `sync_interval_seconds`.
+
+### Service IMAP inbox
+
+BE schedules each service mailbox using `poll_interval_seconds` and the
+last accepted page's UTC `channel_services.inbox.checked`. The optional
+`inbox` field belongs only to the email configuration. Graph uses
+`sync_interval_seconds` for both service and personal mail.
+
+Post `{}` to `/api/v1/workers/email/inbox/claim`. A claim stores a lease
+digest in `inbox.lease` and a five-minute UTC expiry in `inbox.until`,
+preserving any previous `checked` and `checkpoint`. The job ID is the
+configuration ID. Submit the lease, checkpoint and up to 20 messages to
+`/api/v1/workers/email/inbox/{job_id}/page`.
+
+The first page and every change of IMAP `uidvalidity` require an empty
+baseline. Otherwise message UIDs increase strictly beyond the prior
+`last_uid` through the submitted `last_uid`. With a matching unexpired
+lease, BE commits accepted inbound receipts and replaces `inbox` with
+`checked` and `checkpoint` (`uidvalidity`, `last_uid`) in one transaction.
+This releases the lease and leaves personal import progress untouched.
 
 ### SMTP onboarding
 
@@ -505,7 +721,7 @@ authorizes neither fallback nor retry.
 
 ### Conversation mapping and failures
 
-Saving changed connection settings records `pending_edit` inside encrypted
+Saving changed account settings records `pending_edit` inside encrypted
 `ChannelService.settings`. The save changes only server configuration.
 It leaves the primary, mappings, queued work and chat progress untouched
 and triggers no check. Credential rotation keeps the existing DM.
@@ -819,7 +1035,8 @@ and `app_credential_id` for the app. BE derives the app reference from
 the bot reference stored on `ChannelService`. Revoke both records on
 rotation or removal. Keep personal send credentials separate.
 
-For each personal send or worker claim, BE generates a fresh random ID,
+For each personal send, service email send through `/send` or worker claim,
+BE generates a fresh random ID,
 seals the JSON payload and adds `org`, `uid` and UTC BSON `expires_at`
 60 seconds after issuance. Delete records by organization and UID during
 user cleanup. API startup indexes those fields and creates a zero-delay

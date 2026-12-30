@@ -1,16 +1,23 @@
-"""Private connector listener with per-send BE authorization."""
+"""Private connector listener for personal and service-account sends."""
 
 import json
+import re
 from collections.abc import Callable
+from datetime import UTC, datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from threading import Thread
 
 from .sessions import personal_resolver, strict_json
 
 Handler = Callable[[dict], tuple[int, dict]]
-_ERRORS = {403: "forbidden", 501: "unsupported", 422: "invalid",
+_ERRORS = {403: "forbidden", 409: "stale", 422: "invalid",
+           424: "freshness_unavailable", 501: "unsupported",
            503: "unavailable", 502: "uncertain"}
-_STRINGS = {"user_id", "config_id", "channel", "text"}
+_STRINGS = {"user_id", "config_id", "channel", "text", "at", "as"}
+_TIMESTAMP = re.compile(
+    r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-](?:[01]\d|2[0-3]):[0-5]\d)",
+    re.ASCII,
+)
 _MAX_BODY = 256 * 1024
 
 
@@ -20,7 +27,10 @@ def _payload(raw: bytes) -> dict:
         raise ValueError
     if any(not isinstance(data[k], str) or not data[k].strip() for k in _STRINGS):
         raise ValueError
-    if len(data["text"]) > 4000:
+    if len(data["text"]) > 4000 or data["as"] not in ("me", "assistant"):
+        raise ValueError
+    at = data["at"]
+    if not _TIMESTAMP.fullmatch(at) or datetime.fromisoformat(at) > datetime.now(UTC):
         raise ValueError
     # Reject escaped lone surrogates before passing text downstream.
     json.dumps(data, ensure_ascii=False, allow_nan=False).encode("utf-8")
@@ -33,11 +43,13 @@ class _Server(ThreadingHTTPServer):
         pass
 
 
-def start_personal_server(platform: str, handler: Handler | None = None) -> ThreadingHTTPServer:
-    """Start the private daemon listener. A missing handler denies personal sending."""
+def start_personal_server(platform: str, handler: Handler | None = None, *,
+                          service_handler: Handler | None = None) -> ThreadingHTTPServer:
+    """Route private sends only to the handler for the requested identity."""
     if platform not in ("slack", "mattermost", "email", "jabber", "teams", "telegram"):
         raise ValueError("Unknown connector platform")
-    resolve = personal_resolver(platform) if handler is not None else None
+    needs_grant = handler is not None or (platform == "email" and service_handler is not None)
+    resolve = personal_resolver(platform) if needs_grant else None
 
     class Request(BaseHTTPRequestHandler):
         def setup(self):
@@ -65,8 +77,6 @@ def start_personal_server(platform: str, handler: Handler | None = None) -> Thre
         def do_POST(self):
             if self.path != "/send":
                 return self._reply(422)
-            if handler is None or resolve is None:
-                return self._reply(501)
             lengths = self.headers.get_all("Content-Length", [])
             if ("Transfer-Encoding" in self.headers or len(lengths) != 1
                     or not lengths[0].isascii() or not lengths[0].isdigit()
@@ -81,16 +91,23 @@ def start_personal_server(platform: str, handler: Handler | None = None) -> Thre
             except (ValueError, RecursionError, OSError):
                 return self._reply(422)
 
-            try:
-                resolve(payload)
-            except (PermissionError, ValueError):
-                return self._reply(403)
-            except Exception:
-                return self._reply(503)
+            personal = payload["as"] == "me"
+            send = handler if personal else service_handler
+            if send is None:
+                return self._reply(501)
+            if personal or platform == "email":
+                if resolve is None:
+                    return self._reply(503)
+                try:
+                    resolve(payload)
+                except (PermissionError, ValueError):
+                    return self._reply(403)
+                except Exception:
+                    return self._reply(503)
 
             # Once dispatched, even a malformed result can represent a completed send.
             try:
-                status, body = handler(payload)
+                status, body = send(payload)
                 if not isinstance(status, int) or not isinstance(body, dict):
                     raise ValueError
                 if status == 200:

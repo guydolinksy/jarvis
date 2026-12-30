@@ -141,7 +141,7 @@ def personal_resolver(platform: str) -> Callable[[dict], None]:
         raise ValueError("Invalid CREDENTIAL_KEY")
 
     def resolve(payload: dict) -> None:
-        binding = {k: payload[k] for k in ("user_id", "config_id", "channel")}
+        binding = {k: payload[k] for k in ("user_id", "config_id", "channel", "as", "at")}
         credential_id = _credential_id(origin, platform, binding)
         data = _temporary(platform, credential_id, binding["user_id"])
         if (data.keys() != binding.keys() | {"allow_send", "config", "credentials"}

@@ -39,9 +39,17 @@ class InvitationDelivery(TypedDict):
     updated_at: NotRequired[datetime]
 
 
+class AlfredPairing(TypedDict):
+    code_hash: str
+    expires: datetime  # Check at redemption. No TTL on users.
+
+
 class User(Document):
     org_id: str
+    alfred_pairing: NotRequired[AlfredPairing]
+    contact_sequence: NotRequired[int]  # Orders private contacts including Ask requests.
     restrictions_revision: NotRequired[int]  # Created on first save.
+    schedule_scope_revision: NotRequired[int]  # Serializes schedule approvals with user deletion.
     telegram_link_version: NotRequired[int]
     primary_connection: NotRequired[str]
     primary_peer: NotRequired[Ciphertext]
@@ -189,6 +197,17 @@ class MCPCredential(OrganizationDocument):
     active: bool
 
 
+class PrivateSchedule(OrganizationDocument):
+    """Approval for one owner's exact native LibreChat schedule definition."""
+
+    uid: str
+    owner: str
+    schedule_id: str
+    definition_hash: str
+    revision: int
+    approved_at: datetime
+
+
 class CredentialSync(Document):
     org: str
     due: datetime
@@ -209,11 +228,13 @@ class UserPrompt(Document):
 
 
 RestrictionDecision = Literal["drop", "ask", "allow"]
+RestrictionPlatform = Literal["jabber", "slack", "mattermost", "teams", "telegram", "email", "graph"]
 
 
 class _SenderDecisions(TypedDict):
     me: RestrictionDecision
     assistant: RestrictionDecision
+    trusted_private_only: NotRequired[bool]  # BE defaults an omitted flag to False.
 
 
 class CategoryRestriction(_SenderDecisions):
@@ -224,13 +245,13 @@ class CategoryRestriction(_SenderDecisions):
 
 class ConnectionRestriction(_SenderDecisions):
     scope: Literal["connection"]
-    platform: str
+    platform: RestrictionPlatform
     connection: str
 
 
 class ChannelRestriction(_SenderDecisions):
     scope: Literal["channel"]
-    platform: str
+    platform: RestrictionPlatform
     connection: str
     channel: str
 
@@ -309,6 +330,10 @@ class PendingAlfredDevice(_AlfredDevice):
 class ActiveAlfredDevice(_AlfredDevice):
     uid: str
     created_at: datetime
+    # Both absent until the first rotation of a legacy credential.
+    renew_after: NotRequired[datetime]
+    credential_expires_at: NotRequired[datetime]
+    retired_token_hashes: NotRequired[list[str]]
 
 
 AlfredDevice = PendingAlfredDevice | ActiveAlfredDevice
@@ -321,10 +346,29 @@ class Page(Document):
     uid: NotRequired[str]
 
 
+class GraphOAuth(OrganizationDocument):
+    """Short-lived Graph authorization bound to the initiating user and session."""
+
+    uid: str
+    config_id: str
+    session: str
+    state: Ciphertext
+    expires: datetime
+
+
 class Scraper(Document):
-    uid: NotRequired[str]
+    org: NotRequired[str]
+    uid: NotRequired[str]  # Personal grants only.
+    config_id: NotRequired[str]
+    source_id: NotRequired[str]
+    mailbox: NotRequired[Ciphertext]
+    account: NotRequired[str]  # Microsoft account digest.
+    allow_send: NotRequired[bool]
+    ready: NotRequired[bool]
+    service: NotRequired[bool]
     binding: str
     due: datetime | None
+    next_sync_from: NotRequired[datetime]  # Base time for recurring sync only.
     lease: NotRequired[str]
     refresh: NotRequired[Ciphertext]
     checkpoint: NotRequired[Ciphertext]
@@ -336,7 +380,7 @@ class Mining(Document):
     uid: str
     platform: str
     grant_epoch: NotRequired[str]
-    config_id: NotRequired[str]  # Selected Mattermost or email service for personal imports.
+    config_id: str  # Explicitly selected Slack, Mattermost or email service.
     continuous: NotRequired[bool]
     config: Ciphertext
     credentials: Ciphertext
@@ -345,17 +389,62 @@ class Mining(Document):
     job_id: str | None
     lease: str | None
     due: NotRequired[datetime]
+    next_sync_from: NotRequired[datetime]  # Base time for recurring sync only.
     attempts: NotRequired[int]
 
 
 class ChannelService(OrganizationDocument):
-    """Key by opaque config_id. Identity binds organization, platform, instance and account."""
+    """Shared fields. Full stored documents require a platform and its intervals."""
 
-    platform: str
     identity: str
     name: NotRequired[str]  # Display only. Duplicate names are allowed.
     settings: Ciphertext  # Includes pending_edit until BE applies the new configuration.
     credential_id: NotRequired[str]
+
+
+class PollingService(ChannelService):
+    platform: Literal["teams", "jabber", "telegram"]
+    poll_interval_seconds: int  # 1–120, limited to 1–20 for Telegram.
+
+
+class PollingAndSyncService(ChannelService):
+    platform: Literal["slack", "mattermost"]
+    poll_interval_seconds: int  # 1–120
+    sync_interval_seconds: int  # 1–86400
+
+
+class InboxCheckpoint(TypedDict):
+    uidvalidity: int
+    last_uid: int
+
+
+class CheckedInbox(TypedDict):
+    checked: datetime
+    checkpoint: InboxCheckpoint
+
+
+class InboxLease(TypedDict):
+    lease: str  # Digest of the worker lease.
+    until: datetime
+
+
+class LeasedCheckedInbox(CheckedInbox, InboxLease):
+    pass
+
+
+class EmailService(ChannelService):
+    platform: Literal["email"]
+    poll_interval_seconds: int  # 1–120 for the service inbox.
+    sync_interval_seconds: int  # 1–86400 for personal imports.
+    inbox: NotRequired[InboxLease | CheckedInbox | LeasedCheckedInbox]
+
+
+class GraphService(ChannelService):
+    platform: Literal["graph"]
+    sync_interval_seconds: int  # 1–86400
+
+
+StoredChannelService = PollingService | PollingAndSyncService | EmailService | GraphService
 
 
 class SlackServiceCredentials(TypedDict):
@@ -576,6 +665,46 @@ class PrivateReplyJob(TypedDict):
     revision: NotRequired[str]
 
 
+class _AskDestination(TypedDict):
+    id: str
+    config_id: str
+    activation: str
+    primary_version: str
+
+
+class QueuedAskJob(_AskDestination):
+    state: Literal["queued"]
+
+
+class ClaimedAskJob(_AskDestination):
+    state: Literal["claimed"]
+    revision: str
+    until: datetime
+
+
+class _AskReceipt(OrganizationDocument):
+    """Delivery deduplication for one proposal. Grants no authority to send."""
+
+    private_uid: str
+    pending: Literal[False]
+
+
+class QueuedAskReceipt(_AskReceipt):
+    ask_status: Literal["queued"]
+    ask_until: datetime
+    contact_sequence: int
+    private_ready: datetime
+    private_jobs: list[QueuedAskJob | ClaimedAskJob]  # Exactly one primary DM.
+    private_body: Ciphertext
+
+
+class FinishedAskReceipt(_AskReceipt):
+    ask_status: Literal["delivered", "drop", "uncertain"]
+
+
+AskReceipt = QueuedAskReceipt | FinishedAskReceipt
+
+
 class ChannelInbox(Document):
     config_id: str
     org: str
@@ -601,6 +730,13 @@ class ChannelInbox(Document):
     event: NotRequired[str]
     lease: NotRequired[str]
     turn_parent: NotRequired[str]
+    turn_uid: NotRequired[str]
+    turn_owner: NotRequired[str]
+    turn_message_id: NotRequired[str]
+    turn_primary_version: NotRequired[str]
+    turn_sender_hash: NotRequired[str]
+    turn_activation: NotRequired[str]
+    turn_verified_dm: NotRequired[bool]
     native_cid: NotRequired[str]
     deferred_since: NotRequired[datetime]
     submitted_at: NotRequired[datetime]
@@ -628,6 +764,7 @@ class JarvisDatabase(Protocol):
     onboarding_outbox: Collection[Invitation]
     credential_sync: Collection[CredentialSync]
     mcp_credentials: Collection[MCPCredential]
+    private_schedules: Collection[PrivateSchedule]
     user_prompts: Collection[UserPrompt]
     restrictions: Collection[Restrictions]
     resource_catalog: Collection[Resource]
@@ -636,9 +773,10 @@ class JarvisDatabase(Protocol):
     alfred: Collection[Alfred]
     alfred_devices: Collection[AlfredDevice]
     pages: Collection[Page]
+    graph_oauth: Collection[GraphOAuth]
     scrapers: Collection[Scraper]
     mining: Collection[Mining]
-    channel_services: Collection[ChannelService]
+    channel_services: Collection[StoredChannelService]
     connector_credentials: Collection[ConnectorCredential]
     telegram_links: Collection[TelegramLink]
     telegram_keyboards: Collection[TelegramKeyboard]
@@ -652,4 +790,4 @@ class JarvisDatabase(Protocol):
     chat_policies: Collection[ChatPolicy]
     chat_choices: Collection[ChatChoice]
     group_events: Collection[GroupEvent]
-    channel_inbox: Collection[ChannelInbox]
+    channel_inbox: Collection[ChannelInbox | AskReceipt]
