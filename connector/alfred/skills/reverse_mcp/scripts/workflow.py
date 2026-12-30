@@ -11,7 +11,7 @@ from pymongo.errors import PyMongoError
 from jarvis.core import cfg, db, decrypt, encrypt, now
 
 from ....protocol.socket import DesktopSocket, PREFIX, call_frame, valid_payload
-from ...pairing.scripts.workflow import active_scope
+from ...pairing.scripts.workflow import active_scope, live_credential
 
 CALL_SECONDS = 25
 LEASE = timedelta(seconds=30)
@@ -27,7 +27,7 @@ def relay_routes(uid):
     _owned(uid)
     rows = db.alfred_devices.find(
         {'org': cfg.org_id, 'uid': uid, 'created_at': {'$exists': True},
-         'expires': {'$exists': False}, 'relay.until': {'$gt': now()}},
+         'expires': {'$exists': False}, **live_credential(), 'relay.until': {'$gt': now()}},
         {'name': 1, 'relay.prefixes': 1})
     return [{'device_id': row['_id'], 'name': row['name'], 'prefixes': row['relay']['prefixes']}
             for row in rows if row['relay']['prefixes']]
@@ -50,7 +50,7 @@ def relay_call(uid, device_id, prefix, payload):
     slot = {'id': key, 'prefix': prefix, 'until': start + timedelta(seconds=CALL_SECONDS),
             'request': encrypt(frame)}
     row = db.alfred_devices.find_one_and_update(
-        {**scope, 'relay.until': {'$gt': start},
+        {**scope, '$and': [live_credential()], 'relay.until': {'$gt': start},
          '$or': [{'relay.slot': {'$exists': False}}, {'relay.slot.until': {'$lte': start}}]},
         {'$set': {'relay.slot': slot}}, projection={'relay.session': 1},
         return_document=ReturnDocument.AFTER)
@@ -61,7 +61,7 @@ def relay_call(uid, device_id, prefix, payload):
         while monotonic() < deadline:
             current = now()
             state = db.alfred_devices.find_one(
-                {**bound, 'relay.until': {'$gt': current}, 'relay.slot.until': {'$gt': current}},
+                {**bound, **live_credential(), 'relay.until': {'$gt': current}, 'relay.slot.until': {'$gt': current}},
                 {'relay.slot.answer': 1, 'relay.session': 1})
             if not state:
                 raise HTTPException(503, 'Alfred disconnected or access expired. Do not retry automatically.')
@@ -80,38 +80,51 @@ def relay_call(uid, device_id, prefix, payload):
 
 def _register(scope, session, prefixes):
     _owned(scope['uid'])
-    updated = db.alfred_devices.update_one(scope, {'$set': {'relay': {
+    updated = db.alfred_devices.update_one({**scope, **live_credential()}, {'$set': {'relay': {
         'session': session, 'prefixes': prefixes, 'until': now() + LEASE}}})
     if not updated.matched_count:
         raise HTTPException(403)
 
 
+def _check(bound):
+    _owned(bound['uid'])
+    row = db.alfred_devices.find_one(
+        {**bound, **live_credential(), 'relay.until': {'$gt': now()}}, {'relay.slot.id': 1})
+    if not row:
+        raise HTTPException(403)
+    return 'slot' in row.get('relay', {})
+
+
 def _claim(bound):
+    if not _check(bound):
+        return
     instant = now()
     row = db.alfred_devices.find_one_and_update(
-        {**bound, 'relay.until': {'$gt': instant}, 'relay.slot.until': {'$gt': instant},
+        {**bound, **live_credential(), 'relay.until': {'$gt': instant}, 'relay.slot.until': {'$gt': instant},
          'relay.slot.request': {'$exists': True},
          '$expr': {'$in': ['$relay.slot.prefix', {'$ifNull': ['$relay.prefixes', []]}]}},
         {'$unset': {'relay.slot.request': ''}}, projection={'relay.slot.request': 1})
     if row:
-        _owned(bound['uid'])
+        _check(bound)
         return decrypt(row['relay']['slot']['request'])
 
 
 def _reply(bound, key, rpc):
+    _check(bound)
     instant = now()
     # Late and duplicate responses cannot replace another call's result.
     db.alfred_devices.update_one(
-        {**bound, 'relay.until': {'$gt': instant}, 'relay.slot.until': {'$gt': instant},
+        {**bound, **live_credential(), 'relay.until': {'$gt': instant}, 'relay.slot.until': {'$gt': instant},
          'relay.slot.id': key, 'relay.slot.request': {'$exists': False},
          'relay.slot.answer': {'$exists': False}},
         {'$set': {'relay.slot.answer': encrypt(rpc)}})
 
 
 def _renew(bound):
+    _owned(bound['uid'])
     instant = now()
     updated = db.alfred_devices.update_one(
-        {**bound, 'relay.until': {'$gt': instant}},
+        {**bound, **live_credential(), 'relay.until': {'$gt': instant}},
         {'$set': {'relay.until': instant + LEASE}})
     if not updated.matched_count:
         raise HTTPException(403)

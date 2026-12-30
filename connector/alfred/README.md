@@ -7,6 +7,12 @@ without confirming leaves the request pending for up to ten minutes. To revoke
 access, remove the registered device from **My Connections**. Alfred learns
 about revocation on its next request.
 
+Alternatively, generate a pairing code in **My Connections** and enter it
+in Alfred on the device you want to connect. Anyone with the code can pair
+one device to your account for the next ten minutes. Generating another
+code or cancelling invalidates the outstanding code. Remove a paired device
+separately to revoke its access.
+
 ## Integration
 
 BE loads this directory as `alfred_connector` and includes `router` without
@@ -23,7 +29,7 @@ keepalive. They have no database, vault or model access.
 
 | Workflow | Entry points in its `scripts/workflow.py` |
 | --- | --- |
-| [Pairing](skills/pairing/SKILL.md) | `pair`, `preview`, `register`, `devices`, `revoke`, `lookup`, `require_active`, `status` |
+| [Pairing](skills/pairing/SKILL.md) | `pair`, `preview`, `register`, `issue_code`, `cancel_code`, `redeem`, `renew`, `devices`, `revoke`, `lookup`, `require_active`, `status` |
 | [Artifacts](skills/artifacts/SKILL.md) | `upload`, `artifact_get` |
 | [Transcript](skills/transcript/SKILL.md) | `submit` |
 | [Reverse MCP](skills/reverse_mcp/SKILL.md) | `serve`, `relay_routes`, `relay_call` |
@@ -41,11 +47,18 @@ All paths below are relative to `/api/alfred`.
 | POST /pair | Native client sends `{"name":"Work laptop"}` (1–128 trimmed characters). Returns 200 with `state`, `credential` and `expires_in` of 600 seconds. Browser origins and Fetch Metadata are rejected. |
 | POST /preview | Signed-in browser sends `{state}`. Returns `{name, expires_at}` without consuming the state. |
 | POST /register | After explicit approval, the signed-in browser sends `{state}`. Returns the active device with status 200. Invalid, expired or consumed states return 404 on both state endpoints. |
+| POST /codes | Same-origin signed-in owner sends `{}`. Returns 200 with `{code, expires_at}`. Only the latest code is valid for up to 600 seconds. |
+| DELETE /codes | Same-origin signed-in owner cancels any outstanding code. Returns 204. |
+| POST /redeem | Native client sends `{code, name, credential}`. Returns 200 with device status. Invalid, used or expired codes return 404. |
+| POST /renew | Native client sends the current bearer and `{credential}` containing its fresh replacement. Returns 200 with updated device status. Invalid or expired bearer returns 403. |
 | GET /devices | Signed-in owner's active devices, newest first. |
 | DELETE /devices/{id} | Owner revokes a device. Returns 204 or 404 if unavailable to this owner. |
 | GET /status | Native client sends `Authorization: Bearer <credential>`. Returns 202 without a body while pending, 200 with the active device, or 403 for invalid, expired or revoked access. |
 
-A device response contains only `id`, `name` and `created_at`. Browser writes
+Browser device summaries contain `id`, `name` and `created_at`. Successful
+`/redeem`, `/renew` and active `/status` responses also contain `renew_after`
+and `credential_expires_at`. Timestamps use ISO 8601 UTC. Both renewal
+fields are null for existing devices until first rotation. Browser writes
 require the exact public Jarvis origin. The desktop stores the credential in
 the OS credential store and opens `/?alfred_state=<state>#connections` on
 the trusted Jarvis origin. The frontend keeps the state in session storage
@@ -58,6 +71,29 @@ field atomically. A session counter write in the same transaction prevents
 registration from racing past logout or user deletion. The TTL index cleans up
 abandoned requests.
 
+### Manual pairing and automatic renewal
+
+Codes contain five hyphen-separated groups of four random characters from
+`ABCDEFGHJKLMNPQRSTUVWXYZ23456789`. Redemption ignores ASCII spaces,
+hyphens and letter case. The server stores the code digest and expiry on
+the owner. One transaction consumes the valid code and creates the device.
+
+Before redeeming or renewing, Alfred saves a fresh `secrets.token_urlsafe(32)`
+credential in the native vault. Keep the current credential until the new
+one is confirmed. After a lost response, check `/status` with the staged
+credential. Reused credentials return 409. Keep codes and credentials out
+of URLs, logs and configuration. Redemption and renewal return no secrets.
+These credentials are independent of personal upload tokens and MCP route
+credentials.
+
+Renew automatically after 60 days or immediately for a legacy device.
+Legacy credentials remain valid until rotated or revoked. New credentials
+expire after 90 days. Rotation checks the old digest, replaces it and
+clears the relay atomically. Reconnect with the new bearer. The previous
+socket cannot clear the new session. Expiry blocks desktop access and
+requires pairing again. It leaves the device and owner access to authorized
+imports intact. Only pending browser requests use the device TTL field.
+
 Use `Depends(require_device)` to resolve an active device's server-side `org`
 and `uid` on each protected request. Pending credentials cannot authorize
 operations.
@@ -68,14 +104,32 @@ Alfred sends the active device credential as a bearer token. Both endpoints
 require a nonempty JSON array. Each item contains exactly `metadata` (an
 object) and `data` (any JSON value, including null).
 
-- `POST /api/alfred/ingest` stores artifacts without starting a conversation.
-  A successful response looks like `{"ids":["alfred-…","alfred-…"]}`.
-  IDs follow input order. A rejected item has a null ID and an entry in
-  `errors` with its zero-based `index` and a safe `error` message. A null ID
-  without an error entry means the outcome is uncertain. Do not retry an
-  uncertain write automatically.
-- `POST /api/alfred/transcript` accepts exactly one item. It uses the same
-  upload path and submits a private Alfred turn only after storage succeeds.
+- `POST /api/alfred/ingest` stores files without starting a conversation.
+  Supply `metadata.original_path` as a nonblank, NUL-free absolute POSIX
+  or Windows path, including UNC paths. The server treats the path as an
+  opaque identifier and preserves spelling and case. Within the verified
+  organization, owner and paired device, each exact path has one stable
+  artifact ID. Omit `metadata.transcript_id`.
+
+  Supply `metadata.file_revision` as a JSON integer from 1 through
+  9223372036854775807. Increase it for each staged update. A higher
+  revision replaces both metadata and contents at the same ID. An older
+  revision cannot overwrite a newer one. Repeating the same revision
+  succeeds for identical metadata and data and rejects conflicting changes.
+
+  The `ids` array follows input order. Two successful updates to the same
+  path return the same ID in both positions.
+  A rejected item has a null ID and an entry in `errors` with its zero-based
+  `index` and a safe `error` message. A null ID
+  without an error entry means the outcome is uncertain. Retry unconfirmed
+  files from the same device with the identical metadata, revision and data.
+- `POST /api/alfred/transcript` accepts exactly one item. Alfred generates
+  `metadata.transcript_id` once with `'alfred-' + uuid4().hex` and stages it
+  with the completed transcript. The connector rejects an ID outside
+  `^alfred-[0-9a-f]{32}$` or metadata exceeding 99,787 characters in compact
+  JSON (Unicode characters unescaped) with HTTP 422 before storage.
+  It uses the same upload path and submits a private Alfred turn only
+  after storage succeeds.
   The turn includes the ID and quoted metadata and asks the assistant to load
   the appropriate skill, summarize the call and extract actions. The response
   includes `ids`, `conversation_id` and `message_id`. Submission
@@ -84,19 +138,27 @@ object) and `data` (any JSON value, including null).
 For example, a completed call uses this request body.
 
 ```json
-[{"metadata":{"kind":"transcript","title":"Planning"},"data":[{"offset_seconds":42,"text":"I will send the quote."}]}]
+[{"metadata":{"transcript_id":"alfred-8ab409d873da470f9a09ef8cc75fa831","kind":"transcript","title":"Planning"},"data":[{"offset_seconds":42,"text":"I will send the quote."}]}]
 ```
 
-The connector assigns each item a fresh ID. BE stores the original in a
-private RustFS import area separate from personal files and task state.
+BE stores the original in a private RustFS import area separate from
+personal files and task state.
 Elasticsearch holds searchable content, source, owner grants, object key,
 storage time and the same expiry as the original. BE manages reconciliation
 and cleanup. The BE setting `JARVIS_RECORD_RETENTION_DAYS` defaults to 90.
 
-A confirmed transcript starts one private turn. The connector rechecks the
-paired device in the transaction that submits the turn. Retrying that
-transaction does not repeat the upload. If submission fails, the original
-may already be stored. A repeated upload creates a new ID.
+For transcripts, `ids[0]` on success equals `metadata.transcript_id`. If the
+response is lost or storage is uncertain, retry from the same paired device
+with the identical ID, metadata and data. BE confirms an identical original
+and rejects conflicting content or ownership. A storage conflict returns
+`{"ids":[null],"errors":[{"index":0,"error":"Transcript ID conflict"}]}`.
+An unconfirmed upload starts no turn.
+
+After confirmation the connector rechecks the device in the receipt
+transaction. If storage succeeded but the transaction did not commit,
+a retry can finish submission. A committed receipt is reused without
+starting another turn. Inconsistent channel and receipt state returns
+HTTP 409. Transaction retries do not repeat storage.
 
 Jarvis MCP calls `artifact_get(uid, artifact_id)` with the authenticated
 owner. BE checks the organization, owner, active source device and expiry

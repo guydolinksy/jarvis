@@ -8,7 +8,7 @@ from starlette.requests import HTTPConnection
 from jarvis.auth import current
 from jarvis.core import cfg, digest
 
-from .protocol.http import Artifact, Confirmation, Pair, bearer
+from .protocol.http import Artifact, Confirmation, IssueCode, Pair, Redemption, Renewal, bearer
 from .protocol.socket import DesktopSocket
 from .skills.artifacts.scripts.workflow import artifact_get, upload
 from .skills.pairing.scripts import workflow as pairing
@@ -35,12 +35,37 @@ def _owner(request: Request, user=Depends(current)):
     return user['id']
 
 
-@router.post('/pair')
-def pair(data: Pair, request: Request):
-    # Native clients initiate pairing. Do not accept browser-initiated requests.
-    if 'origin' in request.headers or 'sec-fetch-site' in request.headers:
+def _native(request: Request):
+    if ('origin' in request.headers or request.scope.get('query_string')
+            or any(key.startswith('sec-fetch-') for key in request.headers)):
         raise HTTPException(403, 'Desktop request required')
+
+
+@router.post('/pair', dependencies=[Depends(_native)])
+def pair(data: Pair):
     return pairing.pair(data.name)
+
+
+@router.post('/codes')
+def issue_code(data: IssueCode, request: Request, uid=Depends(_owner)):
+    return pairing.issue_code(uid, digest(request.cookies.get('jarvis', '')))
+
+
+@router.delete('/codes', status_code=204)
+def cancel_code(uid=Depends(_owner)):
+    pairing.cancel_code(uid)
+
+
+@router.post('/redeem', dependencies=[Depends(_native)])
+def redeem(data: Redemption):
+    if data.credential in data.name:
+        raise HTTPException(422, 'Invalid device name')
+    return pairing.redeem(data.code, data.name, digest(data.credential))
+
+
+@router.post('/renew', dependencies=[Depends(_native)])
+def renew(data: Renewal, request: Request):
+    return pairing.renew(digest(bearer(request)), digest(data.credential))
 
 
 @router.post('/preview')

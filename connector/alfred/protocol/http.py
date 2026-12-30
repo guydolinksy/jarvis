@@ -1,16 +1,21 @@
 """Desktop and browser wire formats. Authentication belongs to the host."""
 import re
+from typing import Annotated
 
 from fastapi import HTTPException
-from pydantic import BaseModel, ConfigDict, Field, JsonValue
+from pydantic import BaseModel, ConfigDict, Field, JsonValue, StringConstraints
 from starlette.requests import HTTPConnection
 
 TOKEN = r'[A-Za-z0-9_-]{43}'
 
 
+DeviceName = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=128,
+                                              pattern=r'^[^\x00-\x1f\x7f]+$')]
+
+
 class Pair(BaseModel):
-    model_config = ConfigDict(extra='forbid', str_strip_whitespace=True)
-    name: str = Field(min_length=1, max_length=128, pattern=r'^[^\x00-\x1f\x7f]+$')
+    model_config = ConfigDict(extra='forbid')
+    name: DeviceName
 
 
 class Confirmation(BaseModel):
@@ -30,3 +35,17 @@ def bearer(request: HTTPConnection):
     if not match:
         raise HTTPException(403, 'Permission denied')
     return match[1]
+
+
+class IssueCode(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+
+
+class Renewal(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+    credential: str = Field(pattern=f'^{TOKEN}$', repr=False)
+
+
+class Redemption(Renewal):
+    name: DeviceName = Field(repr=False)
+    code: str = Field(repr=False)

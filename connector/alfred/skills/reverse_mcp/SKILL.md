@@ -21,3 +21,8 @@ Fail on a busy route, replacement, revocation, timeout or disconnect.
 Clean up only the matching slot. A local operation may have run even when
 no answer arrived. Do not resend or switch devices. Keep local credentials
 and target addresses on the desktop.
+
+Check credential lifetime on discovery, dispatch and result polling.
+Recheck the bound credential, owner and session on idle polls, route changes,
+claims, replies and heartbeats. Rotation clears the relay. An old socket
+can clean up only its own credential and session.
