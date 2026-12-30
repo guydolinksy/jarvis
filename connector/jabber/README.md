@@ -31,25 +31,39 @@ Compose source mount. Incoming requests cannot select arbitrary modules.
 directory queries and room protocol operations. They have no backend client,
 credential lookup or scheduling loop.
 
-## Personal sending
+## Explicit MCP sending
 
-The backend calls private `POST /send` on port 8091 with only
-`user_id`, `config_id`, `channel` and `text` in JSON. Valid requests return
-HTTP 501 with `{"error":"unsupported"}`. Jabber has no verified personal
-sending session. The connector neither signs in as the user nor sends the
-message from a Jarvis service account.
+The backend calls private `POST /send` on port 8091 with exactly `user_id`,
+`config_id`, `channel`, `text`, `at` (ISO 8601 with offset) and `as`.
+Personal sending (`me`) returns 501 `unsupported`. For `assistant`, the backend
+authorizes the owner and destination. The [send workflow](skills/send_message/SKILL.md)
+uses the selected service session and the exact bare JID. It rechecks a DM
+directory binding or the membership of a joined, registered room.
+
+Immediately before posting, the connector queries XEP-0313 on the service
+account for the DM or on the room itself. This requires TLS and at least one
+archived message for the destination. The archive needs to cover all
+threads and senders, including the service, with stable pages, exact RSM
+counts and sufficiently precise delay timestamps. A newer message gives
+409 `stale`. Missing history support, incomplete evidence or an ambiguous
+boundary gives 424 `freshness_unavailable`. A 200 result contains the queued
+stanza's `message_id`. Delivery is unconfirmed. Do not retry an uncertain
+write. XMPP does not provide an atomic read-and-send operation.
 
 ## Account selection
 
 Every 15 seconds the connector reads `GET /api/v1/internal/jabber/configs`.
 Each saved entry supplies a stable opaque
 `config_id` and an admin settings revision. Saving an account activates sending and receiving.
-Changed entries reconnect independently. Removing an account stops its session.
+Changes to the account revision reconnect that session independently.
+Removing an account stops its session.
 If discovery fails, sessions close until a valid list is available.
 
 Each account uses a separate HTTP client with `X-Jarvis-Config-Id` on
 settings, identity publication, room discovery, inbound and cursor requests.
 Those operations use the route revision from settings or identity publication.
+For interval-only edits, the backend must keep the admin and route revisions
+unchanged so the session and pending deliveries remain valid.
 The native Cisco instance remains the host. The backend supplies the same
 header on every invitation and explicit send.
 Missing, duplicate, malformed or unknown IDs are rejected. The connector
@@ -199,8 +213,19 @@ initial matching. No email verification flag or custom claim is required.
 Missing configuration, plaintext, unsupported searches or ambiguous results prevent
 identity-based routing and invitations. Data-form-only services need an adapter.
 
-At connection and every minute, the connector reads `directory` entries
-(`uid`, `email`) from the internal settings response. It accepts only one
+Set the directory refresh interval per Jabber account in admin settings.
+Create and full PUT requests, stored configurations, settings responses and
+identity publication responses require a top-level `poll_interval_seconds`
+integer from 1 to 120. PATCH may retain a valid saved interval. The connector
+logs and rejects missing or invalid intervals without substituting a default.
+Session retries keep their independent five-second delay.
+
+The connector verifies the directory at connection and measures each interval from the last completed
+publication. It picks up edits on the next settings check, at most 15 seconds
+between checks while idle. XMPP messages continue to arrive in real time.
+
+The connector reads `directory` entries (`uid`, `email`) from the internal
+settings response. It accepts only one
 matching XMPP account in the service account domain for exactly one current
 LDAP user in the organization. Both email values are trimmed and casefolded.
 The backend supplies an opaque UID derived from the organization and
@@ -275,7 +300,7 @@ The backend checks every member's current eligibility independently, including
 the sender. It routes to each active, verified onboarded member once, with
 separate history per person and room, their prompt and their LiteLLM key.
 The sender need not be onboarded. No role grants extra access. Discovery
-alone creates no Chat conversation. Rooms are inbound only. Every eligible
+alone creates no Chat conversation. Only an explicit authorized MCP send can post to a room. Every eligible
 member, including the original sender, receives their own result privately.
 
 ## Interactive replies

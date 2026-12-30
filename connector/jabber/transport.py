@@ -247,3 +247,42 @@ def xhtml(paragraphs):
                 else:
                     node.text = (node.text or "") + line
     return html
+
+
+async def destination_page(xmpp, account, channel, room, start, cursor):
+    """Read an independent XEP-0313 result set without moving the ingestion cursor."""
+    paging = {"max": 1, "before": ""} if start is None else {"max": 50}
+    if cursor:
+        paging["after"] = cursor
+    target = {"jid": JID(channel)} if room else {"with_jid": JID(channel)}
+    iq = await xmpp["xep_0313"].retrieve(start=start, rsm=paging, timeout=8, **target)
+    sources = (channel,) if room else (None, account)
+    if iq.xml.get("from") not in sources or iq.xml.get("type") != "result":
+        raise ValueError()
+    fin, = iq.xml.findall(MAM + "fin")
+    if (fin.get("stable", "true") not in ("true", "1")
+            or fin.get("complete", "false") not in ("true", "1", "false", "0")):
+        raise ValueError()
+    rsm, = fin.findall(RSM + "set")
+    count, = rsm.findall(RSM + "count")
+    if not count.text or not count.text.isascii() or not count.text.isdecimal():
+        raise ValueError()
+    entries = []
+    for envelope in iq["mam"]["results"]:
+        if envelope.xml.get("from") not in sources:
+            raise ValueError()
+        result, = envelope.xml.findall(MAM + "result")
+        forwarded, = result.findall("{urn:xmpp:forward:0}forwarded")
+        message, = forwarded.findall(CLIENT + "message")
+        delay, = forwarded.findall(DELAY)
+        entries.append((result.attrib["id"], message, delay.attrib["stamp"]))
+    if len(entries) > paging["max"]:
+        raise ValueError()
+    if entries:
+        first, = rsm.findall(RSM + "first")
+        last, = rsm.findall(RSM + "last")
+        if first.text != entries[0][0] or last.text != entries[-1][0]:
+            raise ValueError()
+    elif rsm.find(RSM + "first") is not None or rsm.find(RSM + "last") is not None:
+        raise ValueError()
+    return entries, int(count.text), fin.get("complete") in ("true", "1")

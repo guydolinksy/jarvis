@@ -21,6 +21,7 @@ from skills.inbound.scripts.run import Receiver
 from skills.onboarding.scripts.run import Onboarding, onboarding
 from skills.replies.scripts.run import replies
 from skills.rooms.scripts.run import Rooms
+from skills.send_message.scripts.run import send
 from skills.service_message.scripts.run import Message, submit
 from transport import bare, connect, disconnect, session_matches
 
@@ -88,6 +89,7 @@ class Worker:
         self.config_id = config_id
         self.revision = revision
         self.active = None
+        self.rooms = None
         self.send_lock = asyncio.Lock()
         self.publish_lock = asyncio.Lock()
         self.bindings = {}
@@ -126,7 +128,9 @@ async def session(worker, api, config):
         config = await publish(worker, api, xmpp, config)
         if stopped.is_set():
             return
-        refresh = asyncio.get_running_loop().time() + 60
+        loop = asyncio.get_running_loop()
+        published_at = loop.time()
+        latest = config
 
         def can_reply():
             return (worker.current() and worker.active is not None
@@ -144,22 +148,26 @@ async def session(worker, api, config):
         if rooms:
             tasks.append(asyncio.create_task(rooms.run()))
         xmpp.send_presence()
+        worker.rooms = rooms
         worker.active = (api, config, xmpp, stopped)
         tasks.append(asyncio.create_task(replies(receiver)))
         while True:
-            done, _ = await asyncio.wait(tasks, timeout=15, return_when=asyncio.FIRST_COMPLETED)
+            remaining = published_at + latest["poll_interval_seconds"] - loop.time()
+            done, _ = await asyncio.wait(tasks, timeout=max(0, min(15, remaining)),
+                                         return_when=asyncio.FIRST_COMPLETED)
             if done:
                 break
             latest = await settings(api)
             if not same_config(config, latest):
                 break
-            if asyncio.get_running_loop().time() >= refresh:
+            if loop.time() - published_at >= latest["poll_interval_seconds"]:
                 latest = await publish(worker, api, xmpp, latest)
                 if not same_config(config, latest) or latest["verified"] != config["verified"]:
                     break
-                refresh = asyncio.get_running_loop().time() + 60
+                published_at = loop.time()
     finally:
         worker.active = None
+        worker.rooms = None
         stopped.set()
         if rooms:
             rooms.stop()
@@ -219,10 +227,23 @@ async def supervise():
 
 @asynccontextmanager
 async def lifespan(app):
+    loop = asyncio.get_running_loop()
+
+    def service_handler(payload):
+        pending = asyncio.run_coroutine_threadsafe(send(workers, payload), loop)
+        try:
+            return pending.result(timeout=16)
+        except TimeoutError:
+            pending.cancel()
+            return 502, {"error": "uncertain"}
+
+    server = start_personal_server("jabber", service_handler=service_handler)
     supervisor = asyncio.create_task(supervise())
     try:
         yield
     finally:
+        await asyncio.to_thread(server.shutdown)
+        server.server_close()
         supervisor.cancel()
         await asyncio.gather(supervisor, return_exceptions=True)
 
@@ -255,6 +276,4 @@ app.router.redirect_slashes = False
 
 
 if __name__ == "__main__":
-    # Jabber has service sessions only. The default handler rejects personal sends.
-    start_personal_server("jabber")
     uvicorn.run(app, host="0.0.0.0", port=8000, access_log=False, ws="none")
