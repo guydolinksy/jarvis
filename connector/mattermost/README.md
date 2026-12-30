@@ -8,7 +8,7 @@ Set `CREDENTIAL_KEY` to the Mattermost-specific random secret (at least
 `MONGO_URL` from a Secret with only the MongoDB `find` privilege on
 `jarvis.connector_credentials`. Restrict egress to MongoDB, the private backend
 and the approved Mattermost sites. Redirects are disabled. Keep the private
-personal send listener separate from the skill button callback described below.
+explicit send listener separate from the skill button callback described below.
 
 One worker process serves multiple sites and multiple dedicated accounts on
 the same site. Saving an account in the management app activates both sending
@@ -20,18 +20,34 @@ changed configuration stops issuing new work. Its replacement waits for
 in-flight operations to drain. Duplicate IDs are excluded. If discovery fails,
 service polling pauses until the next successful list.
 
+Administrators supply both intervals when creating or fully replacing a
+Mattermost configuration. A partial edit may retain valid saved intervals.
+
+- `poll_interval_seconds` sets the wait after each successful inbound message
+  scan (integer 1–120 seconds). The worker requires this top-level field in
+  both configuration and identity publication responses. A missing or invalid
+  value logs a configuration error and stops the pass before message polling.
+  The inbound loop retries configuration after ten seconds.
+  An edit takes effect on the next pass and leaves the current wait intact.
+- `sync_interval_seconds` controls recurring personal history sync (integer
+  1–86400 seconds). The backend schedules these jobs.
+
+Neither interval changes configuration discovery, membership refresh, retries,
+invitation or reply claims, or collection job polling. Changing an interval
+preserves read positions, identity bindings, grants and pending deliveries.
+
 Each configuration has its own invitation, membership and delivery loops,
 identity cache and locks. The worker sends `X-Jarvis-Config-Id` on every other
 internal Mattermost request, including cursor updates, outbound claims, grants
 and results. The native instance remains the site URL. The header is never
 sent to Mattermost or the personal mining API. Invitations are pulled from
-the backend. The personal send listener cannot issue service-account sends.
+the backend. Explicit sends use the separate private listener on port 8091.
 
 ## Trusted workflow host
 
 The image and the Compose source mount both run `python -Bu worker.py`.
 The host reconciles configuration revisions, owns the per-account threads
-and cancellation signals, and handles collection leases. The shared personal
+and cancellation signals, and handles collection leases. The shared send
 listener and the native callback listener keep their independent HTTP contracts.
 The host imports the following trusted Python scripts directly. Each linked
 policy describes when its script can act and how to handle an incomplete result.
@@ -41,7 +57,7 @@ policy describes when its script can act and how to handle an incomplete result.
 - [Onboarding](skills/onboarding/SKILL.md) claims and sends welcomes.
 - [Callbacks](skills/callbacks/SKILL.md) stores and consumes native button actions.
 - [Replies](skills/replies/SKILL.md) verifies existing conversations and sends private replies.
-- [Personal](skills/personal/SKILL.md) sends as the authenticated owner.
+- [Explicit sends](skills/personal/SKILL.md) post as the owner or Jarvis.
 - [Collection](skills/collection/SKILL.md) reads authorized personal history.
 
 `transport.py` handles HTTP, cancellation and site-bound Mattermost REST calls.
@@ -334,14 +350,21 @@ user's visible message in LibreChat. Manually typed replies pass through
 unchanged. Polling ignores service posts. A consumed button cannot retry a
 platform write, even if the response is lost.
 
-## Personal sending
+## Explicit sending
 
 Allow only the backend to reach `POST /send` on port 8091.
 Do not expose it through ingress. This private listener has no caller
 authentication. It accepts only the Jarvis `user_id`, service `config_id`,
-native `channel` ID and `text` (1–4000 characters, nonblank).
+native `channel` ID, `text` (1–4000 characters, nonblank), `at` (ISO 8601
+with UTC offset) and `as` (`me` or `assistant`). No caller credentials.
 
-The listener sends only the first three fields to
+For `assistant`, BE authorizes the verified DM or allowed group. The worker
+resolves the active service by exact configuration ID, rejects pending edits
+and changed settings, and opens its current scoped session. It verifies the
+site, account, channel and membership, including the peer in an existing DM.
+This path does not open new DMs or change automatic replies or invitations.
+
+For `me`, the listener sends only `user_id`, `config_id` and `channel` to
 `POST /api/v1/workers/mattermost/personal`. The backend checks the owner,
 current site binding (`config_id`, `base_url`, `identity`) and permission
 to send. It returns only a `credential_id`. The shared listener reads the
@@ -353,8 +376,19 @@ The connector requires the same configuration ID, a pinned Mattermost
 `config.user_id` and an exact match in `config.channel_ids`. It checks the
 personal token against `/users/me`, reads the active channel and verifies
 membership before posting once with that token. It never substitutes the
-service account. A confirmed post returns HTTP 200 with `message_id` after
-checking the author and channel. Errors use `error` with `invalid` (422),
+service account.
+
+Both senders read page zero of the exact channel's posts with collapsed
+threads disabled immediately before posting. The newest-first page covers
+replies and all authors, including the sender. Older pages cannot change a
+fresh result. A newer creation timestamp returns `stale` (409). An unavailable,
+inconsistent or incomplete channel head returns `freshness_unavailable` (424).
+If a sub-millisecond cutoff falls in the same millisecond as the latest
+post, ordering is uncertain and the connector returns 424. The read and post are
+separate requests, so a simultaneous post can arrive between them.
+
+A confirmed post returns HTTP 200 with `message_id` after checking the
+author, channel and text. Errors use `error` with `invalid` (422),
 `forbidden` (403), `unavailable` (503) or `uncertain` (502). Do not retry
 an uncertain write or a lost response. Request bodies and credentials stay
 out of logs.

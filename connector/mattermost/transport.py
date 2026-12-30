@@ -197,6 +197,11 @@ class Session:
     def posts(self, channel, before=None, *, since=None):
         return posts(self.site, self._token, channel, before, since=since)
 
+    def latest_posts(self, channel):
+        path = (f"channels/{identifier(channel)}/posts"
+                "?page=0&per_page=50&collapsed_threads=false")
+        return pinned_request(self.site, self._token, path)
+
     def publish(self, body, *, pinned=False):
         if pinned:
             return pinned_request(self.site, self._token, "posts", body)

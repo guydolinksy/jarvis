@@ -1,4 +1,4 @@
-"""Run Mattermost mining, service routing and private personal sends."""
+"""Run Mattermost mining, service routing and explicit sends."""
 import os
 import re
 import time
@@ -9,7 +9,7 @@ from jarvis_common.personal import start_personal_server
 from jarvis_common.sessions import claim_credentials
 
 from backend import backend_request
-from host import poll
+from host import poll, service_send
 from listener import listen
 from skills.collection.scripts.collection import mine
 from skills.personal.scripts.personal import send_as_user
@@ -44,9 +44,9 @@ def handle(api, job, endpoint):
 def run():
     jarvis = origin(os.environ["JARVIS_URL"])
     endpoint = jarvis + "/api/v1/workers/mattermost"
-    start_personal_server("mattermost", send_as_user)
-
     services = {}
+    start_personal_server("mattermost", send_as_user,
+                          service_handler=lambda payload: service_send(services, payload))
     actions = listen(services)
     Thread(target=poll, args=(jarvis, services, actions), daemon=True).start()
 

@@ -11,6 +11,7 @@ from backend import backend_request
 from skills.directory.scripts.directory import configuration
 from skills.inbound.scripts.inbound import receive, refresh_groups
 from skills.onboarding.scripts.onboarding import onboard
+from skills.personal.scripts.personal import send_as_assistant
 from skills.replies.scripts.replies import send_reply
 from transport import Session, cancel_event
 
@@ -37,29 +38,43 @@ class Service:
         if path in ("", "/identities"):
             if response.get("config_id", self.config_id) != self.config_id:
                 raise ValueError("Wrong Mattermost configuration")
+            if "poll_interval_seconds" not in response:
+                print("Mattermost configuration missing poll_interval_seconds", self.config_id)
+                raise ValueError("Missing Mattermost poll_interval_seconds")
+            seconds = response["poll_interval_seconds"]
+            if type(seconds) is not int or not 1 <= seconds <= 120:
+                print("Mattermost poll_interval_seconds requires an integer from 1 to 120", self.config_id)
+                raise ValueError("Invalid Mattermost poll_interval_seconds")
             token = service_credential("mattermost", response["credential_id"])
             response["session"] = Session(response["base_url"], token)
         return response
 
     def start(self):
         # A history replay must not starve membership refresh or invitations.
-        for action, interval in ((onboard, 10), (refresh_groups, 60), (receive, 10), (send_reply, 3)):
-            thread = Thread(target=self.loop, args=(action, interval), daemon=True)
+        for action, retry_delay in ((onboard, 10), (refresh_groups, 60), (receive, 10), (send_reply, 3)):
+            thread = Thread(target=self.loop, args=(action, retry_delay), daemon=True)
             thread.start()
             self.threads.append(thread)
 
-    def loop(self, action, interval):
+    def run_once(self, action, retry_delay):
+        config = configuration(self)
+        delay = config["poll_interval_seconds"] if action is receive else retry_delay
+        action(self, config)
+        return delay
+
+    def loop(self, action, retry_delay):
         cancel_event.set(self.stop)
         while not self.stop.is_set():
+            delay = retry_delay
             try:
-                action(self, configuration(self))
+                delay = self.run_once(action, retry_delay)
             except CancelledError:
                 return
             except HTTPError as error:
                 print("Service HTTP", error.code)
             except Exception as error:
                 print("Service failed", type(error).__name__)
-            self.stop.wait(interval)
+            self.stop.wait(delay)
 
 
 def list_configs(endpoint):
@@ -83,6 +98,26 @@ def list_configs(endpoint):
             configured[key] = revision
         seen.add(key)
     return configured
+
+
+def service_send(services, payload):
+    key = payload["config_id"]
+    service = services.get(key)
+    if payload["as"] != "assistant" or service is None or service.stop.is_set():
+        return 403, {"error": "forbidden"}
+    marker = cancel_event.set(service.stop)
+    try:
+        try:
+            config = service("")
+            # The route revision in config and the settings revision in /configs differ.
+            if (config.get("account_pending") or service.config_id != key
+                    or list_configs(service.endpoint).get(key) != service.revision):
+                return 403, {"error": "forbidden"}
+        except Exception:
+            return 503, {"error": "unavailable"}
+        return send_as_assistant(payload, config)
+    finally:
+        cancel_event.reset(marker)
 
 
 def poll(jarvis, services, actions):
