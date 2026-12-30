@@ -2,7 +2,11 @@
 set -euo pipefail
 set +x
 
-die() { printf 'Release stopped: %s\n' "$*" >&2; exit 1; }
+die() {
+    local line=${BASH_LINENO[0]}
+    printf 'Release stopped at line %s: %s\n' "$line" "$*" >&2
+    exit 1
+}
 next_patch() {
     local number='(0|[1-9][0-9]*)'
     [[ $1 =~ ^$number\.$number\.$number$ ]] || die "Expected X.Y.Z, got $1"
@@ -43,7 +47,7 @@ if ! "$test_run"; then
     fi
     [[ ${#chart_targets[@]} -gt 0 ]] || die "Set DOCKERHUB_NAMESPACE or CHART_OCI"
 fi
-for cmd in docker helm yq; do
+for cmd in docker helm yq tar; do
     command -v "$cmd" >/dev/null || die "Missing $cmd"
 done
 [[ $(yq --version) == *"version v4."* ]] || die "Use Mike Farah yq v4"
@@ -56,8 +60,7 @@ fi
 
 lock=ci/.release-lock
 mkdir "$lock" || die "Another release owns $lock"
-cleanup() { rm -rf -- "$lock"; }
-trap cleanup EXIT
+trap 'rm -rf -- "$lock"' EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 base=$lock/original
@@ -141,19 +144,26 @@ if ! "$test_run"; then
     printf 'Alfred packages ready in %s\n' "$output"
 fi
 
+readonly platform=linux/amd64
 for i in "${!components[@]}"; do
     component=${components[i]}
+    build=(docker buildx build --platform "$platform" --load --tag "${images[i]}")
     case "$component" in
-        be) docker build --target production --tag "${images[i]}" \
+        be) "${build[@]}" --target production \
             --build-context common=./common --build-context alfred_connector=./connector/alfred "$component" ;;
-        jibre) docker build --tag "${images[i]}" --build-context common=./common "$component" ;;
-        fe|mcp) docker build --tag "${images[i]}" "$component" ;;
-        *) docker build --tag "${images[i]}" --file "${dockerfiles[i]}" . ;;
+        jibre) "${build[@]}" --build-context common=./common "$component" ;;
+        fe|mcp) "${build[@]}" "$component" ;;
+        *) "${build[@]}" --file "${dockerfiles[i]}" . ;;
     esac
+done
+for image in "${images[@]}"; do
+    actual=$(docker image inspect --platform "$platform" --format '{{.Os}}/{{.Architecture}}' "$image") ||
+        die "Cannot inspect $platform image $image"
+    [[ $actual == "$platform" ]] || die "Expected $platform for $image, got $actual"
 done
 if ! "$test_run"; then
     for image in "${images[@]}"; do
-        docker push "$image"
+        docker push --platform "$platform" "$image"
     done
 fi
 
@@ -176,16 +186,34 @@ export HELM_REPOSITORY_CACHE="$PWD/$lock/repository"
 mkdir -p "$HELM_REPOSITORY_CACHE"
 helm dependency update "$stage"
 helm package "$stage" --destination "$lock"
+# Helm expands nested dependencies into directories in the published archive.
+archive="$lock/jarvis-$release.tgz"
+crds=jarvis/charts/eck-operator/charts/eck-operator-crds
+operator_version=$(yq -er '.dependencies[] | select(.name == "eck-operator") | .version' "$stage/Chart.yaml")
+tar -xOzf "$archive" "$crds/Chart.yaml" |
+    VERSION=$operator_version yq -e '.name == "eck-operator-crds" and .version == strenv(VERSION)' - >/dev/null ||
+    die "Missing or mismatched nested eck-operator-crds $operator_version"
+tar -tzf "$archive" > "$lock/members"
+manifests=()
+while IFS= read -r member; do
+    case "$member" in
+        "$crds"/templates/*.yaml|"$crds"/crds/*.yaml|"$crds"/templates/*.yml|"$crds"/crds/*.yml)
+            manifests+=("$member") ;;
+    esac
+done < "$lock/members"
+[[ -n ${manifests[0]:-} ]] || die "No ECK CRD manifests in $archive"
+tar -xOzf "$archive" "${manifests[@]}" | grep -F 'elasticsearch.k8s.elastic.co' >/dev/null ||
+    die "Missing Elasticsearch API group in nested ECK CRD manifests"
 if [[ -f $base/Chart.lock ]]; then files+=(Chart.lock); fi
 diff -qr "$base" chart || die "Chart changed during release"
 if "$test_run"; then
-    helm show chart "$lock/jarvis-$release.tgz" >/dev/null
+    helm show chart "$archive" >/dev/null
     printf 'CI test passed. Built %s images and packaged jarvis-%s. No pushes or source changes.\n' "${#images[@]}" "$release"
     exit 0
 fi
 for target in "${chart_targets[@]}"; do
     destination="oci://${target#*://}"
-    push_args=("$lock/jarvis-$release.tgz" "$destination")
+    push_args=("$archive" "$destination")
     pull_flag=""
     if [[ $target == http://* ]]; then
         push_args+=(--plain-http)
@@ -216,7 +244,7 @@ finish() {
         printf 'Chart already published. Reconcile local pins before retrying.\n' >&2
         rollback || { printf 'Recovery files retained in %s\n' "$lock" >&2; exit 1; }
     fi
-    cleanup
+    rm -rf -- "$lock"
     exit "$result"
 }
 trap finish EXIT
