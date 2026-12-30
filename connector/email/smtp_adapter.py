@@ -43,7 +43,7 @@ def authenticate_once(smtp, username, password):
     return smtp.auth(method, auth)[0]
 
 
-def submit_once(host, port, sender, password, recipient, content, context):
+def submit_once(host, port, sender, password, recipient, content, context, *, before_data):
     """Return the SMTP stage and reply code. None means no reply at that stage."""
     stage = "connect"
     try:
@@ -59,6 +59,9 @@ def submit_once(host, port, sender, password, recipient, content, context):
             code, _ = smtp.rcpt(recipient)
             if code != 250:  # Only accept the exact envelope recipient, no 251 forwarding.
                 return "rcpt", code
+            stage = "check"
+            if not before_data():
+                return stage, None
             stage = "data"
             code, _ = smtp.data(content)
             return stage, code

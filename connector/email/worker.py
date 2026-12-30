@@ -14,7 +14,8 @@ from jarvis_common.personal import start_personal_server
 from jarvis_common.sessions import claim_credentials
 
 from skills.inbox_sync.scripts.sync import sync
-from skills.personal_send.scripts.submit import send_as_user
+from skills.personal_send.scripts.submit import send_authorized
+from skills.service_inbox.scripts.receive import receive
 from skills.service_delivery.scripts.deliver import deliver
 from transport import trust
 
@@ -56,6 +57,13 @@ def outbound_job(job, update, context):
         print("Email delivery did not complete cleanly", type(error).__name__)
     # Never resubmit SMTP DATA, even if reporting the result fails.
     update("result", success=success)
+
+
+def service_inbox_job(job, update, context):
+    if any(not isinstance(job.get(key), str) or not job[key].strip() for key in ("user_id", "config_id")):
+        raise ValueError("Missing service mailbox binding")
+    password = claim_credentials("email", job)["password"]
+    receive(job["config"], job["checkpoint"], password, update, context)
 
 
 def inbox_job(job, update, context):
@@ -107,6 +115,8 @@ def poll(post, prefix, handler, context):
 if __name__ == "__main__":
     tls = trust()
     api = backend()
-    start_personal_server("email", lambda payload: send_as_user(payload, tls))
+    start_personal_server("email", lambda payload: send_authorized(payload, tls, "me"),
+                          service_handler=lambda payload: send_authorized(payload, tls, "assistant"))
+    Thread(target=poll, args=(api, "inbox/", service_inbox_job, tls), daemon=True).start()
     Thread(target=poll, args=(api, "", inbox_job, tls), daemon=True).start()
     poll(api, "outbound/", outbound_job, tls)

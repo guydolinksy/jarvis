@@ -2,7 +2,7 @@
 from email import policy
 from email.message import EmailMessage
 from email.parser import BytesParser
-from email.utils import formatdate, make_msgid
+from email.utils import formatdate
 from html import escape
 from html.parser import HTMLParser
 import re
@@ -30,7 +30,7 @@ class VisibleText(HTMLParser):
             self.chunks.append(data)
 
 
-def extract(raw):
+def parse_mail(raw):
     parts = 0
 
     def limited_message(**kwargs):
@@ -41,7 +41,7 @@ def extract(raw):
         return EmailMessage(**kwargs)
 
     message = BytesParser(_class=limited_message, policy=policy.default).parsebytes(raw)
-    headers = {key: str(message.get(key, ""))[:2048] for key in ("Subject", "From", "Date", "Message-ID")}
+
     part = message.get_body(preferencelist=("plain", "html"))
     body = ""
     if part and not part.get_filename():
@@ -55,6 +55,12 @@ def extract(raw):
             parser.feed(body)
             parser.close()
             body = "".join(parser.chunks)
+    return message, body
+
+
+def extract(raw):
+    message, body = parse_mail(raw)
+    headers = {key: str(message.get(key, ""))[:2048] for key in ("Subject", "From", "Date", "Message-ID")}
     return headers, (headers["Subject"] + "\n" + body).strip()[:100_000]
 
 
@@ -85,13 +91,21 @@ def render(text):
     return "".join(chunks).replace("\n", "<br>\n")
 
 
-def multipart(sender, recipient, subject, plain, html):
+def multipart(sender, recipient, subject, plain, html, message_id, parent, references):
     message = EmailMessage(policy=policy.SMTP)
     message["From"] = sender
     message["To"] = recipient
-    message["Subject"] = subject
+    if subject is not None:
+        message["Subject"] = subject
     message["Date"] = formatdate(usegmt=True)
-    message["Message-ID"] = make_msgid(domain=sender.domain)
+    message["Message-ID"] = message_id
+    if parent:
+        message["In-Reply-To"] = parent
+        message["Auto-Submitted"] = "auto-replied"
+    if references:
+        message["References"] = " ".join(references)
     message.set_content(plain, cte="quoted-printable")
     message.add_alternative(html, subtype="html", cte="quoted-printable")
+    # Preserve long RFC identifiers without encoded-word substitution.
+    message.policy = policy.SMTP.clone(max_line_length=998)
     return message
