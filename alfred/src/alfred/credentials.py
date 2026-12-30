@@ -1,10 +1,22 @@
 """Use only the native user vault. Do not fall back to file backends."""
+import hashlib
+import json
+import re
 import sys
 from functools import cache
 
 from keyring.errors import PasswordDeleteError
 
 SERVICE = 'Jarvis Alfred'
+
+
+def route_key(device, prefix, target, reference):
+    binding = [device.key, device.origin, device.device_id, prefix, target, reference]
+    return 'mcp-' + hashlib.sha256(json.dumps(binding).encode()).hexdigest()
+
+
+def valid_token(value):
+    return isinstance(value, str) and bool(re.fullmatch(r'[A-Za-z0-9._~+/-]+=*', value))
 
 
 @cache

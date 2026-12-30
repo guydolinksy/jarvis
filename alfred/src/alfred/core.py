@@ -3,6 +3,7 @@ import asyncio
 import calendar
 import re
 import time
+from collections import defaultdict
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Protocol
@@ -60,6 +61,7 @@ class Core:
         self.tasks = {}
         self.errors = {}
         self.locks = {}
+        self.device_locks = defaultdict(asyncio.Lock)
         for part in integrations:
             if not re.fullmatch('[a-z][a-z0-9_-]{0,63}', part.key) or part.key in self.parts:
                 raise ValueError('Invalid or duplicate integration')
@@ -92,11 +94,14 @@ class Core:
                 self.tasks[key] = asyncio.create_task(self.run(key))
 
         device = next((c for c in settings.connections if c.key == settings.relay and c.device_id), None)
-        if self.relay_config != (device, settings.mcp):
+        config = device, settings.mcp, settings.route_refs
+        if self.relay_config != config:
             await self.stop_relay()
-            self.relay_config = device, settings.mcp
-            if device:
-                self.relay_task = asyncio.create_task(self.relay(device, settings.mcp))
+            self.relay_config = config
+            if device and device.staged_ref:
+                self.relay_status = 'Renewal pending'
+            elif device:
+                self.relay_task = asyncio.create_task(self.relay(*config))
 
     async def stop_relay(self):
         if self.relay_task:
@@ -106,13 +111,22 @@ class Core:
         self.relay_status = 'Off'
 
     async def credential(self, device):
-        token = await asyncio.to_thread(credentials.get, device.key)
+        token = await asyncio.to_thread(credentials.get, device.vault_key)
         if not token:
             raise ValueError('Missing credential')
         return token
 
-    async def relay(self, device, routes):
+    async def relay(self, device, routes, refs):
         delay = 1
+
+        async def route_token(prefix):
+            if prefix not in refs:
+                return None
+            key = credentials.route_key(device, prefix, routes[prefix], refs[prefix])
+            value = await asyncio.to_thread(credentials.get, key)
+            if not credentials.valid_token(value):
+                raise ValueError('Route credential unavailable')
+            return value
 
         def ready():
             nonlocal delay
@@ -122,7 +136,7 @@ class Core:
         while True:
             self.relay_status = 'Connecting'
             try:
-                await serve(device.origin, await self.credential(device), routes, self.port, ready)
+                await serve(device.origin, await self.credential(device), routes, self.port, ready, route_token)
             except Exception:
                 self.relay_status = 'Offline · reconnecting'
                 await asyncio.sleep(delay)
@@ -132,10 +146,15 @@ class Core:
         queue = self.queues[key]
         if not queue.has_pending(device.key, transcript):
             return
-        token = await self.credential(device)
-        # Settings may have changed while the OS vault was unlocked.
-        if self.settings.schedules.get(key) == config:
-            await upload(queue, device.key, device.origin, token, transcript)
+        async with self.device_locks[device.key]:
+            current = next((c for c in self.settings.connections if c.key == device.key), None)
+            if not current or current.staged_ref or current.device_id != device.device_id:
+                return
+            if current.credential_expires_at and current.credential_expires_at.timestamp() <= time.time():
+                return
+            token = await self.credential(current)
+            if self.settings.schedules.get(key) == config:
+                await upload(queue, current.key, current.origin, token, transcript)
 
     async def run(self, key):
         previous = None
@@ -175,9 +194,14 @@ class Core:
                 for state, n in q.counts(since).items():
                     totals['pending' if state == 'sending' else state] += n
             stats[label] = totals
-        return dict(stats=stats, components=[
-            dict(key=k, menu=self.menu(k), error=self.errors.get(k), counts=self.queues[k].counts(),
-                 schedule=self.settings.schedules.get(k, Schedule())) for k in self.parts])
+        components = []
+        for key in self.parts:
+            schedule = self.settings.schedules.get(key, Schedule())
+            queue = self.queues[key]
+            components.append(dict(key=key, menu=self.menu(key), error=self.errors.get(key),
+                                   counts=queue.counts(), schedule=schedule,
+                                   can_retry=queue.can_retry(schedule.connection)))
+        return dict(stats=stats, components=components)
 
     async def stop(self):
         await self.stop_relay()

@@ -43,15 +43,16 @@ nav a:hover{color:#096959}section{scroll-margin:16px}.split{justify-content:spac
 </section>
 <section id="integrations"><h2>Integrations</h2><div id="parts"></div></section>
 <section id="devices">
-<h2>Jarvis connections</h2>
-<p>Confirm this device in your browser. Revoke access in Jarvis under My Connections.</p>
+<h2>Connections</h2>
+<p>Confirm the connection in your browser or generate a one-time code under My Connections on your site. Only the latest code works. It expires after ten minutes.</p>
 <div id="connections"></div>
 <form id="pair">
 <div class="row">
-<label class="grow">Jarvis address<input id="origin" required type="url" placeholder="https://jarvis.example.org"></label>
+<label class="grow">Site address<input id="origin" required type="url" placeholder="https://workspace.example.org"></label>
 <label class="grow">Device name<input id="name" required maxlength="128" placeholder="My laptop"></label>
 </div>
-<button class="primary">Connect to Jarvis</button>
+<label>Pairing code (optional)<input id="code" type="password" autocomplete="off" placeholder="Leave blank to confirm in your browser"></label>
+<button class="primary">Connect</button>
 </form>
 </section>
 <form id="preferences">
@@ -66,11 +67,14 @@ nav a:hover{color:#096959}section{scroll-margin:16px}.split{justify-content:spac
 </section>
 <section>
 <h2>MCP routes</h2>
-<p>Allow one paired Jarvis account to call these local tools. Only route trusted services. Their addresses stay on this device.</p>
+<p>Allow one paired account to call these local tools. Only route trusted services. Their addresses stay on this device.</p>
 <label>Tool access <select id="relay"></select></label>
 <small id="socket"></small>
 <label>Prefix and local destination<textarea id="routes" rows="3" placeholder="notes = 9000/mcp&#10;calendar = /calendar/mcp"></textarea></label>
 <small>One route per line. Use a local port and path or a mounted application path.</small>
+<p>Optional bearer tokens stay in your operating system credential store. Enter only the token. Leave blank to keep it. Removing a route deletes its token.</p>
+<div id="tokens"></div>
+<small id="cleanup" class="warn" role="status"></small>
 </section>
 <section>
 <h2>Service</h2>
@@ -95,25 +99,37 @@ async function action(button,fn){
  button.disabled=true
  try{await fn()}catch(error){tell(error.message)}finally{button.disabled=false}
 }
+let displayedConnections=''
 function renderConnections(list){
+ displayedConnections=JSON.stringify(list)
  const box=el('connections');box.replaceChildren()
  for(const c of list){
   const row=node('div','','row item'), info=node('div','','grow'), status=node('small','Checking…')
   info.append(node('strong',c.name),node('div',c.origin),status)
   const path='/connections/'+encodeURIComponent(c.key)
-  const check=node('button','Check status'), remove=node('button','Forget')
+  const check=node('button','Check status'), remove=node('button','Forget'), again=node('button','Pair again')
+  again.hidden=true
+  again.onclick=()=>{
+   el('origin').value=c.origin;el('name').value=c.name;el('code').value='';el('code').focus()
+   tell('Pairing again creates a new connection. The previous connection stays separate.')
+  }
   let timer
   check.onclick=()=>action(check,async()=>{
    clearTimeout(timer)
-   status.textContent=(await api(path+'/status','POST')).status
-   if(status.textContent==='Pending confirmation')timer=setTimeout(()=>{if(row.isConnected)check.click()},5000)
+   let result
+   try{result=await api(path+'/status','POST')}
+   catch(error){status.textContent='Status unavailable';throw error}
+   const expiry=result.credential_expires_at||c.credential_expires_at
+   status.textContent=result.status+(expiry?' · Credential expires '+new Date(expiry).toLocaleString():'')
+   again.hidden=!['Credential missing','Replacement credential missing','Expired','Permission denied','Pairing unconfirmed'].includes(result.status)
+   if(result.status==='Pending confirmation')timer=setTimeout(()=>{if(row.isConnected)check.click()},5000)
   })
   remove.onclick=()=>action(remove,async()=>{
-   if(confirm('Forget this device locally? Revoke it separately in Jarvis My Connections.')){
+   if(confirm('Forget this device locally? Revoke it separately under My Connections on your site.')){
     await api(path,'DELETE');row.remove();refresh(await api('/settings'))
    }
   })
-  row.append(info,check,remove);box.append(row);check.click()
+  row.append(info,check,again,remove);box.append(row);check.click()
  }
 }
 function renderWatch({watching,running_port,settings}){
@@ -135,7 +151,7 @@ function renderStats(data){
   const box=node('div',label,counts[key]&&['failed','uncertain'].includes(key)?'warn':'')
   box.append(node('strong',String(counts[key])));return box
  }))
- el('range').textContent='Last '+labels[period]+' · Items by latest status change. Unconfirmed uploads are held to avoid duplicates.'
+ el('range').textContent='Last '+labels[period]+' · Items by latest status change. Retry requires a saved file path and revision or a transcript ID.'
 }
 function choices(select,devices,value,placeholder){
  select.replaceChildren(new Option(placeholder,''))
@@ -146,13 +162,16 @@ function refresh(data){
  latest=data;renderWatch(data);renderStats(data)
  el('health').textContent='Running locally'
  el('socket').textContent='Tool connection · '+data.relay_status
+ el('cleanup').textContent=data.cleanup_pending?'Unlock your credential store and save again to finish removing old tokens.':''
  el('activeFolder').textContent='Current folder · '+data.active_folder+'. Restart to switch folders. Existing queues stay in their original folder.'
+ if(JSON.stringify(data.settings.connections)!==displayedConnections)renderConnections(data.settings.connections)
  const devices=data.settings.connections.filter(c=>c.device_id)
- const signature=JSON.stringify(devices)
+ const signature=JSON.stringify(devices.map(c=>[c.key,c.name,c.origin,c.device_id]))
  if(signature!==connectionSignature){
   choices(el('relay'),devices,connectionSignature?el('relay').value:data.settings.relay,'Off')
   connectionSignature=signature
  }
+ renderTokens()
  const parts=el('parts'), structure=JSON.stringify([signature,data.components.map(c=>c.key)])
  if(structure!==componentSignature){
   componentSignature=structure;parts.replaceChildren()
@@ -187,7 +206,7 @@ function refresh(data){
   status.textContent=[c.menu.status,c.error,c.schedule.enabled?'Scheduled':'Schedule off',
    ((c.counts.pending||0)+(c.counts.sending||0))+' pending',(c.counts.failed||0)+' failed',(c.counts.uncertain||0)+' unconfirmed'].filter(Boolean).join(' · ')
   const custom=c.menu.actions.map(a=>[a.label,'actions/'+encodeURIComponent(a.key),a.enabled])
-  if(c.counts.failed)custom.push(['Retry failed uploads','retry',c.schedule.enabled])
+  if(c.can_retry)custom.push(['Retry failed and unconfirmed uploads','retry',c.schedule.enabled])
   if(actions.dataset.signature!==JSON.stringify(custom)){
    actions.dataset.signature=JSON.stringify(custom);actions.replaceChildren()
    for(const [label,path,enabled] of custom){
@@ -198,6 +217,51 @@ function refresh(data){
   }
  }
 }
+const tokenFields=new Map()
+function readRoutes(strict){
+ const routes=Object.create(null)
+ for(const line of lines('routes')){
+  const split=line.indexOf('='), prefix=line.slice(0,split).trim()
+  if(split<1||!prefix||prefix in routes){
+   if(strict)throw Error('Use one unique prefix = destination per line.')
+   continue
+  }
+  routes[prefix]=line.slice(split+1).trim()
+ }
+ return routes
+}
+function renderTokens(){
+ if(!latest)return
+ const relay=el('relay').value, routes=readRoutes(false)
+ for(const [prefix,field] of tokenFields){
+  if(!(prefix in routes)||field.target!==routes[prefix]||field.relay!==relay||
+     field.savedRelay!==latest.settings.relay||field.savedTarget!==latest.settings.mcp[prefix]||
+     field.configured!==latest.configured_routes.includes(prefix)){
+   field.input.value='';field.row.remove();tokenFields.delete(prefix)
+  }
+ }
+ for(const [prefix,target] of Object.entries(routes)){
+  if(!target||tokenFields.has(prefix))continue
+  const configured=latest.configured_routes.includes(prefix)
+  const changed=configured&&(latest.settings.relay!==relay||latest.settings.mcp[prefix]!==target)
+  const row=node('div','','item'), label=node('label',prefix+' · Bearer token · '+(configured?'Configured':'Not configured'))
+  const input=node('input',''), remove=node('input','')
+  input.type='password';input.autocomplete='new-password';input.disabled=!relay
+  input.placeholder=relay?(configured?'Enter a replacement token':'Optional token'):'Select a paired account first'
+  label.append(input);row.append(label)
+  if(configured){
+   remove.type='checkbox'
+   remove.onchange=()=>{input.value='';input.disabled=remove.checked||!relay}
+   const clear=node('label','');clear.append(remove,' Remove saved token');row.append(clear)
+   if(changed)row.append(node('small','Account or destination changed. Replace or remove the saved token.','warn'))
+  }
+  el('tokens').append(row)
+  tokenFields.set(prefix,{row,input,remove,configured,target,relay,
+   savedRelay:latest.settings.relay,savedTarget:latest.settings.mcp[prefix]})
+ }
+}
+el('routes').oninput=renderTokens
+el('relay').onchange=renderTokens
 async function load(){
  const data=await api('/settings'), s=data.settings
  el('folder').value=s.data_folder;el('startup').checked=s.run_on_startup;el('port').value=s.port
@@ -209,8 +273,10 @@ el('pair').onsubmit=e=>{
  e.preventDefault()
  action(e.submitter,async()=>{
   try{
-   const result=await api('/pair','POST',{origin:el('origin').value,name:el('name').value})
-   tell('Confirm in Jarvis within '+Math.ceil(result.expires_in/60)+' minutes.')
+   const code=el('code').value
+   el('code').value=''
+   const result=await api('/pair','POST',{origin:el('origin').value,name:el('name').value,code:code||null})
+   tell(code?result.status:'Confirm in your browser within '+Math.ceil(result.expires_in/60)+' minutes.')
   }finally{renderConnections((await api('/settings')).settings.connections)}
  })
 }
@@ -218,14 +284,15 @@ const lines=id=>el(id).value.split('\n').map(x=>x.trim()).filter(Boolean)
 el('preferences').onsubmit=e=>{
  e.preventDefault()
  action(e.submitter,async()=>{
-  const routes=Object.create(null)
-  for(const line of lines('routes')){
-   const split=line.indexOf('='), prefix=line.slice(0,split).trim()
-   if(split<1||prefix in routes)throw Error('Use one unique prefix = destination per line.')
-   routes[prefix]=line.slice(split+1).trim()
+  const routes=readRoutes(true), route_tokens=Object.create(null)
+  renderTokens()
+  for(const [prefix,{input,remove}] of tokenFields){
+   if(remove.checked)route_tokens[prefix]=null
+   else if(input.value)route_tokens[prefix]=input.value
   }
   refresh(await api('/settings','PUT',{port:Number(el('port').value),run_on_startup:el('startup').checked,
-   data_folder:el('folder').value,watched_paths:lines('paths'),mcp:routes,relay:el('relay').value}))
+   data_folder:el('folder').value,watched_paths:lines('paths'),mcp:routes,relay:el('relay').value,route_tokens}))
+  for(const {input} of tokenFields.values())input.value=''
   tell('Settings saved.')
  })
 }

@@ -2,7 +2,7 @@
 
 ## Install and connect
 
-Download Alfred from your organization's Jarvis instance. Start it in your own desktop session.
+Download Alfred from your organization's assistant site. Start it in your own desktop session.
 
 | Platform | Installation | Credential store |
 | --- | --- | --- |
@@ -11,12 +11,30 @@ Download Alfred from your organization's Jarvis instance. Start it in your own d
 | Linux | Run `chmod +x alfred-linux` and then `./alfred-linux`. It installs and starts `~/.local/bin/alfred`. | An unlocked Secret Service provider on the desktop D-Bus session |
 
 Open [Alfred on this device](http://127.0.0.1:8765/) if the browser does not open automatically.
-Choose **Connect to Jarvis** with your trusted Jarvis HTTPS origin and a recognizable device
-name. HTTP is supported only for loopback development. Check the signed-in account and
+Enter the HTTPS origin of your trusted site in **Site address**, enter a recognizable
+device name and choose **Connect**. HTTP is supported only for loopback development. Check the signed-in account and
 device name in **My Connections** and confirm within ten minutes. The local page checks
 pending registrations while open. **Check status** refreshes a device on demand.
-An expired, invalid or revoked credential reports **Permission denied** on the next check.
-Revoke the device in Jarvis before using **Forget** to remove its local entry and vault key.
+For manual pairing, generate a code under **My Connections** on your site and enter it
+in Alfred's **Pairing code** field before connecting. Only the latest code for
+your account works. It expires after ten minutes and can be used once.
+Hyphens, spaces and letter case are optional. Leave the field blank for browser
+confirmation. Alfred clears the code on submission. If the result is uncertain,
+use **Check status** before generating another code. Alfred can recover a
+successful registration after a restart without sending the code again.
+
+Device credentials last 90 days. Alfred checks renewal deadlines at startup
+and every five minutes while running, even with the settings page closed.
+Renewal starts after 60 days. Existing undated credentials are due immediately.
+The expiry appears beside the connection. During rotation Alfred pauses uploads
+and reconnects tool access after confirmation. The device ID, schedules, local
+routes and queues stay with the pairing. If renewal is unconfirmed, unlock the
+OS vault, check connectivity and use **Check status** to retry.
+
+After expiry or revocation, **Pair again** fills the address and device name
+for a separate connection. Choose its schedules and tool access explicitly.
+Old pending uploads remain scoped to the original pairing.
+Revoke the device under **My Connections** on your site before using **Forget** to remove its local entry and vault key.
 If confirmation expires, forget the pending device and start again.
 
 The credential stays in the OS vault. The one-time browser state is separate. Avoid
@@ -71,15 +89,17 @@ already started can finish. Integration actions remain independent of scheduling
 queues. Select the last hour, day, week or calendar month (UTC, clamped to
 the last day of the prior month). Pending includes in-flight requests.
 Integration rows include older pending and unresolved items. **Retry failed
-uploads** requeues known failures for the enabled destination only.
-Interrupted sends and ambiguous responses remain **Unconfirmed**. Check the
-destination separately before deciding how to reconcile those items. There
-is no automated replay or manual reconciliation editor for uncertain writes.
+and unconfirmed uploads** requeues eligible items for the enabled destination
+only. Files require a stored original path and revision. Transcripts require
+a valid stored Alfred ID. Interrupted sends and ambiguous responses remain
+**Unconfirmed** until resolved. Alfred never automatically replays them.
 
 Each component has its own SQLite file under
 `<data folder>/components/<key>/queue.sqlite`. Restrict access to this local
 folder. Pending content and checkpoints are local data in plaintext. Successful
 uploads release their queued body and retain the source key and returned ID.
+File staging also retains the exact path, latest revision and content digest
+per pairing and source so duplicate detection survives a restart.
 Use a private disk with encryption enabled. Restart to change the data folder.
 Changing folders does not move queues. Forgetting a connection stops its
 schedules and relay. Pending records stay scoped to that original pairing
@@ -93,7 +113,7 @@ addresses, Host and browser origin. There is no public or loopback HTTP
 
 In **Settings**, select one confirmed pairing under **Tool access**, enter
 one prefix and destination per line, and save. Tool access defaults to Off.
-Only grant access to tools you trust the selected Jarvis account to use.
+Only grant access to tools you trust the selected account to use.
 
 - `notes = 9000/mcp` reaches `http://127.0.0.1:9000/mcp`.
 - `notes = /notes/mcp` reaches an ASGI app mounted at `/notes` on
@@ -103,8 +123,23 @@ Only grant access to tools you trust the selected Jarvis account to use.
   dots and hyphens. Do not start with a dot. Use plain paths without query
   parameters, traversal, secrets or the Alfred control port.
 
+Each prefix has an optional **Bearer token** password field. Select a paired
+account and enter the token without the Bearer scheme. Save to set or replace
+it. The page shows only whether a token is configured. Leave the field blank
+to keep it, or check **Remove saved token** to use the route without one.
+Changing the destination or account requires replacing or removing the token.
+Switching Tool access off requires removing saved tokens. Deleting a route or
+forgetting its selected pairing retires its credentials.
+
+Alfred stores tokens in the native OS vault. Opaque references bind each entry
+to a pairing, prefix and exact local destination. Alfred stages replacements
+before switching settings and retries interrupted vault cleanup at launch or
+on the next save. Unlock the vault and save again if cleanup remains pending.
+Configured means a reference exists. If the entry is missing or locked, the
+tool call fails. Replace a missing token to restore access.
+
 Alfred initiates the [authenticated WebSocket](../connector/alfred/README.md#wire-protocol)
-to the chosen Jarvis origin. Changing the pairing or routes replaces the
+to the chosen site origin. Changing the pairing, routes or tokens replaces the
 session and registers the complete prefix list, including an empty list.
 After a disconnect the client reconnects with backoff and registers again.
 The connector discovers prefixes through the single Jarvis MCP server.
@@ -114,8 +149,11 @@ The local proxy initializes a Streamable HTTP session for each tools/list
 or tools/call, handles JSON or event-stream responses, and disposes of the
 session when supported. A call has a 20-second local deadline and a 1 MiB
 response limit. Heartbeats continue while the tool runs. Disconnected and
-timed-out operations are never replayed. This release has no downstream
-bearer-token editor, manual pairing code or automatic credential renewal.
+timed-out operations are never replayed. Alfred resolves a configured token
+for each invocation and sends it as an Authorization bearer header to the
+selected local target throughout that session. Redirects are disabled. Alfred
+rejects results containing the literal token. Only use trusted local tools
+that keep credentials private.
 
 ## Trusted desktop workflows
 
@@ -129,13 +167,13 @@ supply scripts or change policy.
 | [Monitor](src/alfred/skills/monitor/SKILL.md) | Compare local metadata snapshots and report changes to the control page. |
 | [Collection](src/alfred/skills/collection/SKILL.md) | Lock each collector queue, recover interrupted sends and commit checkpoints with staged items. |
 | [Upload](src/alfred/skills/upload/SKILL.md) | Claim ordered batches and record confirmed IDs, known failures and uncertain writes. |
-| [Pairing](src/alfred/skills/pairing/SKILL.md) | Validate the origin, guide browser confirmation and enforce the device binding. |
+| [Pairing](src/alfred/skills/pairing/SKILL.md) | Validate the origin, pair by browser or code, renew credentials and enforce the device binding. |
 | [Relay](src/alfred/skills/relay/SKILL.md) | Authorize each registered prefix and dispatch one local tool request at a time. |
 
 The loopback service protects local controls and supplies pairing with native
 vault operations. Core owns the watcher, collector timers, locks and relay
 lifecycle. It looks up the selected pairing's credential for each pending batch
-and each WebSocket connection attempt. The filesystem, Jarvis HTTP, WebSocket
+and each WebSocket connection attempt. The filesystem, site HTTP, WebSocket
 and MCP adapters handle local operations and wire protocols. They have no
 queue or vault access. Keep the release allowlist in `build-release.sh` and
 the policy data paths in `packaging/build.py` current when adding workflows.
@@ -161,13 +199,28 @@ in the explicit release allowlist. The contract lives in
   `queue.stage(next_checkpoint, items)` for each bounded page. Each item is
   `(stable_source_revision, metadata_dict, json_data, is_completed_transcript)`.
   Use a distinct source key for each revision. The checkpoint and new queue
-  rows commit together. Duplicate source keys within a pairing are ignored.
+  rows commit together. Duplicate transcript source keys within a pairing are ignored.
   Keep provider-specific recovery state in the component. Do not start an
   independent uploader or wait for a callback.
-- Core drains ordinary items in batches of up to 32 to `/api/alfred/ingest`.
-  Each completed transcript goes alone in a one-item array to
-  `/api/alfred/transcript`. Only metadata and data leave the queue. IDs and
-  individual failures map to input positions. There is no follow-up chat call.
+- Supply `metadata.original_path` exactly as recorded, including case and
+  separators. Use an absolute POSIX, Windows drive or UNC path without NULs.
+  Omit it only when the source key itself is the original absolute path.
+  Alfred treats this as an opaque identifier and reserves `metadata.file_revision`.
+  Reusing a source and path with changed metadata or data stages a new revision.
+  Unchanged restaging is ignored. Each queue allocates increasing revisions
+  using nanosecond time and its persisted maximum. Retries reuse the saved revision.
+- Core drains files in batches of up to 32 to `/api/alfred/ingest`.
+  The server returns IDs in input order. Within an organization, owner and paired
+  device, the same exact path shares one ID across revisions. A newer revision
+  replaces contents and metadata. Older writes cannot overwrite it. An identical
+  retry succeeds and conflicting data at the same revision is rejected.
+  Each completed transcript goes
+  alone in a one-item array to `/api/alfred/transcript`. Only metadata and data
+  leave the queue. Alfred reserves `metadata.transcript_id` and sets it to
+  `'alfred-' + uuid4().hex` when first staging a transcript. Duplicate staging
+  keeps the original entry. Explicit retries reuse the same metadata and data
+  so the server can deduplicate the upload and private message. Alfred requires
+  the same ID in `ids[0]` before releasing the body. There is no follow-up chat call.
 
 ## Development and releases
 
@@ -208,16 +261,16 @@ The first run uploads existing Inbox mail. Later runs upload newly discovered me
 The collector reads Outlook locally through COM, leaves messages and read flags unchanged,
 and uses no Microsoft Graph connection or Outlook password.
 
-1. Open classic Outlook under your Windows account. Your Jarvis sign-in email must
+1. Open classic Outlook under your Windows account. Your site sign-in email must
    match the only Outlook account delivering to the default store. Shared folders,
    other stores, subfolders and the new Outlook app are outside this collector’s scope.
-2. In Jarvis **My Connections**, generate a separate Outlook upload token for that account.
+2. Under **My Connections** on your site, generate a separate Outlook upload token for that account.
 3. From this directory in Windows PowerShell 5.1, replace the example origin and email
    and run the command below. Check the displayed destination before pasting the token
    at the masked prompt. Keep tokens out of commands, chat and configuration files.
 
 ```powershell
-.\outlook.ps1 -EnableOutlook -JarvisUrl https://jarvis.example.org -Mailbox user@example.org
+.\outlook.ps1 -EnableOutlook -JarvisUrl https://workspace.example.org -Mailbox user@example.org
 ```
 
 Add `-Watch` to repeat every five minutes while Outlook and the console stay open.
@@ -229,11 +282,11 @@ Alfred sends ordinary mail (`IPM.Note`) as subject and plain text body, limited 
 500,000 UTF-16 units combined, plus sender, received time, folder and mailbox.
 Attachments are excluded. Each HTTPS POST to `/api/v1/alfred/outlook/records` carries
 `record_id`, `content` and `provenance` with the Outlook bearer token. Redirects are
-disabled. Jarvis is responsible for matching the token owner to the supplied mailbox.
+disabled. The server is responsible for matching the token owner to the supplied mailbox.
 
 Each pass scans Inbox metadata and skips acknowledged IDs, including after a restart.
 Only hashes of acknowledged IDs are kept in `%LOCALAPPDATA%\Jarvis\Alfred\Outlook`,
-separately per Jarvis origin and mailbox. An interrupted upload can be submitted
+separately per site origin and mailbox. An interrupted upload can be submitted
 again with the same ID. Only `accepted` and `duplicate` advance progress. Editing or
 deleting mail in Outlook does not update or remove prior imports.
 

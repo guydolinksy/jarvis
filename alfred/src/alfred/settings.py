@@ -5,8 +5,9 @@ import subprocess
 import sys
 import tempfile
 from pathlib import Path
+from typing import Annotated
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, SecretStr, field_validator
 
 FROZEN = getattr(sys, 'frozen', False)
 ENTRY = Path(sys.executable).resolve() if FROZEN else Path(__file__).resolve().parents[1] / 'main.py'
@@ -43,16 +44,32 @@ class Preferences(BaseModel):
         return routes
 
 
+class PreferencesUpdate(Preferences):
+    route_tokens: dict[str, SecretStr | None] = Field(default_factory=dict, repr=False)
+
+
 class Connection(BaseModel):
     origin: str
     name: str
     key: str
     device_id: str | None = None
+    active_ref: str | None = None
+    staged_ref: str | None = None
+    manual_pending: bool = False
+    renew_after: AwareDatetime | None = None
+    credential_expires_at: AwareDatetime | None = None
+
+    @property
+    def vault_key(self):
+        return self.active_ref or self.key
 
 
 class Settings(Preferences):
     schedules: dict[str, Schedule] = {}
     connections: list[Connection] = []
+    route_refs: dict[str, Annotated[str, Field(pattern=r'^[0-9a-f]{32}$')]] = {}
+    retired_routes: set[Annotated[str, Field(pattern=r'^mcp-[0-9a-f]{64}$')]] = set()
+    retired_devices: set[Annotated[str, Field(pattern=r'^[0-9a-f]{32}$')]] = set()
 
 
 def load() -> Settings:

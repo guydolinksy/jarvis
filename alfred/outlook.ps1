@@ -13,9 +13,9 @@ $ErrorActionPreference = 'Stop'
 if (-not $EnableOutlook) { throw 'Outlook collection requires -EnableOutlook.' }
 if (-not $JarvisUrl.IsAbsoluteUri -or $JarvisUrl.Scheme -ne 'https' -or
     $JarvisUrl.UserInfo -or $JarvisUrl.Query -or $JarvisUrl.Fragment -or
-    $JarvisUrl.AbsolutePath -ne '/') { throw 'Supply the HTTPS Jarvis origin only.' }
+    $JarvisUrl.AbsolutePath -ne '/') { throw 'Supply only the HTTPS site origin.' }
 $Mailbox = $Mailbox.Trim().ToLowerInvariant()
-if ($Mailbox -notmatch '^[^@\s]+@[^@\s]+$') { throw 'Supply your Jarvis sign-in email.' }
+if ($Mailbox -notmatch '^[^@\s]+@[^@\s]+$') { throw 'Supply the email you use to sign in to the site.' }
 
 Add-Type -AssemblyName System.Net.Http
 $origin = $JarvisUrl.GetLeftPart([UriPartial]::Authority)
@@ -52,7 +52,7 @@ function Send-Record($Record) {
         $response = $client.PostAsync($endpoint, $body).GetAwaiter().GetResult()
         try {
             if (-not $response.IsSuccessStatusCode) {
-                $script:failure = "Jarvis rejected the upload (HTTP $([int]$response.StatusCode)). Check the Outlook token and mailbox."
+                $script:failure = "The server rejected the upload (HTTP $([int]$response.StatusCode)). Check the Outlook token and mailbox."
                 throw 'Upload rejected'
             }
             $reply = $response.Content.ReadAsStringAsync().GetAwaiter().GetResult() | ConvertFrom-Json
@@ -64,7 +64,7 @@ function Send-Record($Record) {
 }
 
 function Sync-Inbox {
-    $script:failure = 'Open classic Outlook with your Jarvis email as the sole account delivering to the default store.'
+    $script:failure = 'Open classic Outlook with your site sign-in email as the sole account delivering to the default store.'
     $app = [Runtime.InteropServices.Marshal]::GetActiveObject('Outlook.Application')
     $session = $app.Session
     $inbox = Get-Inbox $session
@@ -101,7 +101,7 @@ function Sync-Inbox {
             }
         } finally { [void][Runtime.InteropServices.Marshal]::ReleaseComObject($mail) }
 
-        $script:failure = 'Upload failed or was not acknowledged. Check Jarvis connectivity and restart sync.'
+        $script:failure = 'Upload failed or was not acknowledged. Check your connection to the site and restart sync.'
         Send-Record $record
         $script:failure = 'Could not save local progress. Check your local application data folder.'
         $journal.WriteLine($id)
