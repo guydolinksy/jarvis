@@ -1,11 +1,12 @@
 """Deliver scoped private service messages, notices and claimed replies."""
 import asyncio
 import re
+from datetime import datetime, timezone
 
 from pydantic import BaseModel, ConfigDict
 
-from bot import USER, chunks
-from runtime import INSTANCE, ROOT, backend, check, settings, workers
+from bot import USER, chunks, numeric
+from runtime import INSTANCE, ROOT, backend, check, settings, valid_id, workers
 from skills.buttons.scripts.workflow import bind_buttons
 
 
@@ -15,6 +16,39 @@ class Message(BaseModel):
     instance: str
     account: str
     text: str
+
+
+async def assistant_send(payload):
+    """A chat snapshot can prove staleness, but cannot prove freshness."""
+    peer = payload["channel"]
+    key = payload["config_id"]
+    if (payload["as"] != "assistant" or not valid_id(key)
+            or not USER.fullmatch(peer) or not numeric(int(peer))):
+        return 422, {"error": "invalid"}
+    at = datetime.fromisoformat(payload["at"])
+    if at.tzinfo is None:
+        return 422, {"error": "invalid"}
+    worker = workers.get(key)
+    if worker is None:
+        return 424, {"error": "freshness_unavailable"}
+    async with worker.send_lock, backend(key) as api:
+        config = await settings(api)
+        bot = worker.bot
+        if (workers.get(key) is not worker or bot is None or bot.account == peer
+                or bot.account != config["bot_id"] or worker.credential != config["credential_id"]):
+            return 424, {"error": "freshness_unavailable"}
+        chat = await bot.private_chat(peer)
+        await check(worker, api, bot, config)
+        pinned = chat.get("pinned_message")
+        if pinned:
+            source = pinned["chat"]
+            date = pinned["date"]
+            if (source["type"] == "private" and numeric(source["id"])
+                    and source["id"] == chat["id"] and type(date) is int and date > 0
+                    and datetime.fromtimestamp(date, timezone.utc) > at):
+                return 409, {"error": "stale"}
+        # getUpdates is a consumable inbound queue, not a two-way history.
+        return 424, {"error": "freshness_unavailable"}
 
 
 async def send_text(worker, api, bot, config, peer, text, thread=None, *, protect=False,

@@ -75,8 +75,15 @@ class Bot:
             raise ValueError
         return me["username"]
 
-    async def updates(self, offset):
-        items = await self.call("getUpdates", offset=offset, timeout=15,
+    async def private_chat(self, peer):
+        chat = await self.call("getChat", chat_id=int(peer))
+        if (chat["type"] != "private" or not numeric(chat["id"])
+                or str(chat["id"]) != peer):
+            raise ValueError
+        return chat
+
+    async def updates(self, offset, *, timeout):
+        items = await self.call("getUpdates", offset=offset, timeout=timeout,
                                 limit=50, allowed_updates=["message", "callback_query"])
         if not isinstance(items, list):
             raise ValueError

@@ -117,6 +117,15 @@ def identity(config):
     return config["bot_id"], config["credential_id"]
 
 
+def poll_timeout(config):
+    if "poll_interval_seconds" not in config:
+        raise ValueError("Missing required poll_interval_seconds")
+    seconds = config["poll_interval_seconds"]
+    if type(seconds) is not int or not 1 <= seconds <= 20:
+        raise ValueError("Invalid poll_interval_seconds, expected an integer from 1 to 20")
+    return seconds
+
+
 async def check(worker, api, bot, config):
     current = await settings(api)
     if (workers.get(worker.config_id) is not worker or worker.bot is not bot

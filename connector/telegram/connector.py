@@ -14,9 +14,9 @@ from starlette.routing import Route, Router
 
 from bot import Bot
 from runtime import (CONFIG_HEADER, INSTANCE, ROOT, api_tls, backend, configured_accounts,
-                     identity, settings, valid_id, workers)
+                     identity, poll_timeout, settings, valid_id, workers)
 from skills.buttons.scripts.workflow import callback
-from skills.delivery.scripts.workflow import claim_reply, message
+from skills.delivery.scripts.workflow import assistant_send, claim_reply, message
 from skills.inbound.scripts.workflow import inbound
 from skills.onboarding.scripts.workflow import welcome
 
@@ -70,13 +70,19 @@ async def poll(worker, api, bot, account, username):
         config = await settings(api)
         if identity(config) != account:
             return
+        try:
+            timeout = poll_timeout(config)
+        except ValueError as exc:
+            print(f"Telegram polling paused for {worker.config_id}. {exc}.", flush=True)
+            await asyncio.sleep(5)
+            continue
         since = datetime.fromisoformat(config["receive_since"])
         if since.tzinfo is None:
             raise ValueError
         previous = config["cursor"]
         offset = int(previous or 0)
         try:
-            updates = await bot.updates(offset)
+            updates = await bot.updates(offset, timeout=timeout)
         except httpx.HTTPError:
             # A polling outage should not cancel an unrelated claimed send.
             print("Telegram long poll unavailable. Check token and exclusive polling.", flush=True)
@@ -180,10 +186,24 @@ async def service_send(request):
 
 @asynccontextmanager
 async def lifespan(app):
+    loop = asyncio.get_running_loop()
+
+    def service_handler(payload):
+        # The private listener runs in HTTP threads. Keep worker sessions on their loop.
+        future = asyncio.run_coroutine_threadsafe(assistant_send(payload), loop)
+        try:
+            return future.result(timeout=8)
+        except Exception:
+            future.cancel()
+            return 424, {"error": "freshness_unavailable"}
+
+    listener = start_personal_server("telegram", service_handler=service_handler)
     supervisor = asyncio.create_task(supervise())
     try:
         yield
     finally:
+        await asyncio.to_thread(listener.shutdown)
+        listener.server_close()
         supervisor.cancel()
         await asyncio.gather(supervisor, return_exceptions=True)
 
@@ -195,6 +215,4 @@ app = Router(routes=[
 
 
 if __name__ == "__main__":
-    # Bot credentials cannot authorize a personal sender.
-    start_personal_server("telegram")
     uvicorn.run(app, host="0.0.0.0", port=8000, access_log=False, ws="none")

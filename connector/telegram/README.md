@@ -12,6 +12,8 @@ also ignored.
    Keep the token private. Stop any other poller and remove any existing webhook
    for this bot before using Jarvis. The connector does not delete webhooks.
 2. In Jarvis administration, add a Telegram connection and enter the bot token.
+   Set the required poll interval (`poll_interval_seconds`) to a whole
+   number from 1 to 20 seconds.
    Save one configuration per bot. Saving starts sending and receiving.
 3. Configure a **Default** cohort for walk-ins and set its welcome message.
    Users can now press **Start** or send a private text message to the bot.
@@ -176,15 +178,36 @@ Both routes return HTTP 200 with a single JSON field, `status`. A value of
 `failure` indicates rejection. Treat `unconfirmed` or a lost response as an
 uncertain or partial send and do not replay it.
 
-## Personal sending
+## MCP send_message
 
-The backend can call private `POST /send` on port 8091 with a JSON object
-containing only `user_id`, `config_id`, `channel` and `text`. Valid requests return
-HTTP 501 with `{"error":"unsupported"}`. Linking a Telegram account proves
-identity but grants no permission to send as that person. The connector
-has only bot credentials and never sends these requests through the bot.
+Telegram cannot currently deliver an explicit MCP `send_message` request.
+Automatic replies, invitations and `contact_user` keep their existing routes.
+
+BE authorizes the private destination and calls private `POST /send` on port
+8091 with exactly six strings. Supply the verified Jarvis `user_id`, exact
+bot `config_id`, numeric private peer ID in `channel`, proposed `text`,
+ISO 8601 timestamp with offset in `at` and sender in `as`. Supply no credentials.
+
+- `me` returns HTTP 501 `unsupported`. Linking proves identity without granting
+  personal sending permission.
+- `assistant` uses the active bot's `getChat` to verify the private peer.
+  A pinned message from that chat dated strictly after `at` returns HTTP
+  409 `stale`. Otherwise the connector returns HTTP 424
+  `freshness_unavailable`, including on lookup failure. The chat snapshot
+  and inbound update queue cannot establish complete history for both
+  senders across all topics. No message is posted.
 
 ## Delivery
+
+The poll interval controls how long Telegram holds an idle `getUpdates`
+request open for this bot. Messages and button clicks return immediately
+when available. An edit takes effect on the next poll and preserves the
+cursor. Outgoing replies and retries keep their own timing.
+
+Include `poll_interval_seconds` when creating or replacing a configuration.
+Each bot's worker configuration must include this field at the top level.
+If it is missing or invalid, the connector logs the reason and pauses
+`getUpdates` for that bot until it reads a valid configuration.
 
 Jarvis persists the initial receive time before the first long poll. After each
 handled or ignored update the connector persists the next update offset with
