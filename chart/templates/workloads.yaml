@@ -76,6 +76,10 @@ data:
 {{- $_ := set $env "JARVIS_RECORD_RETENTION_DAYS" $retention }}
 {{- end }}
 {{- if $backend }}
+{{- if hasKey $env "JARVIS_CODE_EXECUTION_MODE" }}{{ fail "Use codeExecution.mode for BE" }}{{ end }}
+{{- if ne (include "jarvis.codeMode" $) "disabled" }}
+{{- $_ := set $env "JARVIS_CODE_EXECUTION_MODE" $.Values.codeExecution.mode }}
+{{- end }}
 {{- $_ := set $env "CONNECTORS_ENABLED" (toJson $enabledConnectors) }}
 {{- end }}
 {{- if eq $component "mattermost" }}
@@ -91,8 +95,15 @@ data:
 {{- $private := or $connector (has $component (list "jibre" "mcp")) }}
 {{- $jibre := $.Values.workloads.jibre }}
 {{- $services := dict }}
+{{- $mcpKeys := dict }}
 {{- if eq $component "mcp" }}
-{{- if hasKey $env "MONGO_URL" }}{{ fail "Supply MCP MONGO_URL through the gateway Secret" }}{{ end }}
+{{- $mcpKeys = dict "MONGO_URL" $w.mongoUrlKey "LIBRECHAT_MONGO_URL" $w.librechatMongoUrlKey
+    "LIBRECHAT_REDIS_URL" $w.librechatRedisUrlKey "LIBRECHAT_REDIS_PREFIX" $w.librechatRedisPrefixKey }}
+{{- range $name, $key := $mcpKeys }}
+{{- if hasKey $env $name }}{{ fail (printf "Supply MCP %s through the gateway Secret" $name) }}{{ end }}
+{{- if not $key }}{{ fail (printf "Set the workloads.mcp Secret key for %s" $name) }}{{ end }}
+{{- end }}
+{{- if ne (len (uniq (values $mcpKeys))) (len $mcpKeys) }}{{ fail "Use distinct MCP Secret keys for MongoDB and Redis settings" }}{{ end }}
 {{- $_ := set $env "ORG_ID" (required "Set workloads.mcp.orgId" $w.orgId) }}
 {{- $_ := set $env "LIBRECHAT_URL" $chat }}
 {{- $_ := set $services "JARVIS_URL" (printf "http://%s-be:8002" $.Release.Name) }}
@@ -139,6 +150,9 @@ data:
 {{- end }}
 {{- if $backend }}
 {{- $_ := set $env "PUBLIC_URL" $public }}
+{{- if hasKey $env "SITE_NAME" }}{{ fail "Set branding.name instead of workloads.*.env.SITE_NAME" }}{{ end }}
+{{/* Escape Kubernetes env expansion so literal $(...) in a site name survives. */}}
+{{- $_ := set $env "SITE_NAME" (replace "$" "$$" $.Values.branding.name) }}
 {{- end }}
 {{- if $imports }}
 {{- $_ := set $env "ELASTIC_URL" $elastic }}
@@ -315,7 +329,17 @@ spec:
                   name: {{ required (printf "Set workloads.%s.secret" $component) $w.secret | quote }}
                   key: CREDENTIAL_KEY
             {{- end }}
-            {{- if or $connector (eq $component "mcp") }}
+            {{- range $name, $key := $mcpKeys }}
+            - name: {{ $name }}
+              valueFrom:
+                secretKeyRef:
+                  name: {{ required "Set workloads.mcp.secret" $w.secret | quote }}
+                  key: {{ $key | quote }}
+                  {{- if eq $name "LIBRECHAT_REDIS_PREFIX" }}
+                  optional: true
+                  {{- end }}
+            {{- end }}
+            {{- if $connector }}
             - name: MONGO_URL
               valueFrom:
                 secretKeyRef:
@@ -361,11 +385,12 @@ spec:
             {{- end }}
             - {name: branding, mountPath: /etc/nginx/nginx.conf, subPath: nginx.conf, readOnly: true}
             - {name: branding, mountPath: /srv/jarvis/branding/manifest.webmanifest, subPath: manifest.webmanifest, readOnly: true}
-            {{- range $file := list "site.json" "logo.svg" "favicon.svg" }}
-            {{- if or (eq $file "site.json") (index $.Values.branding (trimSuffix ".svg" $file)) }}
-            - name: branding
+            - {name: branding, mountPath: /srv/jarvis/branding/site.json, subPath: site.json, readOnly: true}
+            {{- if $.Values.branding.staticIcons }}
+            {{- range $file := list "logo.svg" "favicon.svg" }}
+            - name: fe-static
               mountPath: /srv/jarvis/branding/{{ $file }}
-              subPath: {{ $file }}
+              subPath: branding/{{ $file }}
               readOnly: true
             {{- end }}
             {{- end }}

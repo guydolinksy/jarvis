@@ -1,6 +1,6 @@
 image:
   repository: jarvis-gs
-  tag: "0.1.0"
+  tag: "0.1.1"
 enabled: false
 schedule: "*/5 * * * *"
 ttlSeconds: 900

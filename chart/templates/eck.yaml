@@ -1,0 +1,16 @@
+{{- if not (kindIs "bool" .Values.elastic.enabled) }}
+{{- fail "elastic.enabled must be a boolean" }}
+{{- end }}
+{{- if .Values.elastic.enabled }}
+{{- $operator := index .Values "eck-operator" }}
+{{- if not (deepEqual $operator.managedNamespaces (list .Release.Namespace)) }}
+{{- fail (printf "Set eck-operator.managedNamespaces to [%s] for bundled search" .Release.Namespace) }}
+{{- end }}
+{{- $selector := dict "matchLabels" (dict "kubernetes.io/metadata.name" .Release.Namespace) }}
+{{- if not (deepEqual $operator.webhook.namespaceSelector $selector) }}
+{{- fail (printf "Set eck-operator.webhook.namespaceSelector to %s" (mustToJson $selector)) }}
+{{- end }}
+{{- if not (and (eq $operator.installCRDs true) (eq $operator.createClusterScopedResources true) (eq $operator.webhook.enabled true)) }}
+{{- fail "Bundled search requires ECK installCRDs, createClusterScopedResources and webhook.enabled" }}
+{{- end }}
+{{- end }}

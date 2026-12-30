@@ -131,6 +131,17 @@ spec:
       {{- with $.Values.network.mcpMongoTo }}
       to: {{ toJson . }}
       {{- end }}
+    {{- $peers := $.Values.network.mcpRedisTo }}
+    {{- if or (not (kindIs "slice" $peers)) (empty $peers) }}
+    {{- fail "Set network.mcpRedisTo to the LibreChat Redis peers" }}
+    {{- end }}
+    {{- range $peer := $peers }}
+    {{- if or (not (or $peer.podSelector $peer.ipBlock)) (and $peer.ipBlock (hasSuffix "/0" $peer.ipBlock.cidr)) }}
+    {{- fail "Each network.mcpRedisTo peer needs a specific podSelector or ipBlock" }}
+    {{- end }}
+    {{- end }}
+    - ports: [{protocol: TCP, port: {{ $ports.redis }}}]
+      to: {{ toJson $peers }}
     {{- else if eq $component "email" }}
     - ports:
         - {protocol: TCP, port: {{ $ports.imaps }}}

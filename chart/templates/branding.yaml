@@ -1,9 +1,35 @@
 {{- $site := .Values.branding }}
-{{- range $key := list "name" "title" }}
-{{- $value := index $site $key }}
-{{- if or (not (kindIs "string" $value)) (empty (trim $value)) }}
-{{- fail (printf "Set branding.%s to a nonblank string" $key) }}
+{{- if hasKey $site "title" }}
+{{- fail "Remove branding.title and use branding.name for all site titles" }}
 {{- end }}
+{{- if or (not (kindIs "string" $site.name)) (empty (trim $site.name)) (ne $site.name (trim $site.name)) (regexMatch `[\p{Cc}\p{Zl}\p{Zp}]` $site.name) }}
+{{- fail "Set branding.name to a nonblank string without control characters, line breaks or surrounding whitespace" }}
+{{- end }}
+{{- if or (hasKey $site "logo") (hasKey $site "favicon") }}
+{{- fail "Remove branding.logo and branding.favicon and use branding.staticIcons with workloads.fe.staticExistingClaim" }}
+{{- end }}
+{{- if not (kindIs "bool" $site.staticIcons) }}
+{{- fail "branding.staticIcons must be a boolean" }}
+{{- end }}
+{{- if and $site.staticIcons (empty .Values.workloads.fe.staticExistingClaim) }}
+{{- fail "Set workloads.fe.staticExistingClaim for branding.staticIcons" }}
+{{- end }}
+{{- range concat .Values.extraVolumeMounts (default list .Values.workloads.fe.extraVolumeMounts) }}
+{{- $path := clean .mountPath }}
+{{- if or (eq $path "/srv/jarvis/branding") (hasPrefix "/srv/jarvis/branding/" $path) (and $.Values.workloads.fe.staticExistingClaim (eq $path "/srv/jarvis/static")) }}
+{{- fail (printf "Remove extraVolumeMounts entry at %s and use the chart branding and static claim settings" $path) }}
+{{- end }}
+{{- end }}
+{{- if hasKey .Values.librechat.librechat.configEnv "APP_TITLE" }}
+{{- fail "Remove librechat.librechat.configEnv.APP_TITLE and use branding.name" }}
+{{- end }}
+{{- $titles := list }}
+{{- range .Values.global.librechat.env }}
+{{- if eq .name "APP_TITLE" }}{{- $titles = append $titles . }}{{- end }}
+{{- end }}
+{{- $ref := dict "name" "jarvis-chat-branding" "key" "APP_TITLE" }}
+{{- if not (deepEqual $titles (list (dict "name" "APP_TITLE" "valueFrom" (dict "configMapKeyRef" $ref)))) }}
+{{- fail "Keep the APP_TITLE ConfigMap reference in global.librechat.env from values.yaml" }}
 {{- end }}
 apiVersion: v1
 kind: ConfigMap
@@ -14,9 +40,12 @@ data:
   nginx.conf: |
     {{- tpl (.Files.Get "files/chat-nginx.conf") . | nindent 4 }}
   manifest.webmanifest: {{ dict "name" $site.name "short_name" $site.name "start_url" "/chat/" "scope" "/chat/" "display" "standalone" "icons" (list (dict "src" "/branding/favicon.svg" "sizes" "any" "type" "image/svg+xml")) | mustToJson | quote }}
-  site.json: {{ dict "name" $site.name "title" $site.title | mustToJson | quote }}
-  {{- range $key := list "logo" "favicon" }}
-  {{- with index $site $key }}
-  {{ $key }}.svg: {{ . | quote }}
-  {{- end }}
-  {{- end }}
+  site.json: {{ dict "name" $site.name | mustToJson | quote }}
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: jarvis-chat-branding
+  namespace: {{ .Release.Namespace | quote }}
+data:
+  APP_TITLE: {{ printf "Chat | %s" $site.name | quote }}

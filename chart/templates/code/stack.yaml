@@ -1,0 +1,208 @@
+{{- $mode := include "jarvis.codeMode" . }}
+{{- if ne $mode "disabled" }}
+{{- $c := .Values.codeExecution }}
+{{- $ports := dict "api" 3112 "worker" 3113 "files" 3000 "tools" 3033 "gateway" 3190 "runner" 2000 "redis" 6379 }}
+{{- $edges := dict
+  "api" (list "redis" "files" "tools" "gateway")
+  "worker" (list "redis" "runner" "gateway")
+  "gateway" (list "redis" "files" "tools")
+  "runner" (list "gateway")
+  "tools" (list "redis")
+  "files" (list "redis")
+  "redis" (list) }}
+{{- $instance := .Release.Name }}
+{{- $dns := .Values.network.ports.dns }}
+{{- range $role, $port := $ports }}
+{{- $name := printf "%s-code-%s" $instance $role }}
+{{- $labels := dict "app.kubernetes.io/instance" $instance "jarvis.io/component" (printf "code-%s" $role) }}
+{{- $runner := eq $role "runner" }}
+{{- $redis := eq $role "redis" }}
+{{- $kvm := eq $mode "microvm" }}
+{{- $image := index $c.images (ternary $mode $role $runner) }}
+{{- if ne $role "worker" }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ $name }}
+  namespace: {{ $.Release.Namespace }}
+spec:
+  type: ClusterIP
+  selector: {{ toJson $labels }}
+  ports: [{name: tcp, port: {{ $port }}, targetPort: {{ $port }}}]
+{{- end }}
+---
+apiVersion: apps/v1
+kind: {{ ternary "StatefulSet" "Deployment" $redis }}
+metadata:
+  name: {{ $name }}
+  namespace: {{ $.Release.Namespace }}
+spec:
+  replicas: 1
+  {{- if $redis }}
+  serviceName: {{ $name }}
+  volumeClaimTemplates:
+    - metadata: {name: data}
+      spec:
+        accessModes: [ReadWriteOnce]
+        {{- with $c.storageClass }}
+        storageClassName: {{ . | quote }}
+        {{- end }}
+        resources:
+          requests: {storage: {{ $c.redisSize | quote }}}
+  {{- else }}
+  strategy: {type: Recreate}
+  {{- end }}
+  selector:
+    matchLabels: {{ toJson $labels }}
+  template:
+    metadata:
+      labels: {{ toJson $labels }}
+    spec:
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      imagePullSecrets: {{ toJson (default $.Values.imagePullSecrets $c.imagePullSecrets) }}
+      tolerations: {{ toJson $.Values.tolerations }}
+      {{- if $runner }}
+      nodeSelector: {{ toJson (mergeOverwrite (deepCopy $.Values.nodeSelector) $c.runnerNodeSelector) }}
+      {{- if $kvm }}
+      securityContext:
+        supplementalGroups: [{{ $c.kvmGid }}]
+      volumes:
+        - name: kvm
+          hostPath: {path: /dev/kvm, type: CharDevice}
+      {{- else }}
+      volumes:
+        - name: packages
+          persistentVolumeClaim:
+            claimName: {{ required "NsJail requires a pre-populated codeExecution.packagesClaim" $c.packagesClaim | quote }}
+            readOnly: true
+      {{- end }}
+      {{- else }}
+      nodeSelector: {{ toJson $.Values.nodeSelector }}
+      {{- end }}
+      containers:
+        - name: {{ $role }}
+          image: {{ required (printf "Set codeExecution.images for %s" $role) $image | quote }}
+          imagePullPolicy: {{ $.Values.imagePullPolicy }}
+          ports: [{name: tcp, containerPort: {{ $port }}}]
+          env:
+            {{- include "jarvis.codeEnv" (dict "role" $role "root" $) | nindent 12 }}
+          {{- if $redis }}
+          args: ["redis-server", "--requirepass", "$(REDIS_PASSWORD)", "--appendonly", "yes"]
+          volumeMounts: [{name: data, mountPath: /data}]
+          {{- end }}
+          {{- if $runner }}
+          resources: {{ toJson $c.runnerResources }}
+          securityContext:
+            privileged: false
+            {{- if $kvm }}
+            seccompProfile: {type: RuntimeDefault}
+          volumeMounts: [{name: kvm, mountPath: /dev/kvm}]
+            {{- else }}
+            {{- with $c.nsjailSeccompProfile }}
+            {{- if or (hasPrefix "/" .) (has ".." (splitList "/" .)) }}
+            {{- fail "Use a path relative to the kubelet seccomp directory for codeExecution.nsjailSeccompProfile" }}
+            {{- end }}
+            seccompProfile:
+              type: Localhost
+              localhostProfile: {{ . | quote }}
+            {{- else }}
+            seccompProfile: {type: Unconfined}
+            {{- end }}
+            capabilities:
+              add: [SYS_ADMIN, SYS_CHROOT, SYS_PTRACE, SETUID, SETGID, NET_ADMIN, DAC_OVERRIDE, DAC_READ_SEARCH, CHOWN, FOWNER, FSETID, KILL, SETFCAP, MKNOD]
+          volumeMounts:
+            # The direct runner overlays /pkgs from /host-packages at startup.
+            - {name: packages, mountPath: /host-packages, readOnly: true}
+            - {name: packages, mountPath: /pkgs, readOnly: true}
+            {{- end }}
+          {{- end }}
+          readinessProbe:
+            {{- if $runner }}
+            exec:
+              command: ["/usr/local/bin/sandbox-runner-healthcheck.sh"]
+            timeoutSeconds: 5
+            {{- else if eq $role "api" }}
+            httpGet: {path: /v1/health, port: tcp}
+            {{- else if eq $role "worker" }}
+            httpGet: {path: /ready, port: tcp}
+            {{- else }}
+            tcpSocket: {port: tcp}
+            {{- end }}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ $name }}
+  namespace: {{ $.Release.Namespace }}
+spec:
+  podSelector:
+    matchLabels: {{ toJson $labels }}
+  policyTypes: [Ingress, Egress]
+  {{- $sources := list }}
+  {{- if eq $role "api" }}{{ $sources = list "librechat" }}{{ end }}
+  {{- range $src, $targets := $edges }}
+  {{- if has $role $targets }}{{ $sources = append $sources (printf "code-%s" $src) }}{{ end }}
+  {{- end }}
+  {{- if $sources }}
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels: {app.kubernetes.io/instance: {{ $instance }}}
+            matchExpressions:
+              - {key: jarvis.io/component, operator: In, values: {{ toJson $sources }}}
+      ports: [{protocol: TCP, port: {{ $port }}}]
+  {{- else }}
+  ingress: []
+  {{- end }}
+  {{- if $redis }}
+  egress: []
+  {{- else }}
+  egress:
+    - ports: [{protocol: UDP, port: {{ $dns }}}, {protocol: TCP, port: {{ $dns }}}]
+    {{- range $dst := index $edges $role }}
+    - to:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/instance: {{ $instance }}
+              jarvis.io/component: code-{{ $dst }}
+      ports: [{protocol: TCP, port: {{ index $ports $dst }}}]
+    {{- end }}
+    {{- if eq $role "files" }}
+    {{- if $.Values.storage.externalSecret }}
+    - to: {{ toJson (required "Limit codeExecution.externalS3.to to the storage endpoint" $c.externalS3.to) }}
+      ports: [{protocol: TCP, port: {{ $c.externalS3.port }}}]
+    {{- else }}
+    - to:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/instance: {{ $instance }}
+              jarvis.io/component: rustfs
+      ports: [{protocol: TCP, port: 9000}]
+    {{- end }}
+    {{- end }}
+  {{- end }}
+{{- end }}
+{{- if .Values.network.enabled }}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ $instance }}-code-client
+  namespace: {{ .Release.Namespace }}
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/instance: {{ $instance }}
+      jarvis.io/component: librechat
+  policyTypes: [Egress]
+  egress:
+    - to:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/instance: {{ $instance }}
+              jarvis.io/component: code-api
+      ports: [{protocol: TCP, port: 3112}]
+{{- end }}
+{{- end }}

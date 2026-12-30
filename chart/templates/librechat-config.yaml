@@ -7,8 +7,13 @@
 {{- $_ := set $config "mcpSettings" $mcp }}
 {{- $servers := default dict $config.mcpServers }}
 {{- $headers := dict "Authorization" "Bearer {{JARVIS_USER_KEY}}" }}
-{{- $vars := dict "JARVIS_USER_KEY" (dict "title" "Jarvis personal credential" "description" "Managed by Jarvis during onboarding.") }}
-{{- $_ := set $servers "jarvis" (dict "type" "streamable-http" "startup" false "serverInstructions" true "url" (printf "%s/api/mcp" $origin) "headers" $headers "customUserVars" $vars) }}
+{{/* These per-request IDs correlate a turn. Only the personal bearer authenticates it. */}}
+{{- $requestHeaders := dict
+    "X-Jarvis-Conversation-Id" "{{LIBRECHAT_BODY_CONVERSATIONID}}"
+    "X-Jarvis-Message-Id" "{{LIBRECHAT_BODY_MESSAGEID}}"
+    "X-Jarvis-Parent-Message-Id" "{{LIBRECHAT_BODY_PARENTMESSAGEID}}" }}
+{{- $vars := dict "JARVIS_USER_KEY" (dict "title" "Personal credential" "description" "Managed during onboarding.") }}
+{{- $_ := set $servers "jarvis" (dict "type" "streamable-http" "startup" false "serverInstructions" true "url" (printf "%s/api/mcp" $origin) "headers" $headers "requestHeaders" $requestHeaders "customUserVars" $vars) }}
 {{- $_ := set $config "mcpServers" $servers }}
 {{- $models := .Values.ownerLLM.models }}
 {{- if or (not (kindIs "slice" $models)) (empty $models) }}
@@ -24,6 +29,17 @@
 {{- fail "Keep provisioning credentials in the API Secret" }}
 {{- end }}
 {{- $endpoints := default dict $config.endpoints }}
+{{- $agents := default dict $endpoints.agents }}
+{{/* Preserve v0.8.9 defaultAgentCapabilities or the site's explicit list. */}}
+{{- $caps := list "deferred_tools" "file_search" "web_search" "artifacts" "subagents" "actions" "context" "skills" "memory" "ask_user_question" "tools" "ocr" }}
+{{- if hasKey $agents "capabilities" }}
+{{- $caps = without $agents.capabilities "execute_code" "programmatic_tools" }}
+{{- end }}
+{{- if ne (include "jarvis.codeMode" .) "disabled" }}
+{{- $caps = concat $caps (list "execute_code" "programmatic_tools") }}
+{{- end }}
+{{- $_ := set $agents "capabilities" $caps }}
+{{- $_ := set $endpoints "agents" $agents }}
 {{- $custom := default list $endpoints.custom }}
 {{- range $endpoint := $custom }}
 {{- if eq (lower $endpoint.name) "litellm" }}

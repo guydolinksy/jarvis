@@ -44,12 +44,11 @@ mattermost:
 imagePullSecrets: []
 imagePullPolicy: IfNotPresent
 publicUrl: ""
-# Public files served under /branding/. Supply trusted SVG content with --set-file.
+# Public /branding/site.json, Chat manifest and backend SITE_NAME.
 branding:
   name: Assistant
-  title: Management
-  logo: ""
-  favicon: ""
+  # Read branding/{logo,favicon}.svg from workloads.fe.staticExistingClaim.
+  staticIcons: false
 # Empty origins use private HTTP Services. Override with HTTP or HTTPS origins.
 internalOrigins:
   jibre: ""
@@ -93,6 +92,8 @@ network:
   connectorMongoTo: []
   # Restrict the gateway's read-only MongoDB connection to site peers.
   mcpMongoTo: []
+  # Required for generated MCP egress. Select only the native LibreChat Redis peers.
+  mcpRedisTo: []
   ports:
     dns: 53
     http: 80
@@ -127,6 +128,9 @@ workloads:
     orgId: "default"  # Match BE's ORG_ID.
     secret: jarvis-mcp
     mongoUrlKey: MONGO_URL
+    librechatMongoUrlKey: LIBRECHAT_MONGO_URL  # Read-only URI including the native database name.
+    librechatRedisUrlKey: LIBRECHAT_REDIS_URL
+    librechatRedisPrefixKey: LIBRECHAT_REDIS_PREFIX  # Raw REDIS_KEY_PREFIX, omitted if empty.
   jibre:
     replicas: 1
     port: 8000
@@ -193,6 +197,19 @@ workloads:
     actionUriKey: MONGODB_URI
     secret: jarvis-mattermost-worker
     mongoUrlKey: MONGO_URL
+# Both dependencies follow elastic.enabled. For bundled search set both
+# namespace inputs explicitly to the Helm release namespace (see INSTALL.md).
+eck-operator:
+  installCRDs: true
+  createClusterScopedResources: true
+  managedNamespaces: []
+  webhook:
+    enabled: true
+    namespaceSelector: {}
+  image:
+    repository: docker.elastic.co/eck/eck-operator
+    tag: "3.2.0"
+  imagePullSecrets: []
 elastic:
   enabled: true
   fullnameOverride: jarvis-search
@@ -228,6 +245,11 @@ global:
   librechat:
     # Required release-namespace Secret. No identity provider is supplied.
     existingSecretName: ""
+    # Preserve this entry when overriding the list.
+    env:
+      - name: APP_TITLE
+        valueFrom:
+          configMapKeyRef: {name: jarvis-chat-branding, key: APP_TITLE}
 librechat:
   service:
     containerPort: 3080
@@ -269,8 +291,7 @@ librechat:
       OPENID_SCOPE: "openid profile email groups"
       OPENID_CALLBACK_URL: /oauth/openid/callback
       OPENID_USE_PKCE: "true"
-      # Set APP_TITLE alongside branding.title when customizing the site.
-      APP_TITLE: "Chat | Management"
+      # APP_TITLE comes from branding.name via global.librechat.env.
       CUSTOM_FOOTER: "Chat"
       DOMAIN_CLIENT: https://management.example.org/chat
       DOMAIN_SERVER: https://management.example.org/chat
@@ -297,6 +318,7 @@ chatConfig:
   version: "1.3.19"
   interface:
     schedules:
+      mcpConsent: {enabled: false}
       use: true
       create: true
   cache: true
@@ -320,3 +342,35 @@ storage:
     resources:
       requests: {cpu: 100m, memory: 256Mi}
       limits: {memory: 1Gi}
+
+# See CODE-EXECUTION.md. Only mode enables these dependencies.
+codeExecution:
+  mode: disabled
+  existingSecret: jarvis-code
+  packagesClaim: ""
+  nsjailSeccompProfile: ""  # Optional node-local path relative to the kubelet seccomp directory.
+  runnerNodeSelector: {}
+  kvmGid: 108
+  imagePullSecrets: []
+  storageClass: ""
+  redisSize: 1Gi
+  # Used only with storage.externalSecret. Supply a private, pre-created bucket.
+  externalS3:
+    host: ""
+    port: 443
+    bucket: ""
+    region: us-east-1
+    to: []
+  # The last image build included in v1.29.6 (codeapi chart 0.3.3).
+  images:
+    api: ghcr.io/librechat-ai/code-interpreter-api:sha-32d24b9eb23ce9ed8d172c801709b42295d10cf8
+    worker: ghcr.io/librechat-ai/code-interpreter-worker:sha-32d24b9eb23ce9ed8d172c801709b42295d10cf8
+    files: ghcr.io/librechat-ai/code-interpreter-file-server:sha-32d24b9eb23ce9ed8d172c801709b42295d10cf8
+    tools: ghcr.io/librechat-ai/code-interpreter-tool-call-server:sha-32d24b9eb23ce9ed8d172c801709b42295d10cf8
+    gateway: ghcr.io/librechat-ai/code-interpreter-egress-gateway:sha-32d24b9eb23ce9ed8d172c801709b42295d10cf8
+    nsjail: ghcr.io/librechat-ai/code-interpreter-sandbox-runner-direct:sha-32d24b9eb23ce9ed8d172c801709b42295d10cf8
+    microvm: ghcr.io/librechat-ai/code-interpreter-sandbox-runner:sha-32d24b9eb23ce9ed8d172c801709b42295d10cf8
+    redis: redis:7-alpine
+  runnerResources:
+    requests: {cpu: 500m, memory: 1Gi}
+    limits: {cpu: "2", memory: 3Gi}

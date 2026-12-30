@@ -1,4 +1,5 @@
 {{- if not .Values.storage.externalSecret }}
+{{- $code := ne (include "jarvis.codeMode" .) "disabled" }}
 {{- $r := .Values.storage.rustfs }}
 {{- $root := required "Set storage.rustfs.rootSecret" $r.rootSecret }}
 {{- $api := required "Set storage.rustfs.credentialsSecret" $r.credentialsSecret }}
@@ -121,7 +122,17 @@ spec:
           args:
             - |
               {{- .Files.Get "files/rustfs-bootstrap.sh" | nindent 14 }}
+              {{- if $code }}
+              {{- .Files.Get "files/code-storage.sh" | nindent 14 }}
+              {{- end }}
           env:
+            {{- if $code }}
+            {{- range $key := list "MINIO_ACCESS_KEY" "MINIO_SECRET_KEY" }}
+            - name: {{ $key }}
+              valueFrom:
+                secretKeyRef: {name: {{ $.Values.codeExecution.existingSecret | quote }}, key: {{ $key }}}
+            {{- end }}
+            {{- end }}
             - {name: HOME, value: /tmp}
             {{- range $key := list "RUSTFS_ACCESS_KEY" "RUSTFS_SECRET_KEY" }}
             - name: {{ $key }}
@@ -157,7 +168,7 @@ spec:
             matchLabels:
               app.kubernetes.io/instance: {{ .Release.Name }}
             matchExpressions:
-              - {key: jarvis.io/component, operator: In, values: [be, indexer, scraper, rustfs-bootstrap]}
+              - {key: jarvis.io/component, operator: In, values: [be, indexer, scraper, rustfs-bootstrap{{ if $code }}, code-files{{ end }}]}
       ports: [{protocol: TCP, port: 9000}]
   egress: []
 ---

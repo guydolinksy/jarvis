@@ -1,0 +1,35 @@
+{{/*
+LibreChat 3.2.4 serializes global.librechat.env literally. Helm renders deeper
+paths first. Keep this file deeper than charts/librechat/templates/deployment.yaml
+so the stock Deployment receives these env entries before it is rendered.
+*/}}
+{{- $chat := .Subcharts.librechat.Values }}
+{{- $global := $chat.global.librechat }}
+{{- $env := default list $global.env }}
+{{- $keys := keys $chat.librechat.configEnv }}
+{{- range $entry := $env }}
+{{- $keys = append $keys $entry.name }}
+{{- end }}
+{{- range $key := $keys }}
+{{- if or (hasPrefix "CODEAPI_" $key) (hasPrefix "LIBRECHAT_CODE_BASEURL" $key) (eq $key "LIBRECHAT_CODE_API_KEY") }}
+{{- fail (printf "Remove %s from LibreChat environment overrides and use codeExecution.mode" $key) }}
+{{- end }}
+{{- end }}
+{{- $mode := include "jarvis.codeMode" . }}
+{{- if ne $mode "disabled" }}
+{{- $secret := required "Set codeExecution.existingSecret" .Values.codeExecution.existingSecret }}
+{{- $storage := .Values.storage }}
+{{- if has $secret (list $global.existingSecretName $storage.externalSecret $storage.rustfs.rootSecret $storage.rustfs.credentialsSecret) }}
+{{- fail "Keep codeExecution.existingSecret separate from LibreChat and storage Secrets" }}
+{{- end }}
+{{- range $name, $w := .Values.workloads }}
+{{- if eq $secret (default "" $w.secret) }}{{ fail (printf "Keep codeExecution.existingSecret separate from workloads.%s.secret" $name) }}{{ end }}
+{{- end }}
+{{- $env = append $env (dict "name" "LIBRECHAT_CODE_BASEURL" "value" (printf "http://%s-code-api:3112/v1" .Release.Name)) }}
+{{- $env = append $env (dict "name" "CODEAPI_AUTH_PROVIDER" "value" "librechat-jwt") }}
+{{- $env = append $env (dict "name" "CODEAPI_JWT_ENABLED" "value" "true") }}
+{{- $env = append $env (dict "name" "CODEAPI_JWT_ALGORITHM" "value" "EdDSA") }}
+{{- $env = append $env (dict "name" "CODEAPI_JWT_KID" "value" "jarvis-code") }}
+{{- $env = append $env (dict "name" "CODEAPI_JWT_PRIVATE_KEY" "valueFrom" (dict "secretKeyRef" (dict "name" $secret "key" "CODEAPI_JWT_PRIVATE_KEY"))) }}
+{{- $_ := set $global "env" $env }}
+{{- end }}

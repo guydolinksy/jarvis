@@ -2,10 +2,14 @@ apiVersion: v2
 name: jarvis
 description: Jarvis management, ingestion, workers, connectors and LibreChat
 type: application
-version: 0.1.0
-appVersion: "0.1.0"
+version: 0.1.2
+appVersion: "0.1.2"
 kubeVersion: ">=1.25.0-0"
 dependencies:
+  - name: eck-operator
+    version: "3.2.0"
+    repository: https://helm.elastic.co
+    condition: elastic.enabled
   - name: eck-elasticsearch
     alias: elastic
     version: "0.17.0"
@@ -15,31 +19,31 @@ dependencies:
     version: "3.2.4"
     repository: oci://ghcr.io/librechat-ai/librechat-chart
   - name: be
-    version: "0.1.0"
+    version: "0.1.1"
   - name: mcp
-    version: "0.1.0"
+    version: "0.1.1"
   - name: jibre
-    version: "0.1.0"
+    version: "0.1.1"
   - name: fe
-    version: "0.1.0"
+    version: "0.1.1"
   - name: slack
-    version: "0.1.0"
+    version: "0.1.1"
     condition: slack.enabled
   - name: jabber
-    version: "0.1.0"
+    version: "0.1.1"
     condition: jabber.enabled
   - name: mattermost
-    version: "0.1.0"
+    version: "0.1.1"
     condition: mattermost.enabled
   - name: teams
-    version: "0.1.0"
+    version: "0.1.1"
     condition: teams.enabled
   - name: telegram
-    version: "0.1.0"
+    version: "0.1.1"
     condition: telegram.enabled
   - name: email
-    version: "0.1.0"
+    version: "0.1.1"
     condition: email.enabled
   - name: gs
-    version: "0.1.0"
+    version: "0.1.1"
     condition: gs.enabled

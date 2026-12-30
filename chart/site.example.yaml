@@ -34,11 +34,10 @@ ownerLLM:
 # at /chat/oauth/openid/callback. Restart chat pods after branding changes
 # so the mounted startup configuration is refreshed.
 publicUrl: https://management.site.invalid
-# Navbar and browser title. Empty image overrides retain the frontend defaults.
-# Supply trusted static images with --set-file branding.logo=logo.svg,branding.favicon=favicon.svg
+# Set staticIcons to true with the claim above for branding/logo.svg and branding/favicon.svg.
 branding:
   name: Assistant
-  title: Management
+  staticIcons: false
 ingress:
   # When Mattermost is enabled, route exactly /api/mattermost/action to
   # <release>-mattermost:8080 before the general /api rule. Preserve POST and body.
@@ -49,6 +48,11 @@ ingress:
   # Preserve the method and JSON confirmation body for DELETE /api/v1/overview/users/{uid}.
   enabled: false
 network:
+  # Replace with the native LibreChat Redis pods or a dedicated endpoint ipBlock.
+  mcpRedisTo:
+    - podSelector:
+        matchLabels:
+          app: site-chat-redis
   ingressFrom:
     - namespaceSelector:
         matchLabels:
@@ -56,6 +60,7 @@ network:
       podSelector:
         matchLabels:
           app: gateway
+# External search omits the operator and CRDs too. See INSTALL.md for bundled search.
 elastic:
   enabled: false
 externalElasticUrl: https://search.site.invalid:9200
@@ -83,6 +88,7 @@ librechat:
     enabled: false
   librechat:
     configEnv:
+      CUSTOM_FOOTER: "Chat"
       DOMAIN_CLIENT: https://management.site.invalid/chat
       DOMAIN_SERVER: https://management.site.invalid/chat
 
@@ -103,13 +109,36 @@ librechat:
 # ConfigMaps. Never include private keys. Restart consumers after rotating
 # existing ConfigMaps and restart Chat after changing its bundle.
 
-# Mirror jarvis-mcp and create Secret jarvis-mcp with MONGO_URL using a
-# dedicated TLS account with only find on jarvis.mcp_credentials.
+# Mirror jarvis-mcp. Create the release-namespace Secret workloads.mcp.secret
+# (jarvis-mcp) with two dedicated read-only TLS MongoDB URIs. Include the
+# database name in each URI. Grant find only on the collections used by MCP.
+# - MONGO_URL (mongoUrlKey) reads Jarvis mcp_credentials, users, channel_inbox,
+#   channel_routes, dm_channels and private_schedules for owner and scope checks.
+# - LIBRECHAT_MONGO_URL (librechatMongoUrlKey) reads native users,
+#   schedules and scheduleruns in the same named database used by LibreChat.
+# See ../mcp/README.md for the gateway collection contract. Do not reuse
+# the onboarding writer or LibreChat application credentials. No write grants.
+# In the same Secret set LIBRECHAT_REDIS_URL (librechatRedisUrlKey) to a
+# dedicated rediss:// URI for the native LibreChat Streams database.
+# Set LIBRECHAT_REDIS_PREFIX (librechatRedisPrefixKey) to LibreChat's raw
+# REDIS_KEY_PREFIX. Omit the Secret key if empty. MCP adds the :: separator.
+# Use AUTH and grant only HMGET on <prefix>::stream:{*}:job. For a new
+# ACL user on DB 0 with the default empty prefix use
+# -@all resetkeys +hmget ~::stream:{*}:job
+# For REDIS_KEY_PREFIX=chat set LIBRECHAT_REDIS_PREFIX=chat and use
+# ~chat::stream:{*}:job instead. Keep this Redis account
+# separate from the interpreter queue. See https://redis.io/docs/latest/operate/oss_and_stack/management/security/acl/
+# Match network.ports.redis to the destination port. If replacing MCP egress
+# via network.egressByComponent.mcp include the same scoped Redis rule.
+# The jarvis server keeps the personal bearer in headers. requestHeaders
+# correlate the conversation, assistant response and parent message on each
+# turn. These IDs confer no privileges. Leave schedules.mcpConsent disabled.
 # Match workloads.mcp.orgId to the API ORG_ID (default "default").
-# Set network.mcpMongoTo to your MongoDB peers. Keep these routes private:
+# Set network.mcpMongoTo to the peers for both databases. Keep these routes private:
 # LibreChat -> <release>-mcp:8000/api/mcp -> <release>-be:8002/internal/tools.
 # Jarvis provisions JARVIS_USER_KEY per user. Keep it out of Helm and Secrets.
 # Upgrade BE, onboarding, MCP and LibreChat configuration together.
+# Restart LibreChat to reload the mounted librechat.yaml after the upgrade.
 # Remove former managed endpoint and MCP entries from custom site overlays.
 # Use LiteLLM for models and jarvis for the single Jarvis MCP server.
 # Stored conversations, agents and per-user keys are not rewritten. Reconnect

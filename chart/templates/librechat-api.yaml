@@ -2,7 +2,7 @@
 {{- fail "The shared Chat Secret name cannot be blank" }}
 {{- end }}
 {{- if ne .Values.oidc.issuerKey "OPENID_ISSUER" }}
-{{- fail "Use OPENID_ISSUER in the shared Secret for LibreChat and the Jarvis API" }}
+{{- fail "Use OPENID_ISSUER in the shared Secret for LibreChat and the management API" }}
 {{- end }}
 {{- if hasKey .Values.librechat.librechat.configEnv "OPENID_ISSUER" }}
 {{- fail "Configure OPENID_ISSUER only in the shared Chat Secret" }}

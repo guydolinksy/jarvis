@@ -44,7 +44,9 @@ the affected pods and a new bootstrap Job for bundled credentials.
 
 The console is disabled. Use a NetworkPolicy-capable cluster with trusted
 in-cluster traffic or mesh encryption. Only the API, indexer, scraper and bootstrap
-Job can reach the headless Service on TCP 9000. When replacing egress rules, allow
+Job can reach the headless Service on TCP 9000 by default. Enabling
+[code execution](CODE-EXECUTION.md) also allows its file server to reach
+RustFS using a separate IAM user and bucket. When replacing egress rules, allow
 DNS and TCP 9000 to this release's RustFS pods.
 
 ## Existing S3 service
